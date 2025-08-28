@@ -4,7 +4,7 @@ LangGraph state machine definition for the cz_agent workflow.
 from typing import Dict, Any, List, Optional
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 
 from .state import AgentState
 from .nodes import PlanNode, PrepareNode, PostrunNode, ArchiveNode
@@ -20,9 +20,9 @@ class AgentGraph:
         
         # Initialize nodes
         self.plan_node = PlanNode(llm_provider, config_path)
-        self.prepare_node = PrepareNode()
-        self.postrun_node = PostrunNode()
-        self.archive_node = ArchiveNode()
+        self.prepare_node = PrepareNode(llm_provider, config_path)
+        self.postrun_node = PostrunNode(llm_provider, config_path)
+        self.archive_node = ArchiveNode(llm_provider, config_path)
         
         # Build the graph
         self.graph = self._build_graph()
@@ -210,8 +210,8 @@ class AgentGraph:
                 "messages": [HumanMessage(content=user_input)]  # Reducer will merge
             }
             
-            # Process through the graph
-            result = self.compiled_graph.invoke(updated_state, config)
+            # Process through the graph (streaming supported via astream method)
+            result = await self.compiled_graph.ainvoke(updated_state, config)
             
             return {
                 "response": result.get("last_response", "Processing..."),
@@ -239,6 +239,43 @@ class AgentGraph:
         except Exception:
             return None
     
+    async def stream_user_input(
+        self,
+        user_input: str,
+        session_id: str = "default",
+        workspace: str = "./workspace"
+    ):
+        """Stream user input processing for real-time updates."""
+        try:
+            # Get current state or create initial state
+            config = {"configurable": {"thread_id": session_id}}
+            
+            try:
+                current_state = self.compiled_graph.get_state(config)
+                if current_state.values:
+                    state = current_state.values
+                else:
+                    from .state import create_initial_state
+                    state = create_initial_state(workspace, self.llm_provider, session_id)
+            except Exception:
+                from .state import create_initial_state
+                state = create_initial_state(workspace, self.llm_provider, session_id)
+            
+            # Update state with user input and add proper message
+            state["user_input"] = user_input
+            
+            updated_state = {
+                **state,
+                "messages": [HumanMessage(content=user_input)]
+            }
+            
+            # Stream through the graph
+            async for chunk in self.compiled_graph.astream(updated_state, config):
+                yield chunk
+                
+        except Exception as e:
+            yield {"error": str(e)}
+
 
 
 def create_agent_graph(

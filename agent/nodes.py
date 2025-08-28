@@ -4,16 +4,22 @@ LangGraph nodes for each phase of the workflow.
 import json
 import os
 import yaml
+import datetime
 from typing import Dict, Any, Optional, List
 from pathlib import Path
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from typing import cast
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
-from pydantic import SecretStr
 
 from .state import AgentState
-from .tool_registry import ToolDispatcher
 from .tools import get_tools_for_phase
+from .schemas import QEPlan, PlanAnalysis
+
+# Import MCP functions directly
+from mcp_tools.core import fs_workspace
+from mcp_tools.qe import make_input, collect
+from mcp_tools.slurm import emit_single
 
 
 
@@ -21,7 +27,6 @@ class BaseNode:
     """Base class for workflow nodes."""
     
     def __init__(self, node_name: str = "base", llm_provider: str = "gemini", config_path: Optional[str] = None):
-        self.dispatcher = ToolDispatcher()
         self.node_name = node_name
         self.llm_provider = llm_provider
         self.config_path = config_path or "profiles/llm_config.yaml"
@@ -78,15 +83,18 @@ class BaseNode:
                     temperature=provider_config.get("temperature", 0.7)
                 )
             elif self.llm_provider == "deepseek":
+                # Set environment variable for ChatOpenAI to use
+                if api_key:
+                    os.environ["OPENAI_API_KEY"] = api_key
                 return ChatOpenAI(
-                    api_key=SecretStr(api_key) if api_key else None,
                     base_url=provider_config.get("base_url", "https://api.deepseek.com/v1"),
                     model=provider_config.get("model", "deepseek-chat"),
                     temperature=provider_config.get("temperature", 0.7)
                 )
             elif self.llm_provider == "local":
+                # Ollama doesn't require real API key, set dummy env var
+                os.environ["OPENAI_API_KEY"] = "not-needed"
                 return ChatOpenAI(
-                    api_key=SecretStr(api_key or "not-needed"),  # Ollama doesn't require real API key
                     base_url=provider_config.get("base_url", "http://localhost:11434/v1"),
                     model=provider_config.get("model", "llama3.1:8b"),
                     temperature=provider_config.get("temperature", 0.7)
@@ -138,7 +146,7 @@ class PlanNode(BaseNode):
         
         try:
             # Setup workspace if needed
-            workspace_result = self.dispatcher.setup_workspace(state["workspace"])
+            workspace_result = fs_workspace(state["workspace"])
             if not workspace_result.ok:
                 error_msg = f"Workspace setup failed: {workspace_result.errors}"
                 return {**updates, **self._build_error_update(error_msg, "Failed to setup workspace. Please check the path and permissions.")}
@@ -181,28 +189,40 @@ class PlanNode(BaseNode):
             return self._build_response_update("No plan to approve. Please provide your calculation requirements first.")
     
     def _build_plan_updates(self, state: AgentState, user_input: str) -> dict:
-        """Build state updates for plan creation."""
+        """Build state updates for plan creation using LLM intelligence."""
         try:
-            # Use LLM with tools for intelligent planning
-            if self.llm_with_tools is None:
+            # Check LLM availability
+            if self.llm is None:
                 error_msg = "LLM initialization failed, cannot create plan"
                 return self._build_error_update(error_msg, "Failed to initialize LLM. Please check configuration.")
             
-            # Create simplified plan from user input
-            import datetime
-            plan = {
-                "user_request": user_input,
-                "task": "scf",  # Default task
-                "structure": "mos2_monolayer",  # Default structure
-                "parameters": {},  # Default parameters
-                "workspace": state["workspace"],
-                "timestamp": datetime.datetime.now().isoformat()
-            }
+            # Use structured output to extract plan from user input
+            structured_llm = self.llm.with_structured_output(PlanAnalysis)
             
-            # Create basic tool proposals
+            # Build messages for LLM
+            system_prompt = self._get_plan_extraction_prompt()
+            messages = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=user_input)
+            ]
+            
+            # Actually invoke the LLM!
+            result = structured_llm.invoke(messages)
+            # Type assertion for the structured output
+            plan_analysis = result if isinstance(result, PlanAnalysis) else PlanAnalysis.model_validate(result)
+            
+            # Convert Pydantic models to dictionaries for state storage
+            plan = plan_analysis.plan.model_dump()
+            plan["workspace"] = state["workspace"]
+            plan["timestamp"] = datetime.datetime.now().isoformat()
+            
+            # Convert tool proposals to expected format
             tool_proposals = [
-                {"name": "make_input", "args": {"task": plan["task"], "structure": plan["structure"], "workspace": plan["workspace"]}},
-                {"name": "emit_single", "args": {"workspace": plan["workspace"]}}
+                {
+                    "name": proposal.tool,
+                    "args": proposal.args
+                }
+                for proposal in plan_analysis.tool_proposals
             ]
             
             # Save plan to file
@@ -211,8 +231,8 @@ class PlanNode(BaseNode):
             with open(plan_path, 'w') as f:
                 json.dump(plan, f, indent=2)
             
-            # Format response with tool proposals
-            response = self._format_plan_with_proposals(plan, tool_proposals)
+            # Format response
+            response = self._format_llm_analysis_response(plan_analysis)
             
             return {
                 "plan": plan,
@@ -223,8 +243,102 @@ class PlanNode(BaseNode):
             }
             
         except Exception as e:
-            error_msg = f"Plan creation failed: {str(e)}"
-            return self._build_error_update(error_msg, f"Failed to create plan: {str(e)}")
+            # Fallback to basic plan creation on error
+            error_msg = f"LLM plan extraction failed: {str(e)}"
+            print(f"Warning: {error_msg}, falling back to basic plan")
+            return self._build_fallback_plan_updates(state, user_input)
+    
+    def _get_plan_extraction_prompt(self) -> str:
+        """Get system prompt for plan extraction."""
+        return """You are an expert in computational materials science using Quantum ESPRESSO.
+
+Analyze the user's request and extract:
+1. The type of calculation needed (scf, relax, nscf, bands)
+2. The material structure being studied
+3. Appropriate computational parameters
+4. Required HPC resources
+5. Tool calls needed to execute the plan
+
+Be intelligent about parameter choices:
+- For 2D materials, use k-grids like [12, 12, 1]
+- For bulk materials, use [8, 8, 8] or similar
+- Choose ecutwfc based on pseudopotentials (typically 40-80 Ry)
+- Select appropriate XC functionals (PBE, PBE+D2, etc.)
+
+Propose the minimal tool calls needed:
+- make_input: to generate QE input files
+- emit_single: to create the SLURM script
+
+If the request is unclear, ask clarifying questions."""
+    
+    def _format_llm_analysis_response(self, analysis: PlanAnalysis) -> str:
+        """Format LLM analysis for user approval."""
+        response = f"**Analysis:** {analysis.analysis}\n\n"
+        response += f"**Plan:** {analysis.plan.description}\n\n"
+        
+        # Plan details
+        response += "**Calculation Details:**\n"
+        response += f"• Task: {analysis.plan.task}\n"
+        response += f"• Structure: {analysis.plan.structure}\n"
+        response += f"• ecutwfc: {analysis.plan.parameters.ecutwfc} Ry\n"
+        response += f"• k-grid: {analysis.plan.parameters.k_grid}\n"
+        response += f"• XC functional: {analysis.plan.parameters.xc_functional}\n\n"
+        
+        # Resource requirements
+        response += "**Resources:**\n"
+        response += f"• Nodes: {analysis.plan.resources.nodes}\n"
+        response += f"• Tasks per node: {analysis.plan.resources.ntasks_per_node}\n"
+        response += f"• Time limit: {analysis.plan.resources.time}\n\n"
+        
+        # Tool proposals
+        if analysis.tool_proposals:
+            response += "**Proposed Actions:**\n"
+            for i, proposal in enumerate(analysis.tool_proposals, 1):
+                response += f"{i}. **{proposal.tool}**: {proposal.justification}\n"
+            response += "\n"
+        
+        # Questions if any
+        if analysis.questions:
+            response += "**Questions:**\n"
+            for q in analysis.questions:
+                response += f"• {q}\n"
+            response += "\n"
+        
+        response += f"**Confidence:** {analysis.confidence:.1%}\n\n"
+        response += "**Approve this plan?** (type 'approve' to execute the proposed actions)"
+        
+        return response
+    
+    def _build_fallback_plan_updates(self, state: AgentState, user_input: str) -> dict:
+        """Fallback plan creation when LLM fails."""
+        import datetime
+        plan = {
+            "user_request": user_input,
+            "task": "scf",
+            "structure": "unknown_structure", 
+            "parameters": {"ecutwfc": 60.0, "k_grid": [8, 8, 8], "xc_functional": "pbe"},
+            "resources": {"nodes": 1, "ntasks_per_node": 48, "time": "02:00:00"},
+            "workspace": state["workspace"],
+            "timestamp": datetime.datetime.now().isoformat(),
+            "description": "Fallback plan - please review parameters"
+        }
+        
+        tool_proposals = [
+            {"name": "make_input", "args": {"task": plan["task"], "structure": plan["structure"], "workspace": plan["workspace"]}},
+            {"name": "emit_single", "args": {"workspace": plan["workspace"]}}
+        ]
+        
+        response = "**Fallback Plan Created** (LLM analysis failed)\n\n"
+        response += "Please review and modify this basic plan as needed:\n\n"
+        response += self._format_plan_for_approval(plan)
+        
+        return {
+            "plan": plan,
+            "needs_approval": True,
+            "tool_proposals": tool_proposals,
+            "artifacts": [],
+            **self._build_response_update(response)
+        }
     
     def _format_plan_with_proposals(self, plan: Dict[str, Any], tool_proposals: List[Dict[str, Any]]) -> str:
         """Format plan with tool proposals for user approval."""
@@ -234,7 +348,7 @@ class PlanNode(BaseNode):
         if tool_proposals:
             response += "**Proposed Actions:**\n"
             for i, proposal in enumerate(tool_proposals, 1):
-                response += f"{i}. **{proposal['tool']}**\n"
+                response += f"{i}. **{proposal['name']}**\n"
                 for key, value in proposal['args'].items():
                     response += f"   - {key}: {value}\n"
                 response += "\n"
@@ -276,28 +390,118 @@ class PrepareNode(BaseNode):
         try:
             from langgraph.prebuilt import ToolNode
             prepare_tools = get_tools_for_phase("PREPARE")
-            self.tool_executor = ToolNode(prepare_tools) if prepare_tools else None
+            self.tool_node = ToolNode(prepare_tools) if prepare_tools else None
         except ImportError:
             print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
-            self.tool_executor = None
+            self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:
-        """Execute preparation phase."""
+        """Execute preparation phase using LLM-driven tool calls."""
         # Base update with phase
         updates = {"phase": "PREPARE"}
         
         try:
-            # Execute approved tool proposals
-            tool_proposals = state.get("tool_proposals", [])
-            if tool_proposals:
-                tool_updates = self._build_tool_execution_updates(state, tool_proposals)
-                return {**updates, **tool_updates}
-            
-            # Fallback to legacy plan-based execution
+            # Check if we have an approved plan
             plan = state.get("plan")
             if not plan:
                 return {**updates, **self._build_response_update("No approved plan found. Please go back to planning phase.")}
             
+            # Use LLM to determine what tools to execute
+            messages = state.get("messages", [])
+            
+            # Create a message to the LLM about executing the plan
+            system_msg = SystemMessage(
+                content=self._get_system_prompt()
+            )
+            plan_msg = HumanMessage(
+                content=f"Execute this plan: {plan.get('description', 'Generate QE inputs and SLURM script')}"
+            )
+            
+            # Implement tool loop pattern: model → tools → model until no more tool calls
+            if self.llm_with_tools is not None and self.tool_node is not None:
+                return self._execute_tool_loop(updates, state, plan, system_msg, plan_msg, messages)
+            else:
+                # LLM not available, fall back to direct execution
+                return self._fallback_direct_execution(updates, state, plan)
+            
+        except Exception as e:
+            error_msg = f"Preparation error: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Preparation failed: {str(e)}")}
+    
+    def _execute_tool_loop(self, updates: dict, state: AgentState, plan: Dict[str, Any], 
+                          system_msg: SystemMessage, plan_msg: HumanMessage, 
+                          messages: List[Any]) -> dict:
+        """Execute model-tools loop until no more tool calls are needed."""
+        try:
+            # Initialize conversation with system and plan messages
+            conversation = [system_msg, plan_msg]
+            if messages:
+                conversation.extend(messages[-3:])  # Add last 3 messages for context
+            
+            all_artifacts = []
+            total_tool_calls = 0
+            max_iterations = 5  # Prevent infinite loops
+            
+            for iteration in range(max_iterations):
+                # Invoke LLM
+                response = self.llm_with_tools.invoke(conversation)
+                conversation.append(response)
+                
+                # Check if LLM wants to call tools
+                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
+                    tool_calls = getattr(response, 'tool_calls', [])
+                    total_tool_calls += len(tool_calls)
+                    
+                    # Execute tools using ToolNode
+                    tool_state = {"messages": [response]}
+                    tool_result = self.tool_node.invoke(tool_state)
+                    
+                    # Add tool results to conversation
+                    tool_messages = tool_result.get("messages", [])
+                    conversation.extend(tool_messages)
+                    
+                    # Extract artifacts from this iteration
+                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
+                    all_artifacts.extend(iteration_artifacts)
+                    
+                else:
+                    # No more tool calls, we're done
+                    break
+            
+            # Build final response
+            response_text = f"**Tool Loop Complete:**\n\n"
+            response_text += f"Executed {total_tool_calls} tools across {iteration + 1} iterations.\n"
+            response_text += "Files ready for HPC submission!"
+            
+            return {
+                **updates,
+                "messages": conversation[2:],  # Skip system/plan msgs, return conversation
+                "artifacts": list(set(all_artifacts)),  # Remove duplicates
+                **self._build_response_update(response_text)
+            }
+            
+        except Exception as e:
+            error_msg = f"Tool loop execution failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Tool loop failed: {str(e)}")}
+    
+    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
+        """Extract artifact paths from tool result messages."""
+        artifacts = []
+        for msg in messages:
+            if hasattr(msg, 'content') and isinstance(msg.content, str):
+                # Look for common file patterns in tool results
+                content = msg.content
+                if '.in' in content or '.sbatch' in content or 'input' in content or 'script' in content:
+                    # This is a simple heuristic - in practice you'd parse the actual tool results
+                    if 'input' in content.lower():
+                        artifacts.append(f"inputs/calculation.in")
+                    if 'script' in content.lower() or '.sbatch' in content:
+                        artifacts.append(f"scripts/run_all.sbatch")
+        return list(set(artifacts))  # Remove duplicates
+    
+    def _fallback_direct_execution(self, updates: dict, state: AgentState, plan: Dict[str, Any]) -> dict:
+        """Fallback to direct tool execution when LLM doesn't generate tool calls."""
+        try:
             # Generate QE input
             input_result = self._generate_qe_input(state, plan)
             if not input_result.ok:
@@ -318,7 +522,7 @@ class PrepareNode(BaseNode):
                 artifacts.append(slurm_result.data["script_path"])
             
             # Success response
-            response = "**Generated Files:**\n\n"
+            response = "**Generated Files (Fallback):**\n\n"
             if input_result.data:
                 response += f"• **QE Input:** {input_result.data.get('input_file', 'unknown')}\n"
             if slurm_result.data:
@@ -337,25 +541,10 @@ class PrepareNode(BaseNode):
             }
             
         except Exception as e:
-            error_msg = f"Preparation error: {str(e)}"
-            return {**updates, **self._build_error_update(error_msg, f"Preparation failed: {str(e)}")}
+            error_msg = f"Fallback execution failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Direct execution failed: {str(e)}")}
     
-    def _build_tool_execution_updates(self, state: AgentState, tool_proposals: List[Dict[str, Any]]) -> dict:
-        """Build state updates for tool execution."""
-        try:
-            if self.tool_executor and tool_proposals:
-                # Use ToolNode for robust execution
-                # For now, fallback to dispatcher approach to maintain functionality
-                # TODO: Implement proper ToolNode integration
-                pass
-            
-            # Execute with dispatcher as fallback
-            return self._build_dispatcher_execution_updates(state, tool_proposals)
-            
-        except Exception as e:
-            return self._build_dispatcher_execution_updates(state, tool_proposals)
-    
-    def _build_dispatcher_execution_updates(self, unused_state: AgentState, tool_proposals: List[Dict[str, Any]]) -> dict:
+    def _build_dispatcher_execution_updates(self, state: AgentState, tool_proposals: List[Dict[str, Any]]) -> dict:
         """Build state updates using dispatcher execution."""
         try:
             artifacts = []
@@ -366,9 +555,9 @@ class PrepareNode(BaseNode):
                 tool_name = proposal.get("name", "unknown")
                 try:
                     if tool_name == "make_input":
-                        result = self.dispatcher.generate_qe_input(**proposal.get("args", {}))
+                        result = make_input(**proposal.get("args", {}))
                     elif tool_name == "emit_single":
-                        result = self.dispatcher.generate_slurm_script(**proposal.get("args", {}))
+                        result = emit_single(**proposal.get("args", {}))
                     else:
                         # Skip unknown tools
                         failed_tools.append(f"{tool_name}: Unknown tool")
@@ -418,7 +607,7 @@ class PrepareNode(BaseNode):
     
     def _generate_qe_input(self, state: AgentState, plan: Dict[str, Any]) -> Any:
         """Generate Quantum ESPRESSO input file."""
-        return self.dispatcher.generate_qe_input(
+        return make_input(
             task=plan.get("task", "scf"),
             structure=plan.get("structure", "mos2_monolayer"),
             params=plan.get("parameters", {}),
@@ -427,17 +616,8 @@ class PrepareNode(BaseNode):
     
     def _generate_slurm_script(self, state: AgentState, plan: Dict[str, Any]) -> Any:
         """Generate SLURM batch script."""
-        # Default HPC profile (in real implementation, load from config)
-        profile = {
-            "job_name": "qe_calculation",
-            "partition": "normal",
-            "time": "02:00:00",
-            "nodes": 1,
-            "ntasks_per_node": 48,
-            "modules": ["quantum-espresso/7.0"],
-            "qe_executable": "pw.x",
-            "launcher": "mpirun"
-        }
+        # Load HPC profile from config file
+        profile = self._load_hpc_profile()
         
         # Override with plan resources
         if "resources" in plan:
@@ -445,14 +625,54 @@ class PrepareNode(BaseNode):
         
         script_path = f"{state['workspace']}/scripts/run_all.sbatch"
         
-        return self.dispatcher.generate_slurm_script(
+        return emit_single(
+            commands=[],
             profile=profile,
+            resources={},
             save_path=script_path
         )
+    
+    def _load_hpc_profile(self) -> Dict[str, Any]:
+        """Load HPC profile from YAML configuration file."""
+        try:
+            import yaml
+            profile_path = "profiles/default.yaml"
+            with open(profile_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            # Extract and flatten profile from YAML structure
+            profile = {
+                "job_name": config.get("slurm", {}).get("job_name", "qe_calculation"),
+                "partition": config.get("slurm", {}).get("partition", "normal"),
+                "time": config.get("slurm", {}).get("time", "02:00:00"),
+                "nodes": config.get("slurm", {}).get("nodes", 1),
+                "ntasks_per_node": config.get("slurm", {}).get("ntasks_per_node", 48),
+                "modules": config.get("environment", {}).get("modules", ["quantum-espresso/7.0"]),
+                "qe_executable": config.get("quantum_espresso", {}).get("executable", "pw.x"),
+                "launcher": config.get("quantum_espresso", {}).get("launcher", "mpirun")
+            }
+            return profile
+            
+        except Exception as e:
+            print(f"Warning: Could not load HPC profile from {profile_path}: {e}")
+            # Fallback to hardcoded defaults
+            return {
+                "job_name": "qe_calculation",
+                "partition": "normal", 
+                "time": "02:00:00",
+                "nodes": 1,
+                "ntasks_per_node": 48,
+                "modules": ["quantum-espresso/7.0"],
+                "qe_executable": "pw.x",
+                "launcher": "mpirun"
+            }
 
 
 class PostrunNode(BaseNode):
     """POSTRUN phase: parse outputs and analyze results."""
+    
+    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
+        super().__init__("postrun", llm_provider, config_path)
     
     def execute(self, state: AgentState) -> dict:
         """Execute postrun analysis phase."""
@@ -466,7 +686,7 @@ class PostrunNode(BaseNode):
                 return {**updates, **self._build_response_update("No outputs directory found. Please run calculations first.")}
             
             # Parse outputs
-            parse_result = self.dispatcher.parse_qe_outputs(str(outputs_dir))
+            parse_result = collect(str(outputs_dir))
             if not parse_result.ok:
                 error_msg = f"Output parsing failed: {parse_result.errors}"
                 return {**updates, **self._build_error_update(error_msg, f"Failed to parse outputs: {'; '.join(parse_result.errors)}")}
@@ -510,6 +730,9 @@ class PostrunNode(BaseNode):
 
 class ArchiveNode(BaseNode):
     """ARCHIVE phase: cleanup and finalization."""
+    
+    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
+        super().__init__("archive", llm_provider, config_path)
     
     def execute(self, state: AgentState) -> dict:
         """Execute archive/cleanup phase."""
