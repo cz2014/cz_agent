@@ -1,6 +1,6 @@
 # Reference projects
-/vaspilot
-/ref
+/.vaspilot
+/.ref
 
 # Python
 __pycache__/

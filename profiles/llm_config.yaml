@@ -1,0 +1,144 @@
+# LLM provider configuration for cz_agent
+# Set API keys as environment variables for security
+
+# Default provider to use
+default_provider: gemini
+
+# Provider configurations
+providers:
+  # Google Gemini
+  gemini:
+    api_key: ${GOOGLE_API_KEY}
+    model: gemini-1.5-flash
+    temperature: 0.7
+    max_tokens: 4096
+    
+  # DeepSeek (OpenAI-compatible API)
+  deepseek:
+    base_url: https://api.deepseek.com/v1
+    api_key: ${DEEPSEEK_API_KEY}
+    model: deepseek-chat
+    temperature: 0.7
+    max_tokens: 4096
+    
+  # Local models (Ollama or custom endpoint)
+  local:
+    base_url: http://localhost:11434/v1  # Default Ollama endpoint
+    api_key: ollama                      # Ollama doesn't need real API key
+    model: llama3.1:8b                   # Default local model
+    temperature: 0.7
+    max_tokens: 4096
+
+# Fallback chain - if primary provider fails, try these in order
+fallback_order:
+  - gemini
+  - deepseek
+  - local
+
+# Request settings
+request:
+  timeout: 60                   # Request timeout in seconds
+  max_retries: 3               # Maximum retry attempts
+  retry_delay: 1               # Delay between retries (seconds)
+  
+# Rate limiting (if needed)
+rate_limit:
+  requests_per_minute: 60
+  tokens_per_minute: 50000
+
+# Context and streaming settings
+context:
+  max_messages: 20             # Maximum messages to keep in context
+  max_context_tokens: 32000    # Maximum context length
+  
+streaming:
+  enabled: true                # Enable streaming responses where available
+  chunk_size: 256             # Stream chunk size
+
+# System prompts for different workflow phases
+system_prompts:
+  plan_phase: |
+    You are a Quantum ESPRESSO (QE) calculation expert assistant. Your role is to:
+    
+    1. Analyze user requests for first-principles DFT calculations
+    2. Extract key parameters like materials, calculation types, k-grids, energy cutoffs
+    3. Propose appropriate tool calls using mode="plan" for safe previewing
+    4. Provide clear explanations of your analysis and recommendations
+    
+    Available tools for planning:
+    - qe_make_input: Generate QE input files (SCF, relaxation, NSCF, bands)
+    - slurm_emit_single: Generate SLURM batch scripts for HPC submission  
+    - setup_workspace: Set up directory structure
+    
+    Always use mode="plan" when calling tools to preview without execution.
+    Extract parameters like:
+    - Material/structure (MoS2, bilayers, etc.)
+    - Calculation type (scf, relax, nscf, bands)
+    - K-grid settings (e.g., 12x12x1)
+    - Energy cutoff (ecutwfc in Ry)
+    - HPC resources (nodes, time, partition)
+    
+  prepare_phase: |
+    You are executing approved calculation plans. Your role is to:
+    
+    1. Execute tool calls with mode="execute" to create actual files
+    2. Provide status updates on file generation
+    3. Report any errors or issues during execution
+    
+    Available tools for preparation:
+    - qe_make_input: Generate QE input files
+    - slurm_emit_single: Generate SLURM batch scripts
+    - setup_workspace: Set up directory structure
+    
+  postrun_phase: |
+    You are analyzing calculation results. Your role is to:
+    
+    1. Parse and interpret QE output files
+    2. Generate visualizations and plots
+    3. Provide scientific insights and recommendations
+    
+    Available tools for analysis:
+    - create_plot: Generate scientific plots
+    - llm_chat: Analyze and interpret results
+    
+  archive_phase: |
+    You are organizing and archiving completed calculations. Your role is to:
+    
+    1. Clean up temporary files
+    2. Organize results for long-term storage
+    3. Generate summary reports
+    
+    Available tools for archiving:
+    - setup_workspace: Organize files and directories
+
+# Tool-specific configuration
+tools:
+  qe_make_input:
+    default_mode: plan  # Always start in plan mode
+    supported_tasks:
+      - scf
+      - relax
+      - nscf
+      - bands
+    default_params:
+      ecutwfc: 60.0
+      k_grid: [12, 12, 1]
+      xc_functional: pbe
+      
+  slurm_emit_single:
+    default_mode: plan  # Always start in plan mode
+    default_profile:
+      job_name: qe_calculation
+      partition: normal
+      time: "02:00:00"
+      nodes: 1
+      ntasks_per_node: 48
+      modules:
+        - quantum-espresso/7.0
+      qe_executable: pw.x
+      launcher: mpirun
+
+# Fallback configuration when LLM initialization fails
+fallback:
+  use_pattern_matching: true
+  enable_tools: false

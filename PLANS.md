@@ -47,21 +47,48 @@ The system uses **LangGraph** to implement a **four-phase state machine**, with 
 * **POSTRUN → ARCHIVE** (finalize and clean)
 * **ARCHIVE → PLAN** (start a new campaign)
 
-### LangGraph State Schema
+### LangGraph State Schema (Current Implementation)
 
 ```python
+from typing import Sequence, Annotated
+from langgraph.graph.message import add_messages
+
+def add_unique(existing: list, new: list) -> list:
+    """Add items avoiding duplicates while preserving order."""
+    if not existing:
+        return new if new else []
+    if not new:
+        return existing
+    seen = set(existing)
+    return existing + [x for x in new if x not in seen]
+
 class AgentState(TypedDict):
+    """State schema following LangGraph best practices with proper reducers."""
     phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE"]
-    messages: List[BaseMessage]
-    plan: Optional[Dict]
+    messages: Annotated[Sequence[BaseMessage], add_messages]  # Built-in message reducer
+    artifacts: Annotated[List[str], add_unique]  # Custom deduplication reducer  
+    errors: Annotated[List[str], add_unique]  # Custom deduplication reducer
+    plan: Optional[Dict[str, Any]]
     workspace: str
-    artifacts: List[str]
-    errors: List[str]
-    context: Dict
+    context: Dict[str, Any]
     llm_provider: str  # gemini, deepseek, local
+    # Workflow management fields
+    user_input: Optional[str]
+    needs_approval: bool
+    last_tool_result: Optional[Dict[str, Any]]
+    session_id: Optional[str]
+    # Tool calling workflow fields
+    tool_proposals: Optional[List[Dict[str, Any]]]
+    tool_results: Optional[List[Dict[str, Any]]]
+    last_response: Optional[str]
 ```
 
-**Pause/Resume.** The agent can be closed and reopened any number of times. **LangGraph checkpoints** automatically persist state, allowing seamless resumption in the current phase or user-directed transitions (e.g., "go back to planning").
+**Key Implementation Details:**
+- **Nodes return dict updates only**: All workflow nodes return partial state updates (e.g., `{"phase": "PREPARE", "messages": [...]}`) instead of full state objects
+- **Reducers handle merging**: LangGraph automatically merges updates using built-in `add_messages` and custom `add_unique` reducers
+- **No direct state mutation**: Nodes build update dictionaries without mutating the state object
+- **Proper checkpointing**: State persistence works correctly with LangGraph's checkpoint system
+
 
 ---
 
@@ -119,15 +146,45 @@ All tools are deterministic and return a standard **ResultEnvelope**
 6. **`usertools.discover(dir)`** — scans `user_tools/`, reads docstrings (Purpose/Inputs/Outputs/Example), and registers functions.
 7. **`usertools.apply(name, payload)`** — invokes a registered user function (e.g., a **stress‑diagonal sum**), returning a **ResultEnvelope**.
 
-### LLM integration (1) — **NEW**
+### Tool-Calling Integration (Ultra-Simplified Architecture)
 
-8. **`llm.chat(messages, provider, stream)`** — unified LLM interface supporting Gemini, DeepSeek, and local models with streaming responses.
+**Key Innovation**: LangChain's `@tool` decorator is applied **directly** to MCP functions without any intermediate wrapper layers. This eliminates redundancy and follows the "prefer built-in functionality" principle.
+
+**Implementation**: Located in `agent/tools.py`:
+```python
+from langchain_core.tools import tool
+from mcp_tools.qe import make_input, collect
+from mcp_tools.slurm import emit_single
+from mcp_tools.core import fs_workspace
+from mcp_tools.viz import plot
+
+# Direct wrapping - preserves all functionality
+qe_input_tool = tool(make_input)
+qe_collect_tool = tool(collect)
+slurm_tool = tool(emit_single)
+workspace_tool = tool(fs_workspace)
+viz_tool = tool(plot)
+```
+
+**Benefits**:
+- **Zero overhead**: MCP functions used directly, ResultEnvelope preserved
+- **Auto-documentation**: Docstrings become tool descriptions automatically  
+- **Type safety**: Function signatures auto-generate argument schemas
+- **Maintainability**: Single source of truth - change MCP function, tool updates automatically
+
+**Node-Specific Tool Access**: Different workflow phases access tool subsets via `get_tools_for_phase()`:
+- **PLAN**: `[qe_input_tool, slurm_tool, workspace_tool]` for planning and proposals
+- **PREPARE**: `[qe_input_tool, slurm_tool, workspace_tool]` for execution
+- **POSTRUN**: `[qe_collect_tool, viz_tool, workspace_tool]` for analysis
+- **ARCHIVE**: `[workspace_tool]` for cleanup
+
+**Tool Execution**: Nodes use simplified update-building patterns instead of complex ToolNode integration, ensuring compatibility with LangGraph best practices.
 
 ### SLURM emission (1) — **required**
 
-9. **`slurm.emit_single(commands, profile, resources, save_path)`** — emits **one** `sbatch` script that executes all requested QE runs **sequentially** (e.g., a loop over `inputs/*.in`) using the user's profile defaults. No job arrays, splitting, or dependency logic in MVP.
+8. **`slurm.emit_single(commands, profile, resources, save_path)`** — emits **one** `sbatch` script that executes all requested QE runs **sequentially** (e.g., a loop over `inputs/*.in`) using the user's profile defaults. No job arrays, splitting, or dependency logic in MVP.
 
-> **Total required tools: 9.** (LLM integration and SLURM emitter are mandatory.)
+> **Total required tools: 7.** (SLURM emitter is mandatory.)
 
 ---
 
@@ -135,55 +192,45 @@ All tools are deterministic and return a standard **ResultEnvelope**
 
 ```
 project-root/
-├── pyproject.toml             # Add: langgraph, langchain-google-genai, langchain-openai
+├── pyproject.toml             # Dependencies: langgraph, langchain-google-genai, langchain-openai
 ├── agent/
-│   ├── graph.py               # NEW: LangGraph state machine definition
-│   ├── nodes.py               # NEW: Graph nodes for each phase (plan, prepare, postrun, archive)
-│   ├── llm_config.py          # NEW: LLM provider configuration & switching
-│   ├── orchestrator.py        # Modified: Uses LangGraph for execution
-│   ├── state.py               # Modified: LangGraph state schema (AgentState)
-│   ├── memory.py              # workspace/profile/session helpers
-│   ├── tool_registry.py       # built-in + user-tools discovery/dispatch
-│   └── errors.py              # typed errors to standardize surfacing
+│   ├── graph.py               # LangGraph state machine definition
+│   ├── nodes.py               # Graph nodes for each phase (plan, prepare, postrun, archive)
+│   ├── tools.py               # ULTRA-SIMPLE: @tool decorator on MCP functions (58 lines)
+│   ├── state.py               # LangGraph state schema (AgentState)
+│   ├── tool_registry.py       # Legacy tool dispatcher (may be deprecated)
+│   └── errors.py              # Typed error definitions
 │
 ├── cli/
-│   ├── app.py                 # Modified: Stream-based interaction with LangGraph
-│   └── context.py             # NEW: Context management for conversations
+│   ├── app.py                 # Stream-based interaction with LangGraph
+│   └── context.py             # Context management for conversations
 │
-├── mcp_tools/
+├── mcp_tools/                 # Core functions wrapped by @tool decorator
 │   ├── __init__.py
 │   ├── core.py                # safe_call, fs_workspace
-│   ├── llm.py                 # NEW: chat function with multi-provider support
 │   ├── qe.py                  # make_input, collect
 │   ├── viz.py                 # plot
 │   └── slurm.py               # emit_single (mandatory)
 │
 ├── user_tools/
-│   └── __init__.py            # users drop *.py tools here (docstring required)
+│   └── __init__.py            # User-extensible functions (docstring required)
 │
 ├── profiles/
 │   ├── default.yaml           # HPC profile (cluster settings & style defaults)
-│   └── llm_config.yaml        # NEW: LLM provider settings & API key references
+│   └── llm_config.yaml        # LLM provider settings & API key references
 │
-└── schemas/
-    ├── plan.schema.json       # structure of plan.json (approved spec)
-    ├── results.schema.json    # structure of consolidated parser outputs
-    ├── state.schema.json      # NEW: LangGraph state schema
-    └── envelope.schema.json   # ResultEnvelope contract for all tools
 ```
 
 ---
 
-## 5) Data Artifacts & Schemas (reproducibility)
+## 5) Data Artifacts (reproducibility)
 
-* **`plan.json`** (validated by `plan.schema.json`):
-  material/system, tasks, XC, ecut, k‑grid, smearing, PP mapping/versions, constraints (fixed cell vs relax), workspace paths, random seeds, notes.
+* **`plan.json`**: material/system, tasks, XC, ecut, k‑grid, smearing, PP mapping/versions, constraints (fixed cell vs relax), workspace paths, random seeds, notes.
 * **`run_state.json`**: current phase, produced artifacts, last success, warnings/errors, timestamps. **Note**: LangGraph checkpoints supplement this for detailed state persistence.
 * **`manifests/*.json`**: per‑task hashes of input text and PP files; provenance (tool and version).
-* **`results.json`** (validated by `results.schema.json`): per‑calculation summaries (energies, forces, stress, convergence flags, timing, error signatures), plus any user‑defined metrics.
-* **`envelope.schema.json`**: shared input/output contract for MCP tools.
+* **`results.json`**: per‑calculation summaries (energies, forces, stress, convergence flags, timing, error signatures), plus any user‑defined metrics.
 
-Schemas preserve stability across sessions and upgrades with minimal overhead.
+Data structures are defined by Python type definitions and validated through code rather than external JSON schemas.
 
 ---
 
@@ -236,13 +283,13 @@ The user interacts in plain language through a **LangGraph-powered interface** w
 
 ## 8) Error Handling & Robustness (LangGraph Enhanced)
 
-* All MCP calls use **`core.safe_call`**; any exception becomes a structured error in the **ResultEnvelope**.
-* **LangGraph error handling**: Failed nodes can retry or transition to error recovery states.
+* **LangGraph error handling**: Failed nodes return error updates in the standard format, allowing proper state persistence and recovery.
+* All errors are captured in the `errors` field using the `add_unique` reducer, preventing duplicates while maintaining error history.
 * The agent never crashes on parser or plotting errors; it reports which files failed and why, and continues where safe.
-* **Automatic checkpointing**: State is preserved even if the process crashes; resume from last successful state.
-* **LLM fallback**: If primary LLM fails, can switch to backup provider (e.g., Gemini → DeepSeek → local).
+* **Automatic checkpointing**: State is preserved with proper reducers; resume from last successful state works correctly.
+* **LLM fallback**: If primary LLM fails, graceful degradation with informative error messages.
 * Idempotent generation and parsing: reruns safely overwrite artifacts.
-* Clear, actionable messages in the streaming chat interface.
+* **Robust state updates**: All nodes follow the pattern of returning `{"errors": [error_msg], "messages": [response], ...}` for consistent error handling.
 
 ---
 

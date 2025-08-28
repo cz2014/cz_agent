@@ -18,55 +18,79 @@ The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a
 Key features:
 - **LangGraph state machine** with automatic checkpointing and streaming responses
 - **Multi-LLM support**: Gemini (default), DeepSeek, and local models
-- 9 minimal MCP tools (core, QE, visualization, SLURM, LLM, user extensions)
+- **Automatic tool calling**: LLM-driven parameter extraction and tool selection
+- **Node-specific tool access**: Different phases access different tool subsets
+- **Proposal/approval workflow**: Preview changes before execution
+- 7 minimal MCP tools (core, QE, visualization, SLURM, user extensions)
 - Natural language interaction with streaming responses (no command memorization)
 - User-extensible functions via docstring-described tools
 - Non-linear phase transitions for iterative workflows
-- Reproducible with JSON schemas for all artifacts
+- Reproducible with structured data formats and Python type definitions
 - State persistence across sessions via LangGraph checkpoints
 
 See @PLANS.md for complete specifications.
 
 ## Important Notes
 
-- `/vaspilot` is a reference project directory that should only be read when necessary for understanding similar implementations
-- `/ref/` contains example QE input files and job scripts for reference of default values
+- `/.vaspilot` is a reference project directory that should only be read when necessary for understanding similar implementations
+- `/.ref/` contains example QE input files and job scripts for reference of default values
 - Focus is on Quantum ESPRESSO (QE) for first-principles calculations
 - Manual HPC job submission by user (agent provides single sbatch script)
 - All tools return ResultEnvelope: `{ ok, data, warnings, errors, provenance }`
 - LLM providers configured via environment variables and profiles/llm_config.yaml
+
+## Development Philosophy
+
+- **Always prefer built-in functionality**: Use built-in functions and classes from packages (LangGraph, LangChain, etc.) instead of creating custom implementations
+- **Follow LangGraph best practices**: Nodes return partial state updates (dict) instead of full state objects; trust reducers to handle merging
+- **Avoid unnecessary abstractions**: Don't create wrapper classes or custom providers when the underlying framework already provides the functionality
+- **Follow framework patterns**: LangGraph uses LangChain directly; LangChain provides ChatOpenAI/ChatGoogleGenerativeAI as abstractions
+- **Keep it simple**: Custom code should only be added when the built-in functionality is insufficient for the specific requirements
+- **Domain-specific value**: Preserve abstractions that provide clear value for scientific computing (BaseNode inheritance, explicit approval tracking, ResultEnvelope pattern)
+- **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging
 
 ## Project Structure
 
 ```
 project-root/
 ├── agent/           # LangGraph-powered single agent with 4-phase lifecycle
-│   ├── graph.py     # LangGraph state machine definition
-│   ├── nodes.py     # Graph nodes for each phase
-│   ├── llm_config.py # LLM provider configuration & switching
-│   └── ...
+│   ├── graph.py     # LangGraph state machine definition and routing
+│   ├── nodes.py     # Graph nodes for each phase (return dict updates)
+│   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
+│   ├── tool_registry.py # Legacy tool dispatcher (maintained for compatibility)
+│   ├── state.py     # LangGraph state schema with proper reducers
+│   └── errors.py    # Typed error definitions
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
-├── mcp_tools/       # Core, QE, viz, SLURM, LLM tools
-│   ├── llm.py       # Multi-provider LLM interface
-│   └── ...
+├── mcp_tools/       # Core, QE, viz, SLURM tools (wrapped by @tool decorator)
+│   ├── core.py      # safe_call, fs_workspace
+│   ├── qe.py        # make_input, collect
+│   ├── slurm.py     # emit_single
+│   └── viz.py       # plot
 ├── user_tools/      # User-extensible functions
-├── profiles/        # HPC profile configurations
-│   ├── default.yaml # HPC settings
-│   └── llm_config.yaml # LLM provider settings
-└── schemas/         # JSON schemas for reproducibility
-    ├── state.schema.json # LangGraph state schema
-    └── ...
+└── profiles/        # HPC profile configurations
+    ├── default.yaml # HPC settings
+    └── llm_config.yaml # LLM provider settings
 ```
 
 ## LLM Configuration
 
-The system supports multiple LLM providers:
+The system supports multiple LLM providers with automatic tool calling capabilities:
 
-- **Gemini** (default): Google AI API, fast responses, good function calling
+- **Gemini** (default): Google AI API, fast responses, excellent function calling
 - **DeepSeek**: Cost-effective, OpenAI-compatible API
 - **Local models**: Via Ollama or inference servers, privacy-focused
+
+### Tool Calling Architecture
+- **Ultra-simple approach**: LangChain's `@tool` decorator applied directly to MCP functions
+- **Zero wrapper overhead**: MCP functions (like `make_input`, `emit_single`) used directly
+- **Auto-documentation**: Tool descriptions auto-extracted from docstrings
+- **Type safety**: Argument schemas auto-inferred from function type hints
+- **Node-specific tools**: Each workflow phase accesses different tool subsets via `get_tools_for_phase()`
+- **State-compatible execution**: Tool results integrated via update dictionaries following LangGraph patterns
+- **Preserved functionality**: ResultEnvelope objects pass through unchanged
+- **Error handling**: Tool failures captured in state updates with proper error messages
 
 API keys are managed via environment variables:
 ```bash
@@ -76,6 +100,17 @@ export DEEPSEEK_API_KEY="your-deepseek-key"
 
 Provider selection and model settings are configured in `profiles/llm_config.yaml`.
 
+## Current Implementation Status
+
+**Completed (Following LangGraph Best Practices):**
+- ✅ LangGraph state machine with proper reducers (`add_messages`, `add_unique`)
+- ✅ Nodes return dict updates instead of full state objects
+- ✅ Multi-LLM support (Gemini, DeepSeek, local) with proper SecretStr handling
+- ✅ Phase-specific tool access and execution
+- ✅ State persistence via LangGraph checkpoints
+- ✅ Error handling with structured error state updates
+- ✅ Clean codebase with unused functions removed
+
 ## Deferred Features
 
 Features planned for future development beyond MVP:
@@ -84,4 +119,5 @@ Features planned for future development beyond MVP:
 - Remote submission/monitoring
 - Additional calculation engines beyond QE
 - XML deep parsing for QE outputs
+- Advanced ToolNode integration patterns
 - Comprehensive documentation, tests, and examples
