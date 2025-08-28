@@ -6,8 +6,6 @@ from typing_extensions import TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
-from .errors import AgentError
-
 
 def add_unique(existing: list, new: list) -> list:
     """Add items avoiding duplicates while preserving order.
@@ -60,7 +58,6 @@ class AgentState(TypedDict):
     
     # Additional fields for workflow management
     user_input: Optional[str]
-    needs_approval: bool
     last_tool_result: Optional[Dict[str, Any]]
     session_id: Optional[str]
     
@@ -87,7 +84,6 @@ def create_initial_state(
         context={},
         llm_provider=llm_provider,
         user_input=None,
-        needs_approval=True,
         last_tool_result=None,
         session_id=session_id,
         tool_proposals=None,
@@ -96,31 +92,3 @@ def create_initial_state(
     )
 
 
-def validate_state(state: AgentState) -> List[AgentError]:
-    """Validate agent state and return any errors found."""
-    errors = []
-    
-    # Check required fields
-    if not state.get("workspace"):
-        from .errors import ValidationError
-        errors.append(ValidationError("Workspace path is required", field="workspace"))
-    
-    if not state.get("phase"):
-        from .errors import ValidationError
-        errors.append(ValidationError("Phase is required", field="phase"))
-    
-    # Validate phase value
-    valid_phases = ["PLAN", "PREPARE", "POSTRUN", "ARCHIVE"]
-    if state.get("phase") not in valid_phases:
-        from .errors import ValidationError
-        errors.append(ValidationError(
-            f"Invalid phase: {state.get('phase')}. Must be one of {valid_phases}",
-            field="phase"
-        ))
-    
-    # Validate messages list
-    if not isinstance(state.get("messages", []), list):
-        from .errors import ValidationError
-        errors.append(ValidationError("Messages must be a list", field="messages"))
-    
-    return errors

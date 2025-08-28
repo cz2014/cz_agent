@@ -231,10 +231,7 @@ class TestCoreWorkflow:
             llm_provider="local"
         )
         
-        # Test state validation
-        from agent.state import validate_state
-        errors = validate_state(state)
-        assert len(errors) == 0, f"Initial state validation failed: {errors}"
+        # Test state structure (validation function removed)
         
         # Verify state structure
         assert state["phase"] == "PLAN"

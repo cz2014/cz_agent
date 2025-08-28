@@ -8,9 +8,9 @@ import datetime
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from typing import cast
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
+from langgraph.types import interrupt, Command
 
 from .state import AgentState
 from .tools import get_tools_for_phase
@@ -140,113 +140,121 @@ class PlanNode(BaseNode):
         super().__init__("plan", llm_provider, config_path)
     
     def execute(self, state: AgentState) -> dict:
-        """Execute planning phase."""
-        # Base update with phase
-        updates = {"phase": "PLAN"}
-        
+        """Execute planning phase with interrupt-based approval."""
         try:
             # Setup workspace if needed
             workspace_result = fs_workspace(state["workspace"])
             if not workspace_result.ok:
                 error_msg = f"Workspace setup failed: {workspace_result.errors}"
-                return {**updates, **self._build_error_update(error_msg, "Failed to setup workspace. Please check the path and permissions.")}
+                return {"phase": "PLAN", **self._build_error_update(error_msg, "Failed to setup workspace. Please check the path and permissions.")}
             
-            # Get user input
+            # Get conversation messages for refinement loop
+            messages = list(state.get("messages", []))
             user_input = state.get("user_input", "")
             
-            # Check if this is an approval
-            if user_input and "approve" in user_input.lower():
-                approval_updates = self._build_approval_updates(state)
-                return {**updates, **approval_updates}
-            
-            # Check if user provided new requirements
+            # Add initial user input to messages if new request
             if user_input and not state.get("plan"):
-                plan_updates = self._build_plan_updates(state, user_input)
-                return {**updates, **plan_updates}
+                messages.append(HumanMessage(content=user_input))
             
-            # Check if plan exists and needs approval
-            plan = state.get("plan")
-            if plan and state.get("needs_approval", True):
-                response = self._format_plan_for_approval(plan)
-                return {**updates, **self._build_response_update(response)}
+            # Refinement loop with interrupt
+            while True:
+                # Generate or refine plan
+                plan, tool_proposals = self._generate_or_refine_plan(state, messages)
+                
+                # Save plan to file
+                plan_path = Path(state["workspace"]) / "manifests" / "plan.json"
+                plan_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(plan_path, 'w') as f:
+                    json.dump(plan, f, indent=2)
+                
+                # Interrupt for user review
+                user_response = interrupt({
+                    "type": "plan_review",
+                    "plan": plan,
+                    "tool_proposals": tool_proposals
+                })
+                
+                # Handle user response
+                if user_response["action"] == "approve":
+                    break  # Exit refinement loop
+                else:
+                    # Add refinement feedback to conversation
+                    messages.append(HumanMessage(content=user_response["feedback"]))
             
-            # Default response for PLAN phase
-            response = "Please describe your calculation requirements (e.g., 'SCF calculation for MoS2 monolayer')."
-            return {**updates, **self._build_response_update(response)}
+            # Plan approved - signal transition to PREPARE
+            return {
+                "phase": "PREPARE",
+                "plan": plan,
+                "messages": messages,
+                "tool_proposals": tool_proposals,
+                "artifacts": [str(plan_path)],
+                **self._build_response_update("Plan approved! Generating inputs and SLURM script...")
+            }
             
         except Exception as e:
             error_msg = f"Planning error: {str(e)}"
-            return {**updates, **self._build_error_update(error_msg, f"Planning failed: {str(e)}")}
+            return {"phase": "PLAN", **self._build_error_update(error_msg, f"Planning failed: {str(e)}")}
     
-    def _build_approval_updates(self, state: AgentState) -> dict:
-        """Build state updates for plan approval."""
-        if state.get("plan"):
-            return {
-                "needs_approval": False,
-                **self._build_response_update("Plan approved! Moving to input generation...")
-            }
-        else:
-            return self._build_response_update("No plan to approve. Please provide your calculation requirements first.")
-    
-    def _build_plan_updates(self, state: AgentState, user_input: str) -> dict:
-        """Build state updates for plan creation using LLM intelligence."""
+    def _generate_or_refine_plan(self, state: AgentState, messages: List) -> tuple[dict, list]:
+        """Generate initial plan or refine existing plan based on messages."""
         try:
-            # Check LLM availability
             if self.llm is None:
-                error_msg = "LLM initialization failed, cannot create plan"
-                return self._build_error_update(error_msg, "Failed to initialize LLM. Please check configuration.")
+                # Fallback plan if LLM is not available
+                plan = {
+                    "task": "scf",
+                    "structure": "unknown_structure",
+                    "parameters": {"ecutwfc": 60.0, "k_grid": [12, 12, 1], "xc_functional": "pbe"},
+                    "resources": {"nodes": 1, "ntasks_per_node": 48, "time": "02:00:00"},
+                    "workspace": state["workspace"],
+                    "timestamp": datetime.datetime.now().isoformat()
+                }
+                tool_proposals = [
+                    {"name": "make_input", "args": {"task": "scf", "structure": "unknown_structure"}},
+                    {"name": "emit_single", "args": {"save_path": f"{state['workspace']}/scripts/run.sbatch"}}
+                ]
+                return plan, tool_proposals
             
-            # Use structured output to extract plan from user input
+            # Use structured LLM output for plan extraction
             structured_llm = self.llm.with_structured_output(PlanAnalysis)
             
-            # Build messages for LLM
+            # Build system prompt
             system_prompt = self._get_plan_extraction_prompt()
-            messages = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_input)
-            ]
+            conversation = [SystemMessage(content=system_prompt)] + messages
             
-            # Actually invoke the LLM!
-            result = structured_llm.invoke(messages)
-            # Type assertion for the structured output
+            # Get LLM response
+            result = structured_llm.invoke(conversation)
             plan_analysis = result if isinstance(result, PlanAnalysis) else PlanAnalysis.model_validate(result)
             
-            # Convert Pydantic models to dictionaries for state storage
+            # Convert to dict format for state storage
             plan = plan_analysis.plan.model_dump()
             plan["workspace"] = state["workspace"]
             plan["timestamp"] = datetime.datetime.now().isoformat()
             
-            # Convert tool proposals to expected format
+            # Convert tool proposals
             tool_proposals = [
-                {
-                    "name": proposal.tool,
-                    "args": proposal.args
-                }
+                {"name": proposal.tool, "args": proposal.args}
                 for proposal in plan_analysis.tool_proposals
             ]
             
-            # Save plan to file
-            plan_path = Path(state["workspace"]) / "manifests" / "plan.json"
-            plan_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(plan_path, 'w') as f:
-                json.dump(plan, f, indent=2)
-            
-            # Format response
-            response = self._format_llm_analysis_response(plan_analysis)
-            
-            return {
-                "plan": plan,
-                "needs_approval": True,
-                "tool_proposals": tool_proposals,
-                "artifacts": [str(plan_path)],
-                **self._build_response_update(response)
-            }
+            return plan, tool_proposals
             
         except Exception as e:
-            # Fallback to basic plan creation on error
-            error_msg = f"LLM plan extraction failed: {str(e)}"
-            print(f"Warning: {error_msg}, falling back to basic plan")
-            return self._build_fallback_plan_updates(state, user_input)
+            print(f"Warning: LLM plan generation failed: {e}, using fallback")
+            # Return fallback plan
+            plan = {
+                "task": "scf",
+                "structure": "unknown_structure", 
+                "parameters": {"ecutwfc": 60.0, "k_grid": [12, 12, 1], "xc_functional": "pbe"},
+                "resources": {"nodes": 1, "ntasks_per_node": 48, "time": "02:00:00"},
+                "workspace": state["workspace"],
+                "timestamp": datetime.datetime.now().isoformat()
+            }
+            tool_proposals = [
+                {"name": "make_input", "args": {"task": "scf", "structure": "unknown_structure"}},
+                {"name": "emit_single", "args": {"save_path": f"{state['workspace']}/scripts/run.sbatch"}}
+            ]
+            return plan, tool_proposals
+    
     
     def _get_plan_extraction_prompt(self) -> str:
         """Get system prompt for plan extraction."""
@@ -309,36 +317,6 @@ If the request is unclear, ask clarifying questions."""
         
         return response
     
-    def _build_fallback_plan_updates(self, state: AgentState, user_input: str) -> dict:
-        """Fallback plan creation when LLM fails."""
-        import datetime
-        plan = {
-            "user_request": user_input,
-            "task": "scf",
-            "structure": "unknown_structure", 
-            "parameters": {"ecutwfc": 60.0, "k_grid": [8, 8, 8], "xc_functional": "pbe"},
-            "resources": {"nodes": 1, "ntasks_per_node": 48, "time": "02:00:00"},
-            "workspace": state["workspace"],
-            "timestamp": datetime.datetime.now().isoformat(),
-            "description": "Fallback plan - please review parameters"
-        }
-        
-        tool_proposals = [
-            {"name": "make_input", "args": {"task": plan["task"], "structure": plan["structure"], "workspace": plan["workspace"]}},
-            {"name": "emit_single", "args": {"workspace": plan["workspace"]}}
-        ]
-        
-        response = "**Fallback Plan Created** (LLM analysis failed)\n\n"
-        response += "Please review and modify this basic plan as needed:\n\n"
-        response += self._format_plan_for_approval(plan)
-        
-        return {
-            "plan": plan,
-            "needs_approval": True,
-            "tool_proposals": tool_proposals,
-            "artifacts": [],
-            **self._build_response_update(response)
-        }
     
     def _format_plan_with_proposals(self, plan: Dict[str, Any], tool_proposals: List[Dict[str, Any]]) -> str:
         """Format plan with tool proposals for user approval."""
@@ -375,7 +353,24 @@ If the request is unclear, ask clarifying questions."""
         response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
         response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
         
-        response += "\n**Approve this plan?** (type 'approve' to continue)"
+        return response
+    
+    def _format_plan_for_display(self, plan: Dict[str, Any]) -> str:
+        """Format plan for display without approval prompt."""
+        response = f"• **Task:** {plan.get('task', 'unknown')}\n"
+        response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
+        
+        params = plan.get('parameters', {})
+        response += f"• **Parameters:**\n"
+        response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
+        response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
+        response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
+        
+        resources = plan.get('resources', {})
+        response += f"• **Resources:**\n"
+        response += f"  - nodes: {resources.get('nodes', 1)}\n"
+        response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
+        response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
         
         return response
 
@@ -405,6 +400,15 @@ class PrepareNode(BaseNode):
             plan = state.get("plan")
             if not plan:
                 return {**updates, **self._build_response_update("No approved plan found. Please go back to planning phase.")}
+            
+            # Display plan and last response at start of PREPARE phase
+            plan_display = self._format_plan_for_display(plan)
+            display_text = f"**Approved Plan:**\n{plan_display}\n\n"
+            
+            if state.get("last_response"):
+                display_text += f"**LLM Analysis:** {state['last_response']}\n\n"
+            
+            display_text += "Generating QE inputs and SLURM script...\n"
             
             # Use LLM to determine what tools to execute
             messages = state.get("messages", [])
@@ -468,16 +472,30 @@ class PrepareNode(BaseNode):
                     # No more tool calls, we're done
                     break
             
-            # Build final response
-            response_text = f"**Tool Loop Complete:**\n\n"
-            response_text += f"Executed {total_tool_calls} tools across {iteration + 1} iterations.\n"
-            response_text += "Files ready for HPC submission!"
+            # After tool execution completes, interrupt for HPC submission
+            script_path = None
+            for artifact in all_artifacts:
+                if 'sbatch' in artifact or 'script' in artifact.lower():
+                    script_path = artifact
+                    break
             
+            if not script_path:
+                script_path = f"{state['workspace']}/scripts/run_all.sbatch"
+            
+            # Interrupt for HPC wait
+            user_response = interrupt({
+                "type": "await_hpc",
+                "script_path": script_path,
+                "outputs_dir": f"{state['workspace']}/outputs",
+                "message": f"Submit job: sbatch {script_path}"
+            })
+            
+            # After resume, signal transition to POSTRUN
             return {
-                **updates,
+                "phase": "POSTRUN",
                 "messages": conversation[2:],  # Skip system/plan msgs, return conversation
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                **self._build_response_update(response_text)
+                **self._build_response_update("Ready to analyze results!")
             }
             
         except Exception as e:
@@ -532,12 +550,22 @@ class PrepareNode(BaseNode):
                     for instruction in slurm_result.data["instructions"]:
                         response += f"• {instruction}\n"
             
-            response += "\nFiles ready for submission!"
+            # Get script path for interrupt
+            script_path = slurm_result.data.get("script_path", f"{state['workspace']}/scripts/run_all.sbatch") if slurm_result.data else f"{state['workspace']}/scripts/run_all.sbatch"
             
+            # Interrupt for HPC wait
+            user_response = interrupt({
+                "type": "await_hpc",
+                "script_path": script_path,
+                "outputs_dir": f"{state['workspace']}/outputs",
+                "message": f"Submit job: sbatch {script_path}"
+            })
+            
+            # After resume, signal transition to POSTRUN
             return {
-                **updates,
+                "phase": "POSTRUN",
                 "artifacts": artifacts,
-                **self._build_response_update(response)
+                **self._build_response_update("Ready to analyze results!")
             }
             
         except Exception as e:
@@ -666,6 +694,25 @@ class PrepareNode(BaseNode):
                 "qe_executable": "pw.x",
                 "launcher": "mpirun"
             }
+    
+    def _format_plan_for_display(self, plan: Dict[str, Any]) -> str:
+        """Format plan for display without approval prompt."""
+        response = f"• **Task:** {plan.get('task', 'unknown')}\n"
+        response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
+        
+        params = plan.get('parameters', {})
+        response += f"• **Parameters:**\n"
+        response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
+        response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
+        response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
+        
+        resources = plan.get('resources', {})
+        response += f"• **Resources:**\n"
+        response += f"  - nodes: {resources.get('nodes', 1)}\n"
+        response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
+        response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
+        
+        return response
 
 
 class PostrunNode(BaseNode):

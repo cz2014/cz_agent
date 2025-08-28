@@ -102,44 +102,34 @@ class AgentGraph:
     
     def _route_from_plan(self, state: AgentState) -> str:
         """Determine next step from PLAN phase."""
-        # Check for explicit user transition request
-        user_input = state.get("user_input", "").lower()
+        # The node itself handles approval via interrupts
+        # Router just follows the phase set by the node
+        phase = state.get("phase", "PLAN")
         
-        if "archive" in user_input or "quit" in user_input or "exit" in user_input:
-            return "archive"
-        elif "postrun" in user_input or "parse" in user_input or "analyze" in user_input:
-            return "postrun"
-        elif self._is_plan_approved(state) or "approve" in user_input or "generate" in user_input:
+        if phase == "PREPARE":
             return "prepare"
-        elif "end" in user_input or "done" in user_input:
-            return "end"
-        
-        # Stay in plan if approval is still needed
-        if state.get("needs_approval", True):
-            return "stay"
-        
-        # Default: move to prepare if approved
-        return "prepare" if self._is_plan_approved(state) else "stay"
+        elif phase == "ARCHIVE":
+            return "archive"
+        elif phase == "POSTRUN":
+            return "postrun"
+        else:
+            return "stay"  # Stay in PLAN by default
     
-    def _is_plan_approved(self, state: AgentState) -> bool:
-        """Check if current plan is approved."""
-        return state.get("plan") is not None and not state.get("needs_approval", True)
     
     def _route_from_prepare(self, state: AgentState) -> str:
         """Determine next step from PREPARE phase."""
-        user_input = state.get("user_input", "").lower()
+        # The node itself handles HPC wait via interrupts
+        # Router just follows the phase set by the node
+        phase = state.get("phase", "PREPARE")
         
-        if "plan" in user_input or "change" in user_input or "modify" in user_input:
-            return "plan"
-        elif "archive" in user_input or "quit" in user_input:
-            return "archive"
-        elif "postrun" in user_input or "parse" in user_input or "results" in user_input:
+        if phase == "POSTRUN":
             return "postrun"
-        elif "end" in user_input or "done" in user_input:
-            return "end"
-        
-        # Default: stay in prepare unless user indicates otherwise
-        return "stay"
+        elif phase == "PLAN":
+            return "plan"
+        elif phase == "ARCHIVE":
+            return "archive"
+        else:
+            return "stay"  # Stay in PREPARE by default
     
     def _route_from_postrun(self, state: AgentState) -> str:
         """Determine next step from POSTRUN phase."""
@@ -218,7 +208,7 @@ class AgentGraph:
                 "phase": result.get("phase"),
                 "artifacts": result.get("artifacts", []),
                 "errors": result.get("errors", []),
-                "needs_approval": result.get("needs_approval", False)
+                "__interrupt__": result.get("__interrupt__", None)  # Include interrupts
             }
             
         except Exception as e:
@@ -227,7 +217,7 @@ class AgentGraph:
                 "phase": state.get("phase", "UNKNOWN"),
                 "artifacts": [],
                 "errors": [str(e)],
-                "needs_approval": False
+                "__interrupt__": None
             }
     
     def get_state(self, session_id: str = "default") -> Optional[AgentState]:
@@ -238,6 +228,32 @@ class AgentGraph:
             return current_state.values if current_state.values else None
         except Exception:
             return None
+    
+    async def resume_from_interrupt(self, resume_data: dict, session_id: str = "default") -> Dict[str, Any]:
+        """Resume graph execution from an interrupt with provided data."""
+        try:
+            config = {"configurable": {"thread_id": session_id}}
+            from langgraph.types import Command
+            
+            # Resume with the provided data
+            result = await self.compiled_graph.ainvoke(Command(resume=resume_data), config)
+            
+            return {
+                "response": result.get("last_response", "Resumed processing..."),
+                "phase": result.get("phase"),
+                "artifacts": result.get("artifacts", []),
+                "errors": result.get("errors", []),
+                "__interrupt__": result.get("__interrupt__", None)
+            }
+            
+        except Exception as e:
+            return {
+                "response": f"Error resuming from interrupt: {str(e)}",
+                "phase": "UNKNOWN",
+                "artifacts": [],
+                "errors": [str(e)],
+                "__interrupt__": None
+            }
     
     async def stream_user_input(
         self,

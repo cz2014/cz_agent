@@ -126,6 +126,11 @@ Type your request or command below.
                     workspace=str(self.context.workspace)
                 )
             
+            # Check for interrupts first
+            if result.get("__interrupt__"):
+                await self._handle_interrupt(result["__interrupt__"])
+                return
+            
             # Display response
             if result.get("response"):
                 response_md = Markdown(result["response"])
@@ -147,6 +152,60 @@ Type your request or command below.
             
         except Exception as e:
             self.console.print(f"[red]Processing error: {e}[/red]")
+    
+    async def _handle_interrupt(self, interrupt_data: list) -> None:
+        """Handle interrupt from the graph."""
+        if not interrupt_data:
+            return
+        
+        # Get the interrupt payload
+        interrupt_payload = interrupt_data[0]["value"]
+        interrupt_type = interrupt_payload.get("type")
+        
+        if interrupt_type == "await_hpc":
+            await self._handle_hpc_wait_interrupt(interrupt_payload)
+        else:
+            self.console.print(f"[yellow]Unknown interrupt type: {interrupt_type}[/yellow]")
+    
+    async def _handle_hpc_wait_interrupt(self, payload: dict) -> None:
+        """Handle HPC wait interrupt."""
+        print(payload["message"])
+        print(f"Outputs will be in: {payload['outputs_dir']}")
+        print("\nPress Enter when jobs are complete...")
+        input()
+        
+        # Resume to POSTRUN
+        await self._resume_with_data({"status": "complete"})
+    
+    async def _resume_with_data(self, resume_data: dict) -> None:
+        """Resume graph with provided data."""
+        try:
+            with self.console.status("[dim]Resuming...[/dim]", spinner="dots"):
+                result = await self.agent_graph.resume_from_interrupt(
+                    resume_data=resume_data,
+                    session_id=self.context.session_id
+                )
+            
+            # Handle the resume result (might contain another interrupt)
+            if result.get("__interrupt__"):
+                await self._handle_interrupt(result["__interrupt__"])
+            else:
+                # Display final response
+                if result.get("response"):
+                    response_md = Markdown(result["response"])
+                    self.console.print(Panel(response_md, title=f"Agent ({result.get('phase', 'Unknown')})", border_style="green"))
+                
+                # Show artifacts
+                if result.get("artifacts"):
+                    artifacts_text = Text("Generated files:\n", style="bold")
+                    for artifact in result["artifacts"]:
+                        artifacts_text.append(f"  • {artifact}\n", style="dim")
+                    self.console.print(artifacts_text)
+                
+                self.console.print()
+                
+        except Exception as e:
+            self.console.print(f"[red]Resume error: {e}[/red]")
     
     def handle_command(self, user_input: str) -> bool:
         """Handle special commands. Returns True if command was handled."""
@@ -182,11 +241,8 @@ Type your request or command below.
         
         while True:
             try:
-                # Get user input
+                # Get user input (allow empty input for approval)
                 user_input = Prompt.ask("[bold blue]cz_agent[/bold blue]")
-                
-                if not user_input.strip():
-                    continue
                 
                 # Handle special commands
                 if self.handle_command(user_input):

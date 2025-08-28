@@ -10,17 +10,19 @@ This is a single-agent, chat-style CLI system powered by **LangGraph** for runni
 
 The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
 
-1. **PLAN** - User request intake, plan proposal, and approval gate
-2. **PREPARE** - Generate QE inputs and emit a single sbatch script
+1. **PLAN** - User request intake, plan proposal, and interrupt-based approval with refinement loop
+2. **PREPARE** - Generate QE inputs and emit a single sbatch script with interrupt-based HPC wait
 3. **POSTRUN** - Parse outputs, analyze, and visualize results
 4. **ARCHIVE** - Optional bundling and cleanup
 
 Key features:
 - **LangGraph state machine** with automatic checkpointing and streaming responses
+- **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`
 - **Multi-LLM support**: Gemini (default), DeepSeek, and local models
 - **Automatic tool calling**: LLM-driven parameter extraction and tool selection
 - **Node-specific tool access**: Different phases access different tool subsets
-- **Proposal/approval workflow**: Preview changes before execution
+- **Interactive plan refinement**: Press Enter to approve, type feedback to refine plans iteratively
+- **HPC wait management**: System pauses for manual job submission, resumes after completion
 - 7 minimal MCP tools (core, QE, visualization, SLURM, user extensions)
 - Natural language interaction with streaming responses (no command memorization)
 - User-extensible functions via docstring-described tools
@@ -104,11 +106,16 @@ Provider selection and model settings are configured in `profiles/llm_config.yam
 
 **Completed (Following LangGraph Best Practices):**
 - ✅ LangGraph state machine with proper reducers (`add_messages`, `add_unique`)
+- ✅ **Native interrupt-based human-in-the-loop workflow** using `interrupt()` and `Command(resume=...)`
+- ✅ **Plan approval with iterative refinement** - press Enter to approve, type feedback to refine
+- ✅ **HPC wait interrupts** - pause for manual job submission, resume after completion
 - ✅ Nodes return dict updates instead of full state objects
 - ✅ Multi-LLM support (Gemini, DeepSeek, local) with proper SecretStr handling
 - ✅ Phase-specific tool access and execution
-- ✅ State persistence via LangGraph checkpoints
+- ✅ State persistence via LangGraph checkpoints (interrupt-compatible)
 - ✅ Error handling with structured error state updates
+- ✅ **Simplified graph routing** based on phase fields set by nodes
+- ✅ **Removed string-based approval logic** (`needs_approval` field eliminated)
 - ✅ Clean codebase with unused functions removed
 
 ## Deferred Features

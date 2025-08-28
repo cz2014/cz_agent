@@ -25,21 +25,21 @@
 
 ## 2) LangGraph State Machine & Lifecycle Model
 
-The system uses **LangGraph** to implement a **four-phase state machine**, with **non‑linear transitions** allowing users to move between phases fluidly. **LangGraph handles state persistence**, checkpointing, and streaming responses automatically. **Approval is handled inside the PLAN phase**.
+The system uses **LangGraph** to implement a **four-phase state machine**, with **non‑linear transitions** allowing users to move between phases fluidly. **LangGraph handles state persistence**, checkpointing, and streaming responses automatically. **Human-in-the-loop workflow is implemented via native LangGraph interrupts**.
 
 ### Phases
 
-1. **PLAN** — intake, assumptions, plan proposal, **approval gate**; writes `plan.json`.
-2. **PREPARE** — generate QE inputs and **emit a single `sbatch` script**; writes artifacts manifest.
-3. **POSTRUN** — on user’s return: parse outputs, analyze, and visualize; can be re‑entered as more results appear.
+1. **PLAN** — intake, assumptions, plan proposal with **interrupt-based approval and refinement loop**; writes `plan.json`.
+2. **PREPARE** — generate QE inputs and **emit a single `sbatch` script** with **interrupt-based HPC wait**; writes artifacts manifest.
+3. **POSTRUN** — on user's return: parse outputs, analyze, and visualize; can be re‑entered as more results appear.
 4. **ARCHIVE** — optional tidy/bundle to close out a study and clean checkpoints.
 
 ### Allowed transitions 
 
-* **PLAN → PREPARE** (after approval)
+* **PLAN → PREPARE** (after interrupt-based approval)
 * **PLAN → POSTRUN** (if user already has results to parse)
 * **PLAN → ARCHIVE** (abort/close)
-* **PREPARE → POSTRUN** (user runs jobs and returns)
+* **PREPARE → POSTRUN** (after interrupt-based HPC wait completion)
 * **PREPARE → PLAN** (user changes objectives or parameters)
 * **PREPARE → ARCHIVE** (close without running)
 * **POSTRUN → PLAN** (user decides on new calculations based on partial results)
@@ -74,7 +74,6 @@ class AgentState(TypedDict):
     llm_provider: str  # gemini, deepseek, local
     # Workflow management fields
     user_input: Optional[str]
-    needs_approval: bool
     last_tool_result: Optional[Dict[str, Any]]
     session_id: Optional[str]
     # Tool calling workflow fields
@@ -84,10 +83,14 @@ class AgentState(TypedDict):
 ```
 
 **Key Implementation Details:**
+- **Native interrupt-based workflow**: Uses LangGraph's `interrupt()` and `Command(resume=...)` for human-in-the-loop interactions
+- **Plan approval with refinement**: Users press Enter to approve or type feedback to iteratively refine plans
+- **HPC wait interrupts**: System pauses after generating files, resumes when user completes job submission
 - **Nodes return dict updates only**: All workflow nodes return partial state updates (e.g., `{"phase": "PREPARE", "messages": [...]}`) instead of full state objects
 - **Reducers handle merging**: LangGraph automatically merges updates using built-in `add_messages` and custom `add_unique` reducers
 - **No direct state mutation**: Nodes build update dictionaries without mutating the state object
 - **Proper checkpointing**: State persistence works correctly with LangGraph's checkpoint system
+- **Removed needs_approval field**: No longer needed with interrupt-based approach
 
 
 ---
@@ -238,23 +241,40 @@ Data structures are defined by Python type definitions and validated through cod
 
 The user interacts in plain language through a **LangGraph-powered interface** with **streaming responses**. The agent infers intent, manages state transitions, and confirms before actions with side effects.
 
-**Illustrative dialogue (non‑binding, with streaming):**
+**Illustrative dialogue (interrupt-based workflow):**
 
 * **User:** "Scan In₂Se₃ bilayer along a1+a2 in 21 offsets, PBE, reasonable ecut/k‑grid; I'll submit jobs."
-  **Agent (PLAN):** *[Streaming]* "Analyzing request... Setting up bilayer structure... Estimating computational parameters... 
   
-  **Summary**: 21-point scan of In₂Se₃ bilayer with PBE+D2, ecutwfc=60Ry, k-grid=12×12×1. Approve or edit?"
-* **User:** "Set k‑grid to 9×9×1 and approve."
-  **Agent (PREPARE):** *[Streaming]* "Approved. Generating inputs... Creating manifest... Emitting SLURM script...
+  **Agent (PLAN):** *[Generates plan and interrupts]*
+  ```
+  Task: SCF calculation
+  Structure: In₂Se₃ bilayer
+  ecutwfc: 60 Ry
+  k-grid: [12, 12, 1]
   
-  **Generated**: 21 QE input files, single `run_all.sbatch` script ready at `scripts/run_all.sbatch`"
-* *(User runs jobs and returns later.)*
-  **User:** "Parse finished outputs and plot energy vs shift."
-  **Agent (POSTRUN):** *[Streaming]* "Collecting results... Found 18/21 completed... Analyzing energies... Creating plot...
+  Press Enter to approve, or type feedback to refine: use denser k-grid 24x24x1
+  ```
+
+* **Agent:** *[Refines plan and interrupts again]*
+  ```
+  Task: SCF calculation
+  Structure: In₂Se₃ bilayer
+  ecutwfc: 60 Ry
+  k-grid: [24, 24, 1]
   
-  **Results**: Minimum at offset [0.33, 0.67], ΔE_min = -2.1 meV. Plot saved to `figures/energy_vs_shift.png`"
-* **User:** "Add a few more offsets around the minimum, then regenerate inputs."
-  **Agent:** *[LangGraph transition: POSTRUN → PLAN → PREPARE]* "Planning refined scan around minimum... Generating 5 additional inputs... Updated `run_all.sbatch`"
+  Press Enter to approve, or type feedback to refine: [Enter pressed]
+  ```
+
+* **Agent (PREPARE):** *[Generates files and interrupts for HPC wait]*
+  ```
+  Submit job: sbatch /workspace/scripts/run_all.sbatch
+  Outputs will be in: /workspace/outputs
+  
+  Press Enter when jobs are complete... [User submits job and waits]
+  ```
+
+* **Agent (POSTRUN):** *[After user returns and presses Enter]*
+  "Found 21/21 completed calculations. Minimum at offset [0.33, 0.67], ΔE_min = -2.1 meV."
 
 ---
 
@@ -284,10 +304,11 @@ The user interacts in plain language through a **LangGraph-powered interface** w
 ## 8) Error Handling & Robustness (LangGraph Enhanced)
 
 * **LangGraph error handling**: Failed nodes return error updates in the standard format, allowing proper state persistence and recovery.
+* **Interrupt-safe error handling**: Errors during interrupt processing are properly captured and don't break the workflow.
 * All errors are captured in the `errors` field using the `add_unique` reducer, preventing duplicates while maintaining error history.
 * The agent never crashes on parser or plotting errors; it reports which files failed and why, and continues where safe.
-* **Automatic checkpointing**: State is preserved with proper reducers; resume from last successful state works correctly.
-* **LLM fallback**: If primary LLM fails, graceful degradation with informative error messages.
+* **Automatic checkpointing**: State is preserved with proper reducers; resume from last successful state works correctly even after interrupts.
+* **LLM fallback**: If primary LLM fails during plan generation, graceful degradation with informative error messages.
 * Idempotent generation and parsing: reruns safely overwrite artifacts.
 * **Robust state updates**: All nodes follow the pattern of returning `{"errors": [error_msg], "messages": [response], ...}` for consistent error handling.
 
