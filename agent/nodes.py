@@ -13,6 +13,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.types import interrupt, Command
 
 from .state import AgentState
+from .formatters import format_plan_summary, format_results
 from .tools import get_tools_for_phase
 from .schemas import QEPlan, PlanAnalysis
 
@@ -218,7 +219,7 @@ class PlanNode(BaseNode):
             structured_llm = self.llm.with_structured_output(PlanAnalysis)
             
             # Build system prompt
-            system_prompt = self._get_plan_extraction_prompt()
+            system_prompt = self._get_system_prompt()
             conversation = [SystemMessage(content=system_prompt)] + messages
             
             # Get LLM response
@@ -256,124 +257,10 @@ class PlanNode(BaseNode):
             return plan, tool_proposals
     
     
-    def _get_plan_extraction_prompt(self) -> str:
-        """Get system prompt for plan extraction."""
-        return """You are an expert in computational materials science using Quantum ESPRESSO.
-
-Analyze the user's request and extract:
-1. The type of calculation needed (scf, relax, nscf, bands)
-2. The material structure being studied
-3. Appropriate computational parameters
-4. Required HPC resources
-5. Tool calls needed to execute the plan
-
-Be intelligent about parameter choices:
-- For 2D materials, use k-grids like [12, 12, 1]
-- For bulk materials, use [8, 8, 8] or similar
-- Choose ecutwfc based on pseudopotentials (typically 40-80 Ry)
-- Select appropriate XC functionals (PBE, PBE+D2, etc.)
-
-Propose the minimal tool calls needed:
-- make_input: to generate QE input files
-- emit_single: to create the SLURM script
-
-If the request is unclear, ask clarifying questions."""
-    
-    def _format_llm_analysis_response(self, analysis: PlanAnalysis) -> str:
-        """Format LLM analysis for user approval."""
-        response = f"**Analysis:** {analysis.analysis}\n\n"
-        response += f"**Plan:** {analysis.plan.description}\n\n"
-        
-        # Plan details
-        response += "**Calculation Details:**\n"
-        response += f"• Task: {analysis.plan.task}\n"
-        response += f"• Structure: {analysis.plan.structure}\n"
-        response += f"• ecutwfc: {analysis.plan.parameters.ecutwfc} Ry\n"
-        response += f"• k-grid: {analysis.plan.parameters.k_grid}\n"
-        response += f"• XC functional: {analysis.plan.parameters.xc_functional}\n\n"
-        
-        # Resource requirements
-        response += "**Resources:**\n"
-        response += f"• Nodes: {analysis.plan.resources.nodes}\n"
-        response += f"• Tasks per node: {analysis.plan.resources.ntasks_per_node}\n"
-        response += f"• Time limit: {analysis.plan.resources.time}\n\n"
-        
-        # Tool proposals
-        if analysis.tool_proposals:
-            response += "**Proposed Actions:**\n"
-            for i, proposal in enumerate(analysis.tool_proposals, 1):
-                response += f"{i}. **{proposal.tool}**: {proposal.justification}\n"
-            response += "\n"
-        
-        # Questions if any
-        if analysis.questions:
-            response += "**Questions:**\n"
-            for q in analysis.questions:
-                response += f"• {q}\n"
-            response += "\n"
-        
-        response += f"**Confidence:** {analysis.confidence:.1%}\n\n"
-        response += "**Approve this plan?** (type 'approve' to execute the proposed actions)"
-        
-        return response
     
     
-    def _format_plan_with_proposals(self, plan: Dict[str, Any], tool_proposals: List[Dict[str, Any]]) -> str:
-        """Format plan with tool proposals for user approval."""
-        response = "**LLM Analysis:**\n"
-        response += f"{plan.get('llm_analysis', 'No analysis available')}\n\n"
-        
-        if tool_proposals:
-            response += "**Proposed Actions:**\n"
-            for i, proposal in enumerate(tool_proposals, 1):
-                response += f"{i}. **{proposal['name']}**\n"
-                for key, value in proposal['args'].items():
-                    response += f"   - {key}: {value}\n"
-                response += "\n"
-        
-        response += "**Approve this plan?** (type 'approve' to execute the proposed actions)"
-        return response
     
     
-    def _format_plan_for_approval(self, plan: Dict[str, Any]) -> str:
-        """Format plan for user approval."""
-        response = "**Calculation Plan:**\n\n"
-        response += f"• **Task:** {plan.get('task', 'unknown')}\n"
-        response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
-        
-        params = plan.get('parameters', {})
-        response += f"• **Parameters:**\n"
-        response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
-        response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
-        response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
-        
-        resources = plan.get('resources', {})
-        response += f"• **Resources:**\n"
-        response += f"  - nodes: {resources.get('nodes', 1)}\n"
-        response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
-        response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
-        
-        return response
-    
-    def _format_plan_for_display(self, plan: Dict[str, Any]) -> str:
-        """Format plan for display without approval prompt."""
-        response = f"• **Task:** {plan.get('task', 'unknown')}\n"
-        response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
-        
-        params = plan.get('parameters', {})
-        response += f"• **Parameters:**\n"
-        response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
-        response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
-        response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
-        
-        resources = plan.get('resources', {})
-        response += f"• **Resources:**\n"
-        response += f"  - nodes: {resources.get('nodes', 1)}\n"
-        response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
-        response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
-        
-        return response
-
 
 class PrepareNode(BaseNode):
     """PREPARE phase: generate inputs and SLURM script."""
@@ -402,7 +289,7 @@ class PrepareNode(BaseNode):
                 return {**updates, **self._build_response_update("No approved plan found. Please go back to planning phase.")}
             
             # Display plan and last response at start of PREPARE phase
-            plan_display = self._format_plan_for_display(plan)
+            plan_display = format_plan_summary(plan)
             display_text = f"**Approved Plan:**\n{plan_display}\n\n"
             
             if state.get("last_response"):
@@ -695,24 +582,6 @@ class PrepareNode(BaseNode):
                 "launcher": "mpirun"
             }
     
-    def _format_plan_for_display(self, plan: Dict[str, Any]) -> str:
-        """Format plan for display without approval prompt."""
-        response = f"• **Task:** {plan.get('task', 'unknown')}\n"
-        response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
-        
-        params = plan.get('parameters', {})
-        response += f"• **Parameters:**\n"
-        response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
-        response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
-        response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
-        
-        resources = plan.get('resources', {})
-        response += f"• **Resources:**\n"
-        response += f"  - nodes: {resources.get('nodes', 1)}\n"
-        response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
-        response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
-        
-        return response
 
 
 class PostrunNode(BaseNode):
@@ -720,9 +589,18 @@ class PostrunNode(BaseNode):
     
     def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
         super().__init__("postrun", llm_provider, config_path)
+        
+        # Initialize ToolNode for robust tool execution
+        try:
+            from langgraph.prebuilt import ToolNode
+            postrun_tools = get_tools_for_phase("POSTRUN")
+            self.tool_node = ToolNode(postrun_tools) if postrun_tools else None
+        except ImportError:
+            print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
+            self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:
-        """Execute postrun analysis phase."""
+        """Execute postrun analysis phase using LLM-driven tool calls."""
         # Base update with phase
         updates = {"phase": "POSTRUN"}
         
@@ -732,47 +610,112 @@ class PostrunNode(BaseNode):
             if not outputs_dir.exists():
                 return {**updates, **self._build_response_update("No outputs directory found. Please run calculations first.")}
             
-            # Parse outputs
+            # Use LLM to determine what tools to execute for analysis
+            messages = state.get("messages", [])
+            
+            # Create a message to the LLM about analyzing results
+            system_msg = SystemMessage(
+                content=self._get_system_prompt()
+            )
+            analysis_msg = HumanMessage(
+                content=f"Analyze the calculation results in workspace: {state['workspace']}/outputs"
+            )
+            
+            # Implement tool loop pattern: model → tools → model until no more tool calls
+            if self.llm_with_tools is not None and self.tool_node is not None:
+                return self._execute_tool_loop(updates, state, system_msg, analysis_msg, messages)
+            else:
+                # LLM not available, fall back to direct parsing
+                return self._fallback_direct_analysis(updates, state)
+                
+        except Exception as e:
+            error_msg = f"Postrun error: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Analysis failed: {str(e)}")}
+    
+    def _execute_tool_loop(self, updates: dict, state: AgentState, 
+                          system_msg: SystemMessage, analysis_msg: HumanMessage, 
+                          messages: List[Any]) -> dict:
+        """Execute model-tools loop until no more tool calls are needed."""
+        try:
+            # Initialize conversation with system and analysis messages
+            conversation = [system_msg, analysis_msg]
+            if messages:
+                conversation.extend(messages[-3:])  # Add last 3 messages for context
+            
+            all_artifacts = []
+            total_tool_calls = 0
+            max_iterations = 5  # Prevent infinite loops
+            
+            for iteration in range(max_iterations):
+                # Invoke LLM
+                response = self.llm_with_tools.invoke(conversation)
+                conversation.append(response)
+                
+                # Check if LLM wants to call tools
+                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
+                    tool_calls = getattr(response, 'tool_calls', [])
+                    total_tool_calls += len(tool_calls)
+                    
+                    # Execute tools using ToolNode
+                    tool_state = {"messages": [response]}
+                    tool_result = self.tool_node.invoke(tool_state)
+                    
+                    # Add tool results to conversation
+                    tool_messages = tool_result.get("messages", [])
+                    conversation.extend(tool_messages)
+                    
+                    # Extract artifacts from this iteration
+                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
+                    all_artifacts.extend(iteration_artifacts)
+                    
+                else:
+                    # No more tool calls, we're done
+                    break
+            
+            # Build final response
+            return {
+                **updates,
+                "messages": conversation[2:],  # Skip system/analysis msgs, return conversation
+                "artifacts": list(set(all_artifacts)),  # Remove duplicates
+                **self._build_response_update("Analysis complete!")
+            }
+            
+        except Exception as e:
+            error_msg = f"Tool loop execution failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Tool loop failed: {str(e)}")}
+    
+    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
+        """Extract artifact paths from tool result messages."""
+        artifacts = []
+        for msg in messages:
+            if hasattr(msg, 'content') and isinstance(msg.content, str):
+                # Look for common file patterns in tool results
+                content = msg.content
+                if '.png' in content or '.pdf' in content or 'plot' in content or 'figure' in content:
+                    # This is a heuristic for visualization artifacts
+                    if 'figure' in content.lower() or 'plot' in content.lower():
+                        artifacts.append(f"figures/analysis_plot.png")
+        return list(set(artifacts))  # Remove duplicates
+    
+    def _fallback_direct_analysis(self, updates: dict, state: AgentState) -> dict:
+        """Fallback to direct parsing when LLM doesn't generate tool calls."""
+        try:
+            # Parse outputs directly
+            outputs_dir = Path(state["workspace"]) / "outputs"
             parse_result = collect(str(outputs_dir))
             if not parse_result.ok:
                 error_msg = f"Output parsing failed: {parse_result.errors}"
                 return {**updates, **self._build_error_update(error_msg, f"Failed to parse outputs: {'; '.join(parse_result.errors)}")}
             
-            # Format results
-            response = self._format_results(parse_result.data)
+            # Format results using the existing method
+            response = format_results(parse_result.data)
             
             return {**updates, **self._build_response_update(response)}
             
         except Exception as e:
-            error_msg = f"Postrun error: {str(e)}"
-            return {**updates, **self._build_error_update(error_msg, f"Analysis failed: {str(e)}")}
-    
-    def _format_results(self, results: Dict[str, Any]) -> str:
-        """Format parsing results for display."""
-        if not results:
-            return "No calculation results found."
-        
-        response = "**Calculation Results:**\n\n"
-        
-        for filename, data in results.items():
-            response += f"**{filename}:**\n"
-            if data.get("converged"):
-                response += "  ✓ Converged\n"
-            else:
-                response += "  ✗ Not converged\n"
-            
-            if data.get("final_energy"):
-                response += f"  • Energy: {data['final_energy']:.6f} Ry\n"
-            
-            if data.get("iterations"):
-                response += f"  • SCF iterations: {data['iterations']}\n"
-            
-            if data.get("errors"):
-                response += f"  • Errors: {', '.join(data['errors'])}\n"
-            
-            response += "\n"
-        
-        return response
+            error_msg = f"Fallback analysis failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Fallback failed: {str(e)}")}
+
 
 
 class ArchiveNode(BaseNode):
@@ -780,18 +723,117 @@ class ArchiveNode(BaseNode):
     
     def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
         super().__init__("archive", llm_provider, config_path)
+        
+        # Initialize ToolNode for robust tool execution
+        try:
+            from langgraph.prebuilt import ToolNode
+            archive_tools = get_tools_for_phase("ARCHIVE")
+            self.tool_node = ToolNode(archive_tools) if archive_tools else None
+        except ImportError:
+            print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
+            self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:
-        """Execute archive/cleanup phase."""
+        """Execute archive/cleanup phase using LLM-driven report generation."""
         # Base update with phase
         updates = {"phase": "ARCHIVE"}
         
+        try:
+            # Use LLM to generate comprehensive session report
+            messages = state.get("messages", [])
+            
+            # Create a message to the LLM about generating report
+            system_msg = SystemMessage(
+                content=self._get_system_prompt()
+            )
+            report_msg = HumanMessage(
+                content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
+                       f"Artifacts: {state.get('artifacts', [])}. Errors: {state.get('errors', [])}. "
+                       f"Previous phase: {state.get('phase', 'unknown')}"
+            )
+            
+            # Implement tool loop pattern: model → tools → model until no more tool calls
+            if self.llm_with_tools is not None and self.tool_node is not None:
+                return self._execute_tool_loop(updates, state, system_msg, report_msg, messages)
+            else:
+                # LLM not available, fall back to simple summary
+                return self._fallback_simple_summary(updates, state)
+                
+        except Exception as e:
+            error_msg = f"Archive error: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Archive failed: {str(e)}")}
+    
+    def _execute_tool_loop(self, updates: dict, state: AgentState, 
+                          system_msg: SystemMessage, report_msg: HumanMessage, 
+                          messages: List[Any]) -> dict:
+        """Execute model-tools loop until no more tool calls are needed."""
+        try:
+            # Initialize conversation with system and report messages
+            conversation = [system_msg, report_msg]
+            if messages:
+                conversation.extend(messages[-3:])  # Add last 3 messages for context
+            
+            all_artifacts = []
+            total_tool_calls = 0
+            max_iterations = 3  # Archive is simpler, fewer iterations needed
+            
+            for iteration in range(max_iterations):
+                # Invoke LLM
+                response = self.llm_with_tools.invoke(conversation)
+                conversation.append(response)
+                
+                # Check if LLM wants to call tools
+                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
+                    tool_calls = getattr(response, 'tool_calls', [])
+                    total_tool_calls += len(tool_calls)
+                    
+                    # Execute tools using ToolNode
+                    tool_state = {"messages": [response]}
+                    tool_result = self.tool_node.invoke(tool_state)
+                    
+                    # Add tool results to conversation
+                    tool_messages = tool_result.get("messages", [])
+                    conversation.extend(tool_messages)
+                    
+                    # Extract artifacts from this iteration
+                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
+                    all_artifacts.extend(iteration_artifacts)
+                    
+                else:
+                    # No more tool calls, we're done
+                    break
+            
+            # Build final response
+            return {
+                **updates,
+                "messages": conversation[2:],  # Skip system/report msgs, return conversation
+                "artifacts": list(set(all_artifacts)),  # Remove duplicates
+                **self._build_response_update("Session archived with comprehensive report!")
+            }
+            
+        except Exception as e:
+            error_msg = f"Tool loop execution failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Tool loop failed: {str(e)}")}
+    
+    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
+        """Extract artifact paths from tool result messages."""
+        artifacts = []
+        for msg in messages:
+            if hasattr(msg, 'content') and isinstance(msg.content, str):
+                # Look for common file patterns in tool results
+                content = msg.content
+                if 'report' in content.lower() or 'summary' in content.lower():
+                    artifacts.append(f"reports/session_summary.md")
+        return list(set(artifacts))  # Remove duplicates
+    
+    def _fallback_simple_summary(self, updates: dict, state: AgentState) -> dict:
+        """Fallback to simple summary when LLM is unavailable."""
         try:
             # Simple archive: just summarize what was done
             artifacts = state.get("artifacts", [])
             errors = state.get("errors", [])
             
-            response = "**Session Summary:**\n\n"
+            response = "**Session Summary (Fallback):**\n\n"
             response += f"• **Phase:** {state.get('phase', 'unknown')}\n"
             response += f"• **Workspace:** {state.get('workspace', 'unknown')}\n"
             response += f"• **Artifacts created:** {len(artifacts)}\n"
@@ -809,5 +851,5 @@ class ArchiveNode(BaseNode):
             return {**updates, **self._build_response_update(response)}
             
         except Exception as e:
-            error_msg = f"Archive error: {str(e)}"
-            return {**updates, **self._build_error_update(error_msg, f"Archive failed: {str(e)}")}
+            error_msg = f"Fallback summary failed: {str(e)}"
+            return {**updates, **self._build_error_update(error_msg, f"Fallback failed: {str(e)}")}

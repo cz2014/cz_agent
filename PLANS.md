@@ -90,7 +90,9 @@ class AgentState(TypedDict):
 - **Reducers handle merging**: LangGraph automatically merges updates using built-in `add_messages` and custom `add_unique` reducers
 - **No direct state mutation**: Nodes build update dictionaries without mutating the state object
 - **Proper checkpointing**: State persistence works correctly with LangGraph's checkpoint system
-- **Removed needs_approval field**: No longer needed with interrupt-based approach
+- **Unified prompt architecture**: All phase-specific prompts centralized in `llm_config.yaml` for consistency and maintainability
+- **LLM-powered all phases**: Every workflow phase (PLAN, PREPARE, POSTRUN, ARCHIVE) uses LLM-driven tool selection and intelligent analysis
+- **Clean separation of concerns**: Presentation formatting separated from workflow logic in dedicated `formatters.py` module
 
 
 ---
@@ -178,10 +180,10 @@ viz_tool = tool(plot)
 **Node-Specific Tool Access**: Different workflow phases access tool subsets via `get_tools_for_phase()`:
 - **PLAN**: `[qe_input_tool, slurm_tool, workspace_tool]` for planning and proposals
 - **PREPARE**: `[qe_input_tool, slurm_tool, workspace_tool]` for execution
-- **POSTRUN**: `[qe_collect_tool, viz_tool, workspace_tool]` for analysis
-- **ARCHIVE**: `[workspace_tool]` for cleanup
+- **POSTRUN**: `[qe_collect_tool, viz_tool, workspace_tool]` for intelligent analysis and visualization
+- **ARCHIVE**: `[workspace_tool]` for report generation and cleanup
 
-**Tool Execution**: Nodes use simplified update-building patterns instead of complex ToolNode integration, ensuring compatibility with LangGraph best practices.
+**Tool Execution**: All phases use LLM-driven tool selection with proper ToolNode integration. The LLM decides which tools to call and interprets results intelligently, transforming the system from basic formatters into AI-powered analysis agents.
 
 ### SLURM emission (1) — **required**
 
@@ -200,8 +202,9 @@ project-root/
 │   ├── graph.py               # LangGraph state machine definition
 │   ├── nodes.py               # Graph nodes for each phase (plan, prepare, postrun, archive)
 │   ├── tools.py               # ULTRA-SIMPLE: @tool decorator on MCP functions (58 lines)
+│   ├── formatters.py          # Presentation helpers separated from workflow logic
 │   ├── state.py               # LangGraph state schema (AgentState)
-│   ├── tool_registry.py       # Legacy tool dispatcher (may be deprecated)
+│   ├── schemas.py             # Pydantic models for structured data
 │   └── errors.py              # Typed error definitions
 │
 ├── cli/

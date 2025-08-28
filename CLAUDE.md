@@ -59,8 +59,9 @@ project-root/
 │   ├── graph.py     # LangGraph state machine definition and routing
 │   ├── nodes.py     # Graph nodes for each phase (return dict updates)
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
-│   ├── tool_registry.py # Legacy tool dispatcher (maintained for compatibility)
+│   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
+│   ├── schemas.py   # Pydantic models for structured data
 │   └── errors.py    # Typed error definitions
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
@@ -115,8 +116,10 @@ Provider selection and model settings are configured in `profiles/llm_config.yam
 - ✅ State persistence via LangGraph checkpoints (interrupt-compatible)
 - ✅ Error handling with structured error state updates
 - ✅ **Simplified graph routing** based on phase fields set by nodes
-- ✅ **Removed string-based approval logic** (`needs_approval` field eliminated)
-- ✅ Clean codebase with unused functions removed
+- ✅ **Unified prompt architecture** - all prompts centralized in `llm_config.yaml` for consistency
+- ✅ **LLM-powered analysis for all phases** - PostrunNode and ArchiveNode use intelligent tool selection
+- ✅ **Clean separation of concerns** - formatting logic extracted to dedicated `formatters.py` module
+- ✅ Clean codebase with unused functions removed and consistent architectural patterns
 
 ## Deferred Features
 
