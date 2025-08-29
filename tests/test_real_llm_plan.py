@@ -89,9 +89,9 @@ async def test_cli_workflow_with_logging(temp_workspace):
     
     with patch('rich.prompt.Prompt.ask', side_effect=[user_message] + mock_inputs):
         with patch('builtins.input', return_value=""):
-            # Create CLI app and process the workflow
-            app = CLIApp(workspace, session_id)
-            print("✓ CLI app created")
+            # Create CLI app with debug enabled and process the workflow
+            app = CLIApp(workspace, session_id, enable_debug=True)
+            print("✓ CLI app created with debug logging enabled")
             
             if not app.agent_graph:
                 print("❌ Agent graph failed to initialize")

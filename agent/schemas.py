@@ -1,7 +1,7 @@
 """
 Pydantic schemas for structured LLM outputs.
 """
-from typing import Dict, Any, List, Optional, Literal
+from typing import Dict, Any, List, Optional, Literal, Union
 from pydantic import BaseModel, Field
 
 
@@ -53,7 +53,7 @@ class QEPlan(BaseModel):
 class ToolCallProposal(BaseModel):
     """Structured tool call proposal."""
     tool: str = Field(description="Name of the tool to execute")
-    args: Dict[str, Any] = Field(description="Arguments to pass to the tool")
+    args: Union[Dict[str, Any], str, List[str]] = Field(description="Arguments to pass to the tool (can be dict, string, or list)")
     justification: str = Field(description="Why this tool call is needed")
 
 

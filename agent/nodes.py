@@ -3,6 +3,7 @@ LangGraph nodes for each phase of the workflow.
 """
 import json
 import datetime
+import logging
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -17,6 +18,9 @@ from .schemas import QEPlan, PlanAnalysis
 from mcp_tools.core import fs_workspace
 from mcp_tools.qe import make_input, collect
 from mcp_tools.slurm import emit_single
+
+# Module logger
+logger = logging.getLogger("cz_agent.nodes")
 
 
 
@@ -79,6 +83,27 @@ class BaseNode:
             # Removed messages to prevent conversation growth
             "last_response": response
         }
+    
+    def _invoke_structured_llm(self, schema, messages, context_info=""):
+        """Helper to invoke LLM with structured output and capture parsing errors."""
+        try:
+            # Use include_raw=True to capture both parsed and raw output
+            structured_llm = self.llm.with_structured_output(schema, include_raw=True)
+            result = structured_llm.invoke(messages)
+            
+            # Check if we got a dict with raw/parsed/parsing_error structure
+            if isinstance(result, dict) and "raw" in result:
+                if result.get("parsing_error"):
+                    logger.error(f"Structured output parsing failed {context_info}: {result.get('parsing_error')}")
+                    logger.debug(f"Raw output that failed to parse: {result.get('raw')}")
+                    raise ValueError(f"Failed to parse LLM output: {result.get('parsing_error')}")
+                return result.get("parsed")
+            
+            # Direct result (no parsing error info available)
+            return result
+        except Exception as e:
+            logger.exception(f"Structured LLM invocation failed {context_info}")
+            raise
 
 
 class PlanNode(BaseNode):
@@ -158,16 +183,16 @@ class PlanNode(BaseNode):
             if self.llm is None:
                 raise RuntimeError("LLM not available for plan generation")
             
-            # Use structured LLM output for plan extraction
-            structured_llm = self.llm.with_structured_output(PlanAnalysis)
-            
             # Build system prompt
             system_prompt = self._get_system_prompt()
             conversation = [SystemMessage(content=system_prompt)] + messages
             
-            # Get LLM response
-            result = structured_llm.invoke(conversation)
-            plan_analysis = result if isinstance(result, PlanAnalysis) else PlanAnalysis.model_validate(result)
+            # Use helper for structured output with error handling
+            plan_analysis = self._invoke_structured_llm(
+                PlanAnalysis, 
+                conversation,
+                context_info=f"(phase=PLAN, provider={state.get('llm_provider')})"
+            )
             
             # Convert to dict format for state storage
             plan = plan_analysis.plan.model_dump()
@@ -183,8 +208,7 @@ class PlanNode(BaseNode):
             return plan, tool_proposals
             
         except Exception as e:
-            # DO NOT add error to messages!
-            # DO NOT return fallback!
+            # Helper method already logged the exception details
             raise RuntimeError(f"LLM plan generation failed") from e
     
     
