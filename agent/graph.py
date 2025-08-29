@@ -181,16 +181,22 @@ class AgentGraph:
         log_path = Path(workspace) / "session.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         
-        # Configure logging once
-        if not logging.getLogger().handlers:
-            logging.basicConfig(
-                level=logging.INFO,
-                format='%(asctime)s - %(message)s',
-                handlers=[
-                    logging.FileHandler(log_path, mode='a')
-                    # No StreamHandler - avoid duplicate console output
-                ]
-            )
+        # Configure logging to always include file handler
+        # Check if our specific file handler already exists to avoid duplicates
+        root_logger = logging.getLogger()
+        file_handler_exists = any(
+            isinstance(handler, logging.FileHandler) and 
+            getattr(handler, 'baseFilename', None) == str(log_path.resolve())
+            for handler in root_logger.handlers
+        )
+        
+        if not file_handler_exists:
+            # Add file handler to existing logging setup
+            file_handler = logging.FileHandler(log_path, mode='a')
+            file_handler.setLevel(logging.INFO)
+            file_handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
+            root_logger.addHandler(file_handler)
+            root_logger.setLevel(min(root_logger.level, logging.INFO))
         
         logger = logging.getLogger("langgraph.execution")
         logger.info(f"=== User Input: {user_input} ===")
