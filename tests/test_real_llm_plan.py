@@ -17,7 +17,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 # Import cz_agent components
-from cli.context import create_context
 from cli.app import CLIApp
 from mcp_tools.core import fs_workspace
 
@@ -55,18 +54,16 @@ async def test_cli_workflow_with_logging(temp_workspace):
     print("🚀 Testing CLI Workflow with Logging")
     print("="*60)
     
-    # Step 1: Setup CLI context
-    print("\n📋 STEP 1: Setup CLI Context")
+    # Step 1: Setup CLI App
+    print("\n📋 STEP 1: Setup CLI App")
     print("-" * 40)
     
-    context = create_context(
-        workspace=str(temp_workspace),
-        session_id="test_cli_session",
-        llm_provider="gemini"
-    )
-    print(f"✓ Context created with workspace: {temp_workspace}")
-    print(f"✓ Session ID: {context.session_id}")
-    print(f"✓ LLM Provider: {context.get('llm_provider')}")
+    workspace = str(temp_workspace)
+    session_id = "test_cli_session"
+    
+    print(f"✓ Workspace: {workspace}")
+    print(f"✓ Session ID: {session_id}")
+    print(f"✓ Using default configuration")
     
     # Step 2: Mock user interactions
     print("\n📋 STEP 2: Mock User Interactions")
@@ -90,7 +87,7 @@ async def test_cli_workflow_with_logging(temp_workspace):
         with patch('rich.prompt.Prompt.ask', side_effect=[user_message] + mock_inputs):
             with patch('builtins.input', return_value=""):
                 # Create CLI app and process the workflow
-                app = CLIApp(context)
+                app = CLIApp(workspace, session_id)
                 print("✓ CLI app created")
                 
                 # Process user input through CLI
