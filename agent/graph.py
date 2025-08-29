@@ -8,20 +8,40 @@ from langchain_core.messages import HumanMessage
 
 from .state import AgentState
 from .nodes import PlanNode, PrepareNode, PostrunNode, ArchiveNode
+from .llm_factory import get_llm, load_config
 
 
 class AgentGraph:
     """Main LangGraph state machine for the agent workflow."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
-        self.llm_provider = llm_provider
-        self.config_path = config_path
+    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None, llm=None, enable_debug_stream: bool = False):
+        """Initialize graph with dependency injection support.
         
-        # Initialize nodes
-        self.plan_node = PlanNode(llm_provider, config_path)
-        self.prepare_node = PrepareNode(llm_provider, config_path)
-        self.postrun_node = PostrunNode(llm_provider, config_path)
-        self.archive_node = ArchiveNode(llm_provider, config_path)
+        Args:
+            llm_provider: Provider name (gemini, deepseek, local)
+            config_path: Path to config file
+            llm: Optional pre-built LLM for testing (dependency injection)
+            enable_debug_stream: Whether to enable debug streaming (default: False for performance)
+        """
+        self.llm_provider = llm_provider
+        self.config_path = config_path or "profiles/llm_config.yaml"
+        self.enable_debug_stream = enable_debug_stream
+        
+        # Load config once and cache it
+        self.config = load_config(self.config_path)
+        
+        # Use injected LLM (for testing) or create via factory
+        self.llm = llm or get_llm(llm_provider, self.config_path)
+        
+        if not self.llm:
+            raise ValueError(f"Failed to initialize LLM for provider: {llm_provider}")
+        
+        # Initialize all nodes with shared LLM and config
+        # Nodes are now lightweight - no I/O or side effects
+        self.plan_node = PlanNode(llm=self.llm, config=self.config)
+        self.prepare_node = PrepareNode(llm=self.llm, config=self.config)
+        self.postrun_node = PostrunNode(llm=self.llm, config=self.config)
+        self.archive_node = ArchiveNode(llm=self.llm, config=self.config)
         
         # Build the graph
         self.graph = self._build_graph()
@@ -227,26 +247,17 @@ class AgentGraph:
                 "messages": [HumanMessage(content=user_input)]  # Reducer will merge
             }
             
-            # Also run debug stream in parallel for logging
-            async def log_debug_stream():
-                """Run debug stream just for logging purposes."""
-                try:
-                    async for chunk in self.compiled_graph.astream(updated_state, config, stream_mode="debug"):
-                        logger.info(f"Debug: {chunk}")
-                except Exception as e:
-                    logger.error(f"Debug logging error: {e}")
-            
-            # Start debug logging in background
-            debug_task = asyncio.create_task(log_debug_stream())
-            
-            # Process through the graph (streaming supported via astream method)
-            result = await self.compiled_graph.ainvoke(updated_state, config)
-            
-            # Wait for debug logging to complete (it should be done by now)
-            try:
-                await asyncio.wait_for(debug_task, timeout=1.0)
-            except asyncio.TimeoutError:
-                pass  # Debug logging taking too long, continue anyway
+            # Choose execution mode: debug stream OR direct invocation (not both)
+            if self.enable_debug_stream:
+                # Run with debug logging (slower but with detailed logs)
+                async for chunk in self.compiled_graph.astream(updated_state, config, stream_mode="debug"):
+                    logger.info(f"Debug: {chunk}")
+                # Get the actual final state after debug streaming completes
+                final_state = self.compiled_graph.get_state(config).values or {}
+                result = final_state
+            else:
+                # Run without debug overhead (faster)
+                result = await self.compiled_graph.ainvoke(updated_state, config)
             
             return {
                 "response": result.get("last_response", "Processing..."),
@@ -300,48 +311,24 @@ class AgentGraph:
                 "__interrupt__": None
             }
     
-    async def stream_user_input(
-        self,
-        user_input: str,
-        session_id: str = "default",
-        workspace: str = "./workspace"
-    ):
-        """Stream user input processing for real-time updates."""
-        try:
-            # Get current state or create initial state
-            config = {"configurable": {"thread_id": session_id}}
-            
-            try:
-                current_state = self.compiled_graph.get_state(config)
-                if current_state.values:
-                    state = current_state.values
-                else:
-                    from .state import create_initial_state
-                    state = create_initial_state(workspace, self.llm_provider, session_id)
-            except Exception:
-                from .state import create_initial_state
-                state = create_initial_state(workspace, self.llm_provider, session_id)
-            
-            # Update state with user input and add proper message
-            state["user_input"] = user_input
-            
-            updated_state = {
-                **state,
-                "messages": [HumanMessage(content=user_input)]
-            }
-            
-            # Stream through the graph
-            async for chunk in self.compiled_graph.astream(updated_state, config):
-                yield chunk
-                
-        except Exception as e:
-            yield {"error": str(e)}
 
 
 
 def create_agent_graph(
     llm_provider: str = "gemini",
-    config_path: Optional[str] = None
+    config_path: Optional[str] = None,
+    llm=None,
+    enable_debug_stream: bool = False
 ) -> AgentGraph:
-    """Create and configure the agent graph."""
-    return AgentGraph(llm_provider, config_path)
+    """Create and configure the agent graph with dependency injection support.
+    
+    Args:
+        llm_provider: Provider name (gemini, deepseek, local)
+        config_path: Path to config file
+        llm: Optional pre-built LLM for testing
+        enable_debug_stream: Whether to enable debug streaming
+        
+    Returns:
+        Configured AgentGraph instance
+    """
+    return AgentGraph(llm_provider, config_path, llm, enable_debug_stream)

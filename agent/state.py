@@ -58,12 +58,10 @@ class AgentState(TypedDict):
     
     # Additional fields for workflow management
     user_input: Optional[str]
-    last_tool_result: Optional[Dict[str, Any]]
     session_id: Optional[str]
     
     # Tool calling workflow fields
     tool_proposals: Optional[List[Dict[str, Any]]]
-    tool_results: Optional[List[Dict[str, Any]]]
     last_response: Optional[str]
 
 
@@ -84,10 +82,8 @@ def create_initial_state(
         context={},
         llm_provider=llm_provider,
         user_input=None,
-        last_tool_result=None,
         session_id=session_id,
         tool_proposals=None,
-        tool_results=None,
         last_response=None
     )
 

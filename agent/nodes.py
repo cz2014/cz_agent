@@ -2,14 +2,10 @@
 LangGraph nodes for each phase of the workflow.
 """
 import json
-import os
-import yaml
 import datetime
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_openai import ChatOpenAI
 from langgraph.types import interrupt, Command
 
 from .state import AgentState
@@ -25,91 +21,45 @@ from mcp_tools.slurm import emit_single
 
 
 class BaseNode:
-    """Base class for workflow nodes."""
+    """Base class for workflow nodes with dependency injection."""
     
-    def __init__(self, node_name: str = "base", llm_provider: str = "gemini", config_path: Optional[str] = None):
+    def __init__(self, node_name: str = "base", llm=None, config: Optional[Dict[str, Any]] = None):
+        """Initialize node with injected dependencies.
+        
+        Args:
+            node_name: Name of this node/phase
+            llm: Pre-built LLM instance (shared across nodes)
+            config: Pre-loaded configuration dict
+        """
         self.node_name = node_name
-        self.llm_provider = llm_provider
-        self.config_path = config_path or "profiles/llm_config.yaml"
+        self.llm = llm  # Injected, not created here
+        self.config = config or {}
         
-        # Load configuration
-        self.config = self._load_config()
-        
-        # Initialize LLM with node-specific tools
+        # Get tools for this phase (lightweight operation, no I/O)
         self.tools = get_tools_for_phase(node_name)
-        self.llm = self._init_llm()
         
-        if self.tools and self.llm:
-            self.llm_with_tools = self.llm.bind_tools(self.tools)
-        else:
-            self.llm_with_tools = self.llm
+        # Don't bind tools yet - do it lazily via property
+        self._llm_with_tools = None
     
-    def _load_config(self) -> Dict[str, Any]:
-        """Load configuration from YAML file."""
-        try:
-            with open(self.config_path, 'r') as f:
-                return yaml.safe_load(f)
-        except FileNotFoundError:
-            return {}
-        except Exception as e:
-            return {}
+    @property
+    def llm_with_tools(self):
+        """Lazy binding of tools to LLM.
+        
+        This is a cheap operation that wraps the existing LLM,
+        not creating a new client. Done on first access only.
+        """
+        if self._llm_with_tools is None and self.llm:
+            if self.tools:
+                self._llm_with_tools = self.llm.bind_tools(self.tools)
+            else:
+                self._llm_with_tools = self.llm
+        return self._llm_with_tools
     
     def _get_system_prompt(self) -> str:
-        """Get system prompt for this node phase."""
+        """Get system prompt from injected config."""
         prompts = self.config.get("system_prompts", {})
         phase_key = f"{self.node_name}_phase"
         return prompts.get(phase_key, f"You are a helpful assistant in the {self.node_name.upper()} phase.")
-    
-    def _init_llm(self):
-        """Initialize LLM based on provider."""
-        try:
-            # Get provider configuration
-            providers_config = self.config.get("providers", {})
-            provider_config = providers_config.get(self.llm_provider, {})
-            
-            # Expand environment variables in API key
-            api_key = provider_config.get("api_key", "")
-            if api_key.startswith("${") and api_key.endswith("}"):
-                env_var = api_key[2:-1]  # Remove ${ and }
-                api_key = os.getenv(env_var)
-            
-            if self.llm_provider == "gemini":
-                # Set environment variable for ChatGoogleGenerativeAI
-                if api_key:
-                    os.environ["GOOGLE_API_KEY"] = api_key
-                return ChatGoogleGenerativeAI(
-                    model=provider_config.get("model", "gemini-1.5-flash"),
-                    temperature=provider_config.get("temperature", 0.7)
-                )
-            elif self.llm_provider == "deepseek":
-                # Set environment variable for ChatOpenAI to use
-                if api_key:
-                    os.environ["OPENAI_API_KEY"] = api_key
-                return ChatOpenAI(
-                    base_url=provider_config.get("base_url", "https://api.deepseek.com/v1"),
-                    model=provider_config.get("model", "deepseek-chat"),
-                    temperature=provider_config.get("temperature", 0.7)
-                )
-            elif self.llm_provider == "local":
-                # Ollama doesn't require real API key, set dummy env var
-                os.environ["OPENAI_API_KEY"] = "not-needed"
-                return ChatOpenAI(
-                    base_url=provider_config.get("base_url", "http://localhost:11434/v1"),
-                    model=provider_config.get("model", "llama3.1:8b"),
-                    temperature=provider_config.get("temperature", 0.7)
-                )
-            else:
-                # Fallback to basic Gemini with environment variable
-                fallback_api_key = os.getenv("GOOGLE_API_KEY")
-                if fallback_api_key:
-                    os.environ["GOOGLE_API_KEY"] = fallback_api_key
-                return ChatGoogleGenerativeAI(
-                    model="gemini-1.5-flash",
-                    temperature=0.7
-                )
-        except Exception as e:
-            # If LLM initialization fails, create a dummy that will use the dispatcher
-            return None
     
     def execute(self, state: AgentState) -> dict:
         """Execute the node logic. Returns partial state updates."""
@@ -134,8 +84,8 @@ class BaseNode:
 class PlanNode(BaseNode):
     """PLAN phase: intake, plan proposal, and approval."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
-        super().__init__("plan", llm_provider, config_path)
+    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
+        super().__init__("plan", llm, config)
     
     def execute(self, state: AgentState) -> dict:
         """Execute planning phase with interrupt-based approval."""
@@ -246,16 +196,22 @@ class PlanNode(BaseNode):
 class PrepareNode(BaseNode):
     """PREPARE phase: generate inputs and SLURM script."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
-        super().__init__("prepare", llm_provider, config_path)
-        
-        # Initialize ToolNode for robust tool execution
-        try:
-            from langgraph.prebuilt import ToolNode
-            prepare_tools = get_tools_for_phase("PREPARE")
-            self.tool_node = ToolNode(prepare_tools) if prepare_tools else None
-        except ImportError:
-            self.tool_node = None
+    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
+        super().__init__("prepare", llm, config)
+        # Initialize ToolNode lazily
+        self._tool_node = None
+    
+    @property
+    def tool_node(self):
+        """Lazy creation of ToolNode."""
+        if self._tool_node is None:
+            try:
+                from langgraph.prebuilt import ToolNode
+                # Use self.tools instead of calling get_tools_for_phase again
+                self._tool_node = ToolNode(self.tools) if self.tools else None
+            except ImportError:
+                pass
+        return self._tool_node
     
     def execute(self, state: AgentState) -> dict:
         """Execute preparation phase using LLM-driven tool calls."""
@@ -503,8 +459,20 @@ class PrepareNode(BaseNode):
     
     def _generate_slurm_script(self, state: AgentState, plan: Dict[str, Any]) -> Any:
         """Generate SLURM batch script."""
-        # Load HPC profile from config file
-        profile = self._load_hpc_profile()
+        # Read from injected config instead of file I/O
+        slurm_config = self.config.get('tools', {}).get('slurm_emit_single', {}).get('default_profile', {})
+        
+        # Apply defaults using setdefault pattern
+        profile = {
+            "job_name": slurm_config.get("job_name", "qe_calculation"),
+            "partition": slurm_config.get("partition", "normal"),
+            "time": slurm_config.get("time", "02:00:00"),
+            "nodes": slurm_config.get("nodes", 1),
+            "ntasks_per_node": slurm_config.get("ntasks_per_node", 48),
+            "modules": slurm_config.get("modules", ["quantum-espresso/7.0"]),
+            "qe_executable": slurm_config.get("qe_executable", "pw.x"),
+            "launcher": slurm_config.get("launcher", "mpirun")
+        }
         
         # Override with plan resources
         if "resources" in plan:
@@ -519,55 +487,28 @@ class PrepareNode(BaseNode):
             save_path=script_path
         )
     
-    def _load_hpc_profile(self) -> Dict[str, Any]:
-        """Load HPC profile from YAML configuration file."""
-        try:
-            import yaml
-            profile_path = "profiles/default.yaml"
-            with open(profile_path, 'r') as f:
-                config = yaml.safe_load(f)
-            
-            # Extract and flatten profile from YAML structure
-            profile = {
-                "job_name": config.get("slurm", {}).get("job_name", "qe_calculation"),
-                "partition": config.get("slurm", {}).get("partition", "normal"),
-                "time": config.get("slurm", {}).get("time", "02:00:00"),
-                "nodes": config.get("slurm", {}).get("nodes", 1),
-                "ntasks_per_node": config.get("slurm", {}).get("ntasks_per_node", 48),
-                "modules": config.get("environment", {}).get("modules", ["quantum-espresso/7.0"]),
-                "qe_executable": config.get("quantum_espresso", {}).get("executable", "pw.x"),
-                "launcher": config.get("quantum_espresso", {}).get("launcher", "mpirun")
-            }
-            return profile
-            
-        except Exception as e:
-            # Fallback to hardcoded defaults
-            return {
-                "job_name": "qe_calculation",
-                "partition": "normal", 
-                "time": "02:00:00",
-                "nodes": 1,
-                "ntasks_per_node": 48,
-                "modules": ["quantum-espresso/7.0"],
-                "qe_executable": "pw.x",
-                "launcher": "mpirun"
-            }
     
 
 
 class PostrunNode(BaseNode):
     """POSTRUN phase: parse outputs and analyze results."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
-        super().__init__("postrun", llm_provider, config_path)
-        
-        # Initialize ToolNode for robust tool execution
-        try:
-            from langgraph.prebuilt import ToolNode
-            postrun_tools = get_tools_for_phase("POSTRUN")
-            self.tool_node = ToolNode(postrun_tools) if postrun_tools else None
-        except ImportError:
-            self.tool_node = None
+    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
+        super().__init__("postrun", llm, config)
+        # Initialize ToolNode lazily
+        self._tool_node = None
+    
+    @property
+    def tool_node(self):
+        """Lazy creation of ToolNode."""
+        if self._tool_node is None:
+            try:
+                from langgraph.prebuilt import ToolNode
+                # Use self.tools instead of calling get_tools_for_phase again
+                self._tool_node = ToolNode(self.tools) if self.tools else None
+            except ImportError:
+                pass
+        return self._tool_node
     
     def execute(self, state: AgentState) -> dict:
         """Execute postrun analysis phase using LLM-driven tool calls."""
@@ -684,16 +625,22 @@ class PostrunNode(BaseNode):
 class ArchiveNode(BaseNode):
     """ARCHIVE phase: cleanup and finalization."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None):
-        super().__init__("archive", llm_provider, config_path)
-        
-        # Initialize ToolNode for robust tool execution
-        try:
-            from langgraph.prebuilt import ToolNode
-            archive_tools = get_tools_for_phase("ARCHIVE")
-            self.tool_node = ToolNode(archive_tools) if archive_tools else None
-        except ImportError:
-            self.tool_node = None
+    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
+        super().__init__("archive", llm, config)
+        # Initialize ToolNode lazily  
+        self._tool_node = None
+    
+    @property
+    def tool_node(self):
+        """Lazy creation of ToolNode."""
+        if self._tool_node is None:
+            try:
+                from langgraph.prebuilt import ToolNode
+                # Use self.tools instead of calling get_tools_for_phase again
+                self._tool_node = ToolNode(self.tools) if self.tools else None
+            except ImportError:
+                pass
+        return self._tool_node
     
     def execute(self, state: AgentState) -> dict:
         """Execute archive/cleanup phase using LLM-driven report generation."""
