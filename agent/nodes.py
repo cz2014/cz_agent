@@ -50,10 +50,8 @@ class BaseNode:
             with open(self.config_path, 'r') as f:
                 return yaml.safe_load(f)
         except FileNotFoundError:
-            print(f"Warning: Config file {self.config_path} not found, using defaults")
             return {}
         except Exception as e:
-            print(f"Warning: Failed to load config: {e}, using defaults")
             return {}
     
     def _get_system_prompt(self) -> str:
@@ -111,7 +109,6 @@ class BaseNode:
                 )
         except Exception as e:
             # If LLM initialization fails, create a dummy that will use the dispatcher
-            print(f"Warning: LLM initialization failed: {e}")
             return None
     
     def execute(self, state: AgentState) -> dict:
@@ -162,7 +159,6 @@ class PlanNode(BaseNode):
         
         while refinement_count < max_refinements:
             refinement_count += 1
-            print(f"Plan generation attempt {refinement_count}/{max_refinements}")
             
             # Generate or refine plan (this can raise errors now)
             plan, tool_proposals = self._generate_or_refine_plan(state, messages)
@@ -190,12 +186,11 @@ class PlanNode(BaseNode):
                     
             except Exception as interrupt_error:
                 # Handle interrupt failure (e.g., in test environment)
-                print(f"Warning: Interrupt failed ({interrupt_error}), auto-approving plan")
                 break
         
         # If we've exhausted refinement attempts, proceed with last plan
         if refinement_count >= max_refinements:
-            print(f"Warning: Reached maximum refinement attempts ({max_refinements}), proceeding with current plan")
+            pass
         
         # Plan approved - signal transition to PREPARE
         return {
@@ -213,16 +208,12 @@ class PlanNode(BaseNode):
             if self.llm is None:
                 raise RuntimeError("LLM not available for plan generation")
             
-            print(f"Starting LLM plan generation with {len(messages)} messages")
-            
             # Use structured LLM output for plan extraction
             structured_llm = self.llm.with_structured_output(PlanAnalysis)
             
             # Build system prompt
             system_prompt = self._get_system_prompt()
             conversation = [SystemMessage(content=system_prompt)] + messages
-            
-            print(f"Total conversation length: {len(conversation)} messages")
             
             # Get LLM response
             result = structured_llm.invoke(conversation)
@@ -239,11 +230,9 @@ class PlanNode(BaseNode):
                 for proposal in plan_analysis.tool_proposals
             ]
             
-            print("✓ LLM plan generation successful")
             return plan, tool_proposals
             
         except Exception as e:
-            print(f"LLM plan generation failed: {type(e).__name__}: {str(e)[:100]}")
             # DO NOT add error to messages!
             # DO NOT return fallback!
             raise RuntimeError(f"LLM plan generation failed") from e
@@ -266,7 +255,6 @@ class PrepareNode(BaseNode):
             prepare_tools = get_tools_for_phase("PREPARE")
             self.tool_node = ToolNode(prepare_tools) if prepare_tools else None
         except ImportError:
-            print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
             self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:
@@ -553,7 +541,6 @@ class PrepareNode(BaseNode):
             return profile
             
         except Exception as e:
-            print(f"Warning: Could not load HPC profile from {profile_path}: {e}")
             # Fallback to hardcoded defaults
             return {
                 "job_name": "qe_calculation",
@@ -580,7 +567,6 @@ class PostrunNode(BaseNode):
             postrun_tools = get_tools_for_phase("POSTRUN")
             self.tool_node = ToolNode(postrun_tools) if postrun_tools else None
         except ImportError:
-            print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
             self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:
@@ -707,7 +693,6 @@ class ArchiveNode(BaseNode):
             archive_tools = get_tools_for_phase("ARCHIVE")
             self.tool_node = ToolNode(archive_tools) if archive_tools else None
         except ImportError:
-            print("Warning: langgraph.prebuilt not available, falling back to dispatcher")
             self.tool_node = None
     
     def execute(self, state: AgentState) -> dict:

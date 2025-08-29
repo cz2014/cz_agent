@@ -57,6 +57,7 @@ class CLIApp:
         # Session info
         status_text.append(f"Session: {self.context.session_id}\n", style="bold")
         status_text.append(f"Workspace: {self.context.workspace}\n")
+        status_text.append(f"Log File: {self.context.workspace}/session.log\n", style="dim")
         
         # LLM status
         provider = self.context.get("llm_provider", "gemini")

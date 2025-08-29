@@ -173,6 +173,28 @@ class AgentGraph:
         Returns:
             Response from the workflow
         """
+        # Setup logging to capture debug stream
+        import logging
+        import asyncio
+        from pathlib import Path
+        
+        log_path = Path(workspace) / "session.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        # Configure logging once
+        if not logging.getLogger().handlers:
+            logging.basicConfig(
+                level=logging.INFO,
+                format='%(asctime)s - %(message)s',
+                handlers=[
+                    logging.FileHandler(log_path, mode='a')
+                    # No StreamHandler - avoid duplicate console output
+                ]
+            )
+        
+        logger = logging.getLogger("langgraph.execution")
+        logger.info(f"=== User Input: {user_input} ===")
+        
         try:
             # Get current state or create initial state
             config = {"configurable": {"thread_id": session_id}}
@@ -199,8 +221,26 @@ class AgentGraph:
                 "messages": [HumanMessage(content=user_input)]  # Reducer will merge
             }
             
+            # Also run debug stream in parallel for logging
+            async def log_debug_stream():
+                """Run debug stream just for logging purposes."""
+                try:
+                    async for chunk in self.compiled_graph.astream(updated_state, config, stream_mode="debug"):
+                        logger.info(f"Debug: {chunk}")
+                except Exception as e:
+                    logger.error(f"Debug logging error: {e}")
+            
+            # Start debug logging in background
+            debug_task = asyncio.create_task(log_debug_stream())
+            
             # Process through the graph (streaming supported via astream method)
             result = await self.compiled_graph.ainvoke(updated_state, config)
+            
+            # Wait for debug logging to complete (it should be done by now)
+            try:
+                await asyncio.wait_for(debug_task, timeout=1.0)
+            except asyncio.TimeoutError:
+                pass  # Debug logging taking too long, continue anyway
             
             return {
                 "response": result.get("last_response", "Processing..."),
