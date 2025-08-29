@@ -61,8 +61,7 @@ project-root/
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
-│   ├── schemas.py   # Pydantic models for structured data
-│   └── errors.py    # Typed error definitions
+│   └── schemas.py   # Pydantic models for structured data
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
@@ -119,7 +118,10 @@ Provider selection and model settings are configured in `profiles/llm_config.yam
 - ✅ **Unified prompt architecture** - all prompts centralized in `llm_config.yaml` for consistency
 - ✅ **LLM-powered analysis for all phases** - PostrunNode and ArchiveNode use intelligent tool selection
 - ✅ **Clean separation of concerns** - formatting logic extracted to dedicated `formatters.py` module
-- ✅ Clean codebase with unused functions removed and consistent architectural patterns
+- ✅ Clean codebase with unused functions and error classes removed for simplicity
+- ✅ **Fail-fast error handling** - LLM failures propagate cleanly without infinite loops
+- ✅ **Token explosion prevention** - Error accumulation in conversation history eliminated
+- ✅ **Configurable refinement limits** - max_refinements setting prevents endless plan iterations
 
 ## Deferred Features
 

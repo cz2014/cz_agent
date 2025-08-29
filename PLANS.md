@@ -93,6 +93,9 @@ class AgentState(TypedDict):
 - **Unified prompt architecture**: All phase-specific prompts centralized in `llm_config.yaml` for consistency and maintainability
 - **LLM-powered all phases**: Every workflow phase (PLAN, PREPARE, POSTRUN, ARCHIVE) uses LLM-driven tool selection and intelligent analysis
 - **Clean separation of concerns**: Presentation formatting separated from workflow logic in dedicated `formatters.py` module
+- **Simplified error handling**: Removed unused error classes, implemented fail-fast pattern to prevent infinite loops
+- **Token explosion prevention**: Error messages no longer accumulate in conversation history
+- **Configurable iteration limits**: `max_refinements` setting in `llm_config.yaml` prevents endless plan refinement loops
 
 
 ---
@@ -204,8 +207,7 @@ project-root/
 │   ├── tools.py               # ULTRA-SIMPLE: @tool decorator on MCP functions (58 lines)
 │   ├── formatters.py          # Presentation helpers separated from workflow logic
 │   ├── state.py               # LangGraph state schema (AgentState)
-│   ├── schemas.py             # Pydantic models for structured data
-│   └── errors.py              # Typed error definitions
+│   └── schemas.py             # Pydantic models for structured data
 │
 ├── cli/
 │   ├── app.py                 # Stream-based interaction with LangGraph
@@ -313,7 +315,8 @@ The user interacts in plain language through a **LangGraph-powered interface** w
 * **Automatic checkpointing**: State is preserved with proper reducers; resume from last successful state works correctly even after interrupts.
 * **LLM fallback**: If primary LLM fails during plan generation, graceful degradation with informative error messages.
 * Idempotent generation and parsing: reruns safely overwrite artifacts.
-* **Robust state updates**: All nodes follow the pattern of returning `{"errors": [error_msg], "messages": [response], ...}` for consistent error handling.
+* **Fail-fast error handling**: LLM failures propagate cleanly without try-catch loops that could cause infinite retries
+* **Simplified error management**: Removed custom error classes in favor of standard Python exceptions for cleaner code
 
 ---
 
