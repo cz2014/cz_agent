@@ -94,8 +94,10 @@ class AgentState(TypedDict):
 - **LLM-powered all phases**: Every workflow phase (PLAN, PREPARE, POSTRUN, ARCHIVE) uses LLM-driven tool selection and intelligent analysis
 - **Clean separation of concerns**: Presentation formatting separated from workflow logic in dedicated `formatters.py` module
 - **Simplified error handling**: Removed unused error classes, implemented fail-fast pattern to prevent infinite loops
-- **Token explosion prevention**: Error messages no longer accumulate in conversation history
-- **Configurable iteration limits**: `max_refinements` setting in `llm_config.yaml` prevents endless plan refinement loops
+- **Token explosion prevention**: Two-tier message management prevents tool execution details from accumulating in conversation history
+- **Configurable iteration limits**: `max_refinements` and `max_retries` settings in `llm_config.yaml` prevent endless loops
+- **Duplicate message elimination**: Single entry point for user messages prevents duplicate processing
+- **Enhanced structured output logging**: Tool calls and function responses properly captured in session logs with detailed debugging information
 
 
 ---
@@ -187,6 +189,36 @@ viz_tool = tool(plot)
 - **ARCHIVE**: `[workspace_tool]` for report generation and cleanup
 
 **Tool Execution**: All phases use LLM-driven tool selection with proper ToolNode integration. The LLM decides which tools to call and interprets results intelligently, transforming the system from basic formatters into AI-powered analysis agents.
+
+### Message Management System
+
+The system implements a **two-tier message architecture** to prevent token explosion while maintaining clean conversation state:
+
+**Global Message State:**
+- User input messages from CLI (`HumanMessage`)
+- Phase transition summaries (`AIMessage`) 
+- High-level responses visible to users
+- Persisted via LangGraph checkpoints
+- Managed by built-in `add_messages` reducer
+
+**Local Execution Context:**
+- System prompts for tool execution
+- Tool call requests and detailed responses
+- Multi-step conversation within nodes
+- Contained within node scope, not persisted
+- Prevents tool interaction pollution of global state
+
+**Implementation Pattern:**
+```python
+# Nodes return clean summaries instead of verbose tool conversations
+return {
+    "phase": "POSTRUN",
+    "messages": [AIMessage(content=f"Analyzed {len(artifacts)} results")],
+    "artifacts": artifacts
+}
+```
+
+This architecture enables scalable long-running sessions without exponential token growth while preserving full debugging capability through enhanced session logging.
 
 ### SLURM emission (1) — **required**
 
@@ -317,6 +349,8 @@ The user interacts in plain language through a **LangGraph-powered interface** w
 * Idempotent generation and parsing: reruns safely overwrite artifacts.
 * **Fail-fast error handling**: LLM failures propagate cleanly without try-catch loops that could cause infinite retries
 * **Simplified error management**: Removed custom error classes in favor of standard Python exceptions for cleaner code
+* **Message-aware debugging**: Enhanced session logging captures both traditional text and structured output (tool calls) for comprehensive debugging
+* **Two-tier message isolation**: Tool execution errors remain in local context, preventing error message accumulation in global conversation state
 
 ---
 

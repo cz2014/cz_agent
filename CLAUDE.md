@@ -50,6 +50,7 @@ See @PLANS.md for complete specifications.
 - **Keep it simple**: Custom code should only be added when the built-in functionality is insufficient for the specific requirements
 - **Domain-specific value**: Preserve abstractions that provide clear value for scientific computing (BaseNode inheritance, explicit approval tracking, ResultEnvelope pattern)
 - **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging
+- **Message management**: Implement two-tier system - global conversation state for user interaction, local context for tool execution
 
 ## Project Structure
 
@@ -102,6 +103,70 @@ export DEEPSEEK_API_KEY="your-deepseek-key"
 
 Provider selection and model settings are configured in `profiles/llm_config.yaml`.
 
+## Message Management Architecture
+
+The system implements a **two-tier message management system** to prevent token explosion and maintain clean conversation state:
+
+### Global vs Local Message Context
+
+**Global Messages (Persistent State):**
+- User input messages from the CLI interface
+- High-level phase transition summaries (e.g., "Generated 3 files for QE calculations")
+- Final responses that users should see in conversation history
+- Managed by LangGraph's built-in `add_messages` reducer
+- Persisted across sessions via checkpoints
+
+**Local Messages (Execution Context):**
+- System prompts for LLM tool execution within nodes
+- Tool call requests and detailed responses during execution loops
+- Intermediate conversation steps during multi-step tool workflows
+- Kept within node execution scope and not persisted to global state
+- Prevents conversation history pollution from internal tool communications
+
+### Implementation Details
+
+**Entry Point (agent/graph.py:362):**
+```python
+# Single point for adding user messages - prevents duplicates
+updated_state = {
+    **state,
+    "messages": [HumanMessage(content=user_input)]  # Reducer will merge
+}
+```
+
+**Node Message Management (agent/nodes.py):**
+- **PREPARE Phase**: Returns `[AIMessage(content=f"Generated {len(all_artifacts)} files for QE calculations")]`
+- **POSTRUN Phase**: Returns `[AIMessage(content=f"Analyzed {len(all_artifacts)} results and generated visualizations")]`  
+- **ARCHIVE Phase**: Returns `[AIMessage(content="Archived calculation results and cleaned workspace")]`
+
+**Benefits:**
+- **Token efficiency**: Tool execution details don't accumulate in global conversation
+- **Clean UI**: Users see high-level summaries, not verbose tool interactions
+- **Scalable**: System can handle long sessions without exponential token growth
+- **Interrupt-safe**: Message management works correctly with LangGraph's native interrupts
+
+### Enhanced Logging
+
+The system provides comprehensive logging in `session.log` that captures both global and local message flows:
+
+```
+=== CHAT MODEL INPUT START ===
+Model: ChatGoogleGenerativeAI
+Message batch 1:
+  Message 1 [SystemMessage]: [Phase-specific system prompt]
+  Message 2 [HumanMessage]: [User request]
+=== CHAT MODEL INPUT END ===
+
+=== LLM RAW (structured) ===
+Content: [Traditional text content - often empty for structured output]
+Tool calls: [Detailed function calls with arguments]
+Additional kwargs: [Full structured response data]
+=== LLM PARSED (structured) ===
+[Parsed structured output ready for workflow processing]
+```
+
+This logging architecture reveals that modern LLMs use structured output via function/tool calling rather than traditional text content, explaining why some log entries show "empty" content while containing rich structured data.
+
 ## Current Implementation Status
 
 **Completed (Following LangGraph Best Practices):**
@@ -122,6 +187,9 @@ Provider selection and model settings are configured in `profiles/llm_config.yam
 - ✅ **Fail-fast error handling** - LLM failures propagate cleanly without infinite loops
 - ✅ **Token explosion prevention** - Error accumulation in conversation history eliminated
 - ✅ **Configurable refinement limits** - max_refinements setting prevents endless plan iterations
+- ✅ **Two-tier message management** - Global conversation state vs local tool execution context separation
+- ✅ **Duplicate message elimination** - Single user message entry point prevents duplicate processing
+- ✅ **Enhanced structured output logging** - Tool calls and function responses properly captured in session logs
 
 ## Deferred Features
 

@@ -91,6 +91,51 @@ class BaseNode:
             structured_llm = self.llm.with_structured_output(schema, include_raw=True)
             result = structured_llm.invoke(messages)
             
+            # Log raw response to session.log for debugging
+            llm_logger = logging.getLogger("cz_agent.llm_io")
+            if isinstance(result, dict) and "raw" in result:
+                llm_logger.info("=== LLM RAW (structured) ===")
+                raw_content = result.get("raw")
+                
+                # For AIMessage-like objects, log content, tool_calls, and additional_kwargs
+                if raw_content is not None and hasattr(raw_content, "content"):
+                    llm_logger.info(f"Content: {raw_content.content}")
+                    
+                    # Log tool calls if present (main structured output mechanism)
+                    if hasattr(raw_content, "tool_calls") and raw_content.tool_calls:
+                        llm_logger.info(f"Tool calls: {raw_content.tool_calls}")
+                    
+                    # Log additional_kwargs (may contain function_call for some providers)
+                    if hasattr(raw_content, "additional_kwargs") and raw_content.additional_kwargs:
+                        llm_logger.info(f"Additional kwargs: {raw_content.additional_kwargs}")
+                    
+                    # If both content and tool_calls are empty/None, indicate this
+                    if (not raw_content.content and 
+                        (not hasattr(raw_content, "tool_calls") or not raw_content.tool_calls) and
+                        (not hasattr(raw_content, "additional_kwargs") or not raw_content.additional_kwargs)):
+                        llm_logger.info("Note: Content, tool_calls, and additional_kwargs are all empty")
+                        
+                elif isinstance(raw_content, (dict, list, str)):
+                    llm_logger.info(f"Raw: {raw_content}")
+                elif raw_content is None:
+                    llm_logger.info("Raw: None (empty response)")
+                else:
+                    llm_logger.info(f"Raw (repr): {repr(raw_content)}")
+                
+                # Log parsed result if available
+                parsed_result = result.get("parsed")
+                if parsed_result:
+                    llm_logger.info("=== LLM PARSED (structured) ===")
+                    if hasattr(parsed_result, "model_dump_json"):
+                        llm_logger.info(parsed_result.model_dump_json())
+                    else:
+                        llm_logger.info(f"Parsed: {parsed_result}")
+                
+                # Log parsing error if present (before raising)
+                if result.get("parsing_error"):
+                    llm_logger.error(f"=== LLM PARSING ERROR (structured) ===")
+                    llm_logger.error(f"Parsing error: {result.get('parsing_error')}")
+            
             # Check if we got a dict with raw/parsed/parsing_error structure
             if isinstance(result, dict) and "raw" in result:
                 if result.get("parsing_error"):
@@ -124,9 +169,7 @@ class PlanNode(BaseNode):
         messages = list(state.get("messages", []))
         user_input = state.get("user_input", "")
         
-        # Add initial user input to messages if new request
-        if user_input and not state.get("plan"):
-            messages.append(HumanMessage(content=user_input))
+        # User message already added by graph.py at entry point - no need to add again
         
         # Refinement loop with interrupt (with iteration limit from config to prevent infinite LLM calls)
         max_refinements = self.config.get("request", {}).get("max_refinements", 1)
@@ -286,7 +329,7 @@ class PrepareNode(BaseNode):
             
             all_artifacts = []
             total_tool_calls = 0
-            max_iterations = 5  # Prevent infinite loops
+            max_iterations = self.config.get("request", {}).get("max_retries", 5)  # Use config max_retries
             
             for iteration in range(max_iterations):
                 # Invoke LLM
@@ -333,9 +376,11 @@ class PrepareNode(BaseNode):
             })
             
             # After resume, signal transition to POSTRUN
+            # Return clean summary instead of full conversation
+            summary_msg = f"Generated {len(all_artifacts)} files for QE calculations"
             return {
                 "phase": "POSTRUN",
-                "messages": conversation[2:],  # Skip system/plan msgs, return conversation
+                "messages": [AIMessage(content=summary_msg)],
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
                 **self._build_response_update("Ready to analyze results!")
             }
@@ -574,7 +619,7 @@ class PostrunNode(BaseNode):
             
             all_artifacts = []
             total_tool_calls = 0
-            max_iterations = 5  # Prevent infinite loops
+            max_iterations = self.config.get("request", {}).get("max_retries", 5)  # Use config max_retries
             
             for iteration in range(max_iterations):
                 # Invoke LLM
@@ -602,10 +647,11 @@ class PostrunNode(BaseNode):
                     # No more tool calls, we're done
                     break
             
-            # Build final response
+            # Build final response with clean summary instead of full conversation
+            summary_msg = f"Analyzed {len(all_artifacts)} results and generated visualizations"
             return {
                 **updates,
-                "messages": conversation[2:],  # Skip system/analysis msgs, return conversation
+                "messages": [AIMessage(content=summary_msg)],
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
                 **self._build_response_update("Analysis complete!")
             }
@@ -703,7 +749,7 @@ class ArchiveNode(BaseNode):
             
             all_artifacts = []
             total_tool_calls = 0
-            max_iterations = 3  # Archive is simpler, fewer iterations needed
+            max_iterations = self.config.get("request", {}).get("max_retries", 3)  # Use config max_retries
             
             for iteration in range(max_iterations):
                 # Invoke LLM
@@ -731,10 +777,10 @@ class ArchiveNode(BaseNode):
                     # No more tool calls, we're done
                     break
             
-            # Build final response
+            # Build final response with clean summary instead of full conversation
             return {
                 **updates,
-                "messages": conversation[2:],  # Skip system/report msgs, return conversation
+                "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
                 **self._build_response_update("Session archived with comprehensive report!")
             }
