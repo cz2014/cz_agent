@@ -69,12 +69,6 @@ class BaseNode:
         """Execute the node logic. Returns partial state updates."""
         raise NotImplementedError
     
-    def _build_response_update(self, response: str) -> dict:
-        """Build state update for AI response."""
-        return {
-            "messages": [AIMessage(content=response)],
-            "last_response": response
-        }
     
     def _build_error_update(self, error: str, response: str) -> dict:
         """Build state update for error handling without adding to messages."""
@@ -211,13 +205,14 @@ class PlanNode(BaseNode):
             pass
         
         # Plan approved - signal transition to PREPARE
+        response_text = "Plan approved! Generating inputs and SLURM script..."
         return {
             "phase": "PREPARE",
             "plan": plan,
-            "messages": messages,
+            "messages": messages + [AIMessage(content=response_text)],
             "tool_proposals": tool_proposals,
             "artifacts": [str(plan_path)],
-            **self._build_response_update("Plan approved! Generating inputs and SLURM script...")
+            "last_response": response_text
         }
     
     def _generate_or_refine_plan(self, state: AgentState, messages: List) -> tuple[dict, list]:
@@ -288,7 +283,12 @@ class PrepareNode(BaseNode):
         # Check if we have an approved plan
         plan = state.get("plan")
         if not plan:
-            return {**updates, **self._build_response_update("No approved plan found. Please go back to planning phase.")}
+            response_text = "No approved plan found. Please go back to planning phase."
+            return {
+                **updates,
+                "messages": [AIMessage(content=response_text)],
+                "last_response": response_text
+            }
         
         # Display plan and last response at start of PREPARE phase
         plan_display = format_plan_summary(plan)
@@ -380,9 +380,9 @@ class PrepareNode(BaseNode):
             summary_msg = f"Generated {len(all_artifacts)} files for QE calculations"
             return {
                 "phase": "POSTRUN",
-                "messages": [AIMessage(content=summary_msg)],
+                "messages": [AIMessage(content=summary_msg)],  # Summary for global state
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                **self._build_response_update("Ready to analyze results!")
+                "last_response": "Ready to analyze results!"  # User-facing response for CLI
             }
             
         except Exception as e:
@@ -448,10 +448,12 @@ class PrepareNode(BaseNode):
             })
             
             # After resume, signal transition to POSTRUN
+            response_text = "Ready to analyze results!"
             return {
                 "phase": "POSTRUN",
                 "artifacts": artifacts,
-                **self._build_response_update("Ready to analyze results!")
+                "messages": [AIMessage(content=response_text)],
+                "last_response": response_text
             }
             
         except Exception as e:
@@ -511,7 +513,8 @@ class PrepareNode(BaseNode):
                 
             return {
                 "artifacts": artifacts,
-                **self._build_response_update(response)
+                "messages": [AIMessage(content=response)],
+                "last_response": response
             }
             
         except Exception as e:
@@ -587,7 +590,12 @@ class PostrunNode(BaseNode):
         # Check for output files
         outputs_dir = Path(state["workspace"]) / "outputs"
         if not outputs_dir.exists():
-            return {**updates, **self._build_response_update("No outputs directory found. Please run calculations first.")}
+            response_text = "No outputs directory found. Please run calculations first."
+            return {
+                **updates,
+                "messages": [AIMessage(content=response_text)],
+                "last_response": response_text
+            }
         
         # Use LLM to determine what tools to execute for analysis
         messages = state.get("messages", [])
@@ -651,9 +659,9 @@ class PostrunNode(BaseNode):
             summary_msg = f"Analyzed {len(all_artifacts)} results and generated visualizations"
             return {
                 **updates,
-                "messages": [AIMessage(content=summary_msg)],
+                "messages": [AIMessage(content=summary_msg)],  # Summary for global state
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                **self._build_response_update("Analysis complete!")
+                "last_response": "Analysis complete!"  # User-facing response for CLI
             }
             
         except Exception as e:
@@ -685,7 +693,11 @@ class PostrunNode(BaseNode):
             # Format results using the existing method
             response = format_results(parse_result.data)
             
-            return {**updates, **self._build_response_update(response)}
+            return {
+                **updates,
+                "messages": [AIMessage(content=response)],
+                "last_response": response
+            }
             
         except Exception as e:
             raise RuntimeError(f"Fallback analysis failed: {str(e)}") from e
@@ -780,9 +792,9 @@ class ArchiveNode(BaseNode):
             # Build final response with clean summary instead of full conversation
             return {
                 **updates,
-                "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],
+                "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],  # Summary for global state
                 "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                **self._build_response_update("Session archived with comprehensive report!")
+                "last_response": "Session archived with comprehensive report!"  # User-facing response for CLI
             }
             
         except Exception as e:
@@ -821,7 +833,11 @@ class ArchiveNode(BaseNode):
             
             response += "\nSession archived. Use 'new' to start a new calculation."
             
-            return {**updates, **self._build_response_update(response)}
+            return {
+                **updates,
+                "messages": [AIMessage(content=response)],
+                "last_response": response
+            }
             
         except Exception as e:
             raise RuntimeError(f"Fallback summary failed: {str(e)}") from e
