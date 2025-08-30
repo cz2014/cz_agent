@@ -10,14 +10,12 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt, Command
 
 from .state import AgentState
-from .formatters import format_plan_summary, format_results
+from .formatters import format_plan_summary
 from .tools import get_tools_for_phase
 from .schemas import QEPlan, PlanAnalysis
 
 # Import MCP functions directly
 from mcp_tools.core import fs_workspace
-from mcp_tools.qe import make_input, collect
-from mcp_tools.slurm import emit_single
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -314,8 +312,8 @@ class PrepareNode(BaseNode):
         if self.llm_with_tools is not None and self.tool_node is not None:
             return self._execute_tool_loop(updates, state, plan, system_msg, plan_msg, messages)
         else:
-            # LLM not available, fall back to direct execution
-            return self._fallback_direct_execution(updates, state, plan)
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for PrepareNode execution")
     
     def _execute_tool_loop(self, updates: dict, state: AgentState, plan: Dict[str, Any], 
                           system_msg: SystemMessage, plan_msg: HumanMessage, 
@@ -403,161 +401,9 @@ class PrepareNode(BaseNode):
                         artifacts.append(f"scripts/run_all.sbatch")
         return list(set(artifacts))  # Remove duplicates
     
-    def _fallback_direct_execution(self, updates: dict, state: AgentState, plan: Dict[str, Any]) -> dict:
-        """Fallback to direct tool execution when LLM doesn't generate tool calls."""
-        try:
-            # Generate QE input
-            input_result = self._generate_qe_input(state, plan)
-            if not input_result.ok:
-                error_msg = f"Input generation failed: {input_result.errors}"
-                return {**updates, **self._build_error_update(error_msg, f"Failed to generate QE input: {'; '.join(input_result.errors)}")}
-            
-            # Generate SLURM script
-            slurm_result = self._generate_slurm_script(state, plan)
-            if not slurm_result.ok:
-                error_msg = f"SLURM script generation failed: {slurm_result.errors}"
-                return {**updates, **self._build_error_update(error_msg, f"Failed to generate SLURM script: {'; '.join(slurm_result.errors)}")}
-            
-            # Build artifacts list
-            artifacts = []
-            if input_result.data and "input_path" in input_result.data:
-                artifacts.append(input_result.data["input_path"])
-            if slurm_result.data and "script_path" in slurm_result.data:
-                artifacts.append(slurm_result.data["script_path"])
-            
-            # Success response
-            response = "**Generated Files (Fallback):**\n\n"
-            if input_result.data:
-                response += f"• **QE Input:** {input_result.data.get('input_file', 'unknown')}\n"
-            if slurm_result.data:
-                response += f"• **SLURM Script:** {slurm_result.data.get('script_path', 'unknown')}\n"
-                if "instructions" in slurm_result.data:
-                    response += "\n**Submission Instructions:**\n"
-                    for instruction in slurm_result.data["instructions"]:
-                        response += f"• {instruction}\n"
-            
-            # Get script path for interrupt
-            script_path = slurm_result.data.get("script_path", f"{state['workspace']}/scripts/run_all.sbatch") if slurm_result.data else f"{state['workspace']}/scripts/run_all.sbatch"
-            
-            # Interrupt for HPC wait
-            user_response = interrupt({
-                "type": "await_hpc",
-                "script_path": script_path,
-                "outputs_dir": f"{state['workspace']}/outputs",
-                "message": f"Submit job: sbatch {script_path}"
-            })
-            
-            # After resume, signal transition to POSTRUN
-            response_text = "Ready to analyze results!"
-            return {
-                "phase": "POSTRUN",
-                "artifacts": artifacts,
-                "messages": [AIMessage(content=response_text)],
-                "last_response": response_text
-            }
-            
-        except Exception as e:
-            raise RuntimeError(f"Direct execution failed: {str(e)}") from e
     
-    def _build_dispatcher_execution_updates(self, state: AgentState, tool_proposals: List[Dict[str, Any]]) -> dict:
-        """Build state updates using dispatcher execution."""
-        try:
-            artifacts = []
-            successful_tools = []
-            failed_tools = []
-            
-            for proposal in tool_proposals:
-                tool_name = proposal.get("name", "unknown")
-                try:
-                    if tool_name == "make_input":
-                        result = make_input(**proposal.get("args", {}))
-                    elif tool_name == "emit_single":
-                        result = emit_single(**proposal.get("args", {}))
-                    else:
-                        # Skip unknown tools
-                        failed_tools.append(f"{tool_name}: Unknown tool")
-                        continue
-                    
-                    if result and result.ok:
-                        successful_tools.append(tool_name)
-                        # Add any artifacts from the result
-                        if hasattr(result, 'data') and result.data:
-                            if "input_path" in result.data:
-                                artifacts.append(result.data["input_path"])
-                            if "script_path" in result.data:
-                                artifacts.append(result.data["script_path"])
-                    else:
-                        failed_tools.append(f"{tool_name}: {result.errors if result else 'Unknown error'}")
-                        
-                except Exception as tool_error:
-                    failed_tools.append(f"{tool_name}: {str(tool_error)}")
-            
-            # Build response
-            response = "**Tool Execution Results:**\n\n"
-            
-            if successful_tools:
-                response += f"✅ **Successful:** {', '.join(successful_tools)}\n\n"
-                
-            if failed_tools:
-                response += f"❌ **Failed:** {len(failed_tools)} tools\n"
-                for failure in failed_tools[:3]:  # Limit to first 3
-                    response += f"• {failure}\n"
-                if len(failed_tools) > 3:
-                    response += f"• ... and {len(failed_tools) - 3} more\n"
-                response += "\n"
-            
-            if successful_tools:
-                response += "🎉 All files generated successfully! Ready for HPC submission."
-            elif not successful_tools and failed_tools:
-                response += "❌ All tools failed. Please review the configuration."
-                
-            return {
-                "artifacts": artifacts,
-                "messages": [AIMessage(content=response)],
-                "last_response": response
-            }
-            
-        except Exception as e:
-            raise RuntimeError(f"Tool execution failed: {str(e)}") from e
     
-    def _generate_qe_input(self, state: AgentState, plan: Dict[str, Any]) -> Any:
-        """Generate Quantum ESPRESSO input file."""
-        return make_input(
-            task=plan.get("task", "scf"),
-            structure=plan.get("structure", "mos2_monolayer"),
-            params=plan.get("parameters", {}),
-            workspace=state["workspace"]
-        )
     
-    def _generate_slurm_script(self, state: AgentState, plan: Dict[str, Any]) -> Any:
-        """Generate SLURM batch script."""
-        # Read from injected config instead of file I/O
-        slurm_config = self.config.get('tools', {}).get('slurm_emit_single', {}).get('default_profile', {})
-        
-        # Apply defaults using setdefault pattern
-        profile = {
-            "job_name": slurm_config.get("job_name", "qe_calculation"),
-            "partition": slurm_config.get("partition", "normal"),
-            "time": slurm_config.get("time", "02:00:00"),
-            "nodes": slurm_config.get("nodes", 1),
-            "ntasks_per_node": slurm_config.get("ntasks_per_node", 48),
-            "modules": slurm_config.get("modules", ["quantum-espresso/7.0"]),
-            "qe_executable": slurm_config.get("qe_executable", "pw.x"),
-            "launcher": slurm_config.get("launcher", "mpirun")
-        }
-        
-        # Override with plan resources
-        if "resources" in plan:
-            profile.update(plan["resources"])
-        
-        script_path = f"{state['workspace']}/scripts/run_all.sbatch"
-        
-        return emit_single(
-            commands=[],
-            profile=profile,
-            resources={},
-            save_path=script_path
-        )
     
     
 
@@ -612,8 +458,8 @@ class PostrunNode(BaseNode):
         if self.llm_with_tools is not None and self.tool_node is not None:
             return self._execute_tool_loop(updates, state, system_msg, analysis_msg, messages)
         else:
-            # LLM not available, fall back to direct parsing
-            return self._fallback_direct_analysis(updates, state)
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for PostrunNode execution")
     
     def _execute_tool_loop(self, updates: dict, state: AgentState, 
                           system_msg: SystemMessage, analysis_msg: HumanMessage, 
@@ -680,27 +526,6 @@ class PostrunNode(BaseNode):
                         artifacts.append(f"figures/analysis_plot.png")
         return list(set(artifacts))  # Remove duplicates
     
-    def _fallback_direct_analysis(self, updates: dict, state: AgentState) -> dict:
-        """Fallback to direct parsing when LLM doesn't generate tool calls."""
-        try:
-            # Parse outputs directly
-            outputs_dir = Path(state["workspace"]) / "outputs"
-            parse_result = collect(str(outputs_dir))
-            if not parse_result.ok:
-                error_msg = f"Output parsing failed: {parse_result.errors}"
-                return {**updates, **self._build_error_update(error_msg, f"Failed to parse outputs: {'; '.join(parse_result.errors)}")}
-            
-            # Format results using the existing method
-            response = format_results(parse_result.data)
-            
-            return {
-                **updates,
-                "messages": [AIMessage(content=response)],
-                "last_response": response
-            }
-            
-        except Exception as e:
-            raise RuntimeError(f"Fallback analysis failed: {str(e)}") from e
 
 
 
@@ -746,8 +571,8 @@ class ArchiveNode(BaseNode):
         if self.llm_with_tools is not None and self.tool_node is not None:
             return self._execute_tool_loop(updates, state, system_msg, report_msg, messages)
         else:
-            # LLM not available, fall back to simple summary
-            return self._fallback_simple_summary(updates, state)
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for ArchiveNode execution")
     
     def _execute_tool_loop(self, updates: dict, state: AgentState, 
                           system_msg: SystemMessage, report_msg: HumanMessage, 
@@ -811,33 +636,3 @@ class ArchiveNode(BaseNode):
                     artifacts.append(f"reports/session_summary.md")
         return list(set(artifacts))  # Remove duplicates
     
-    def _fallback_simple_summary(self, updates: dict, state: AgentState) -> dict:
-        """Fallback to simple summary when LLM is unavailable."""
-        try:
-            # Simple archive: just summarize what was done
-            artifacts = state.get("artifacts", [])
-            errors = state.get("errors", [])
-            
-            response = "**Session Summary (Fallback):**\n\n"
-            response += f"• **Phase:** {state.get('phase', 'unknown')}\n"
-            response += f"• **Workspace:** {state.get('workspace', 'unknown')}\n"
-            response += f"• **Artifacts created:** {len(artifacts)}\n"
-            
-            if artifacts:
-                response += "\n**Generated files:**\n"
-                for artifact in artifacts:
-                    response += f"  • {artifact}\n"
-            
-            if errors:
-                response += f"\n**Errors encountered:** {len(errors)}\n"
-            
-            response += "\nSession archived. Use 'new' to start a new calculation."
-            
-            return {
-                **updates,
-                "messages": [AIMessage(content=response)],
-                "last_response": response
-            }
-            
-        except Exception as e:
-            raise RuntimeError(f"Fallback summary failed: {str(e)}") from e
