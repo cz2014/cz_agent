@@ -19,28 +19,39 @@ from langgraph.checkpoint.memory import MemorySaver
 
 # Import cz_agent components
 from agent.graph import create_agent_graph
-from agent.schemas import PlanAnalysis, QEPlan, QEParameters, QEResources
-from mcp_tools.core import fs_workspace
+from agent.schemas import PlanAnalysis, WorkflowPlan
+# Removed fs_workspace import - using direct directory creation
 
 
 # Fixed LLM response for "scf calculation for MoS2 monolayer"
 FIXED_LLM_RESPONSE = {
     "analysis": "User requests an SCF calculation for MoS2 monolayer. This is a standard single-point energy calculation for a 2D transition metal dichalcogenide to obtain the ground state electronic structure.",
     "plan": {
-        "user_request": "scf calculation for MoS2 monolayer",
-        "task": "scf",
-        "structure": "mos2_monolayer",
-        "parameters": {
-            "ecutwfc": 60.0,
-            "k_grid": [12, 12, 1],
-            "xc_functional": "pbe"
+        "meta": {
+            "id": "MoS2-scf-001", 
+            "version": 1  # Will be incremented to 2 upon approval
+        },
+        "objectives": [
+            "Calculate ground state energy and electronic structure of MoS2 monolayer"
+        ],
+        "topology": {
+            "tasks": [
+                {"id": "scf-pbe", "engine": "pw.x", "depends_on": None}
+            ]
         },
         "resources": {
+            "queue": "normal",
+            "max_parallel": 1,
             "nodes": 1,
             "ntasks_per_node": 48,
-            "time": "02:00:00"
+            "time": "02:00:00",
+            "account": None
         },
-        "description": "Single-point SCF calculation for MoS2 monolayer to determine ground state energy and electronic structure"
+        "materials": {
+            "name": "mos2_monolayer", 
+            "structure": "MoS2.cif"
+        },
+        "directives": "Standard SCF calculation with PBE functional, 60 Ry cutoff, 12x12x1 k-grid for 2D system with vacuum"
     },
     "confidence": 0.95,
     "questions": None
@@ -98,10 +109,8 @@ class TestFixedLLMPlan:
             shutil.rmtree(workspace)
             print(f"🧹 Cleaned existing workspace")
         
-        # Create and setup workspace structure
+        # Create workspace directory directly
         workspace.mkdir(exist_ok=True)
-        result = fs_workspace(str(workspace))
-        assert result.ok, f"Failed to setup workspace: {result.errors}"
         
         print(f"\n📁 Test workspace created at: {workspace.absolute()}")
         

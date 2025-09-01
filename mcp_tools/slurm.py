@@ -12,7 +12,7 @@ def emit_single(
     commands: Union[List[str], str],
     profile: Dict[str, Any],
     resources: Optional[Dict[str, Any]] = None,
-    save_path: str = "scripts/run_all.sbatch",
+    save_path: str = "run_all.sbatch",
     mode: Literal["plan", "execute"] = "execute"
 ) -> ResultEnvelope:
     """
@@ -96,16 +96,16 @@ def emit_single(
         
         # If no specific commands provided, create default loop over inputs
         if not commands or (len(commands) == 1 and not commands[0].strip()):
-            script_lines.append("# Process all input files in inputs/ directory")
-            script_lines.append("for input_file in inputs/*.in; do")
+            script_lines.append("# Process all input files in workspace directory")
+            script_lines.append("for input_file in *.in; do")
             script_lines.append("    if [ -f \"$input_file\" ]; then")
             script_lines.append("        base_name=$(basename \"$input_file\" .in)")
             script_lines.append("        echo \"Running $input_file...\"")
             
             if nk_pools > 1:
-                run_cmd = f"        {launcher} {qe_executable} -nk {nk_pools} < \"$input_file\" > \"outputs/${{base_name}}.out\""
+                run_cmd = f"        {launcher} {qe_executable} -nk {nk_pools} < \"$input_file\" > \"${{base_name}}.out\""
             else:
-                run_cmd = f"        {launcher} {qe_executable} < \"$input_file\" > \"outputs/${{base_name}}.out\""
+                run_cmd = f"        {launcher} {qe_executable} < \"$input_file\" > \"${{base_name}}.out\""
             
             script_lines.append(run_cmd)
             script_lines.append("        if [ $? -ne 0 ]; then")

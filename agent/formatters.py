@@ -9,21 +9,47 @@ from typing import Dict, Any
 
 
 def format_plan_summary(plan: Dict[str, Any]) -> str:
-    """Format plan for display without approval prompt."""
-    response = f"• **Task:** {plan.get('task', 'unknown')}\n"
-    response += f"• **Structure:** {plan.get('structure', 'unknown')}\n"
+    """Format workflow plan for display."""
+    meta = plan.get('meta', {})
+    response = f"• **Workflow ID:** {meta.get('id', 'unknown')}\n"
+    response += f"• **Version:** {meta.get('version', 1)}\n"
     
-    params = plan.get('parameters', {})
-    response += f"• **Parameters:**\n"
-    response += f"  - ecutwfc: {params.get('ecutwfc', 60)} Ry\n"
-    response += f"  - k-grid: {params.get('k_grid', [12, 12, 1])}\n"
-    response += f"  - xc_functional: {params.get('xc_functional', 'pbe')}\n"
+    # Objectives
+    objectives = plan.get('objectives', [])
+    if objectives:
+        response += f"• **Objectives:**\n"
+        for obj in objectives:
+            response += f"  - {obj}\n"
     
+    # Topology with unique task IDs
+    topology = plan.get('topology', {})
+    tasks = topology.get('tasks', [])
+    if tasks:
+        response += f"• **Tasks:**\n"
+        for task in tasks:
+            deps = task.get('depends_on', [])
+            deps_str = f" (depends on: {', '.join(deps)})" if deps else " (initial)"
+            response += f"  - {task.get('id')}: {task.get('engine')}{deps_str}\n"
+    
+    # Materials
+    materials = plan.get('materials', {})
+    response += f"• **Material:** {materials.get('name', 'unknown')} ({materials.get('structure', 'unknown')})\n"
+    
+    # Resources
     resources = plan.get('resources', {})
     response += f"• **Resources:**\n"
-    response += f"  - nodes: {resources.get('nodes', 1)}\n"
-    response += f"  - tasks per node: {resources.get('ntasks_per_node', 48)}\n"
-    response += f"  - time limit: {resources.get('time', '02:00:00')}\n"
+    response += f"  - Queue: {resources.get('queue', 'normal')}\n"
+    response += f"  - Max parallel: {resources.get('max_parallel', 1)}\n"
+    response += f"  - Nodes: {resources.get('nodes', 1)}\n"
+    response += f"  - Tasks/node: {resources.get('ntasks_per_node', 48)}\n"
+    response += f"  - Time: {resources.get('time', '02:00:00')}\n"
+    
+    # Directives (properly indented for multiline)
+    directives = plan.get('directives', '')
+    if directives:
+        response += f"• **Directives:**\n"
+        for line in directives.split('\n'):
+            response += f"  {line}\n"
     
     return response
 

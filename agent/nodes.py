@@ -12,10 +12,7 @@ from langgraph.types import interrupt, Command
 from .state import AgentState
 from .formatters import format_plan_summary
 from .tools import get_tools_for_phase
-from .schemas import QEPlan, PlanAnalysis
-
-# Import MCP functions directly
-from mcp_tools.core import fs_workspace
+from .schemas import WorkflowPlan, PlanAnalysis
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -133,12 +130,6 @@ class PlanNode(BaseNode):
     
     def execute(self, state: AgentState) -> dict:
         """Execute planning phase with interrupt-based approval."""
-        # Setup workspace if needed
-        workspace_result = fs_workspace(state["workspace"])
-        if not workspace_result.ok:
-            error_msg = f"Workspace setup failed: {workspace_result.errors}"
-            return {"phase": "PLAN", **self._build_error_update(error_msg, "Failed to setup workspace. Please check the path and permissions.")}
-        
         # Get conversation messages for refinement loop
         messages = list(state.get("messages", []))
         user_input = state.get("user_input", "")
@@ -155,13 +146,7 @@ class PlanNode(BaseNode):
             # Generate or refine plan (this can raise errors now)
             plan = self._generate_or_refine_plan(state, messages)
             
-            # Save plan to file
-            plan_path = Path(state["workspace"]) / "manifests" / "plan.json"
-            plan_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(plan_path, 'w') as f:
-                json.dump(plan, f, indent=2)
-            
-            # Interrupt for user review
+            # Interrupt for user review (before saving)
             try:
                 user_response = interrupt({
                     "type": "plan_review",
@@ -170,6 +155,17 @@ class PlanNode(BaseNode):
                 
                 # Handle user response
                 if user_response["action"] == "approve":
+                    # Increment version number upon approval
+                    if "meta" in plan and plan["meta"]:
+                        plan["meta"]["version"] = plan["meta"].get("version", 1) + 1
+                    else:
+                        plan["meta"] = {"version": 2}  # Start at version 2 since this is first approval
+                    
+                    # Save plan to file after approval and version increment
+                    plan_path = Path(state["workspace"]) / "plan.json"
+                    with open(plan_path, 'w') as f:
+                        json.dump(plan, f, indent=2)
+                    
                     break  # Exit refinement loop
                 else:
                     # Add refinement feedback to conversation
@@ -337,13 +333,13 @@ class PrepareNode(BaseNode):
                     break
             
             if not script_path:
-                script_path = f"{state['workspace']}/scripts/run_all.sbatch"
+                script_path = f"{state['workspace']}/run_all.sbatch"
             
             # Interrupt for HPC wait
             user_response = interrupt({
                 "type": "await_hpc",
                 "script_path": script_path,
-                "outputs_dir": f"{state['workspace']}/outputs",
+                "outputs_dir": f"{state['workspace']}",
                 "message": f"Submit job: sbatch {script_path}"
             })
             
@@ -370,9 +366,9 @@ class PrepareNode(BaseNode):
                 if '.in' in content or '.sbatch' in content or 'input' in content or 'script' in content:
                     # This is a simple heuristic - in practice you'd parse the actual tool results
                     if 'input' in content.lower():
-                        artifacts.append(f"inputs/calculation.in")
+                        artifacts.append(f"calculation.in")
                     if 'script' in content.lower() or '.sbatch' in content:
-                        artifacts.append(f"scripts/run_all.sbatch")
+                        artifacts.append(f"run_all.sbatch")
         return list(set(artifacts))  # Remove duplicates
     
     
@@ -408,9 +404,9 @@ class PostrunNode(BaseNode):
         updates = {"phase": "POSTRUN"}
         
         # Check for output files
-        outputs_dir = Path(state["workspace"]) / "outputs"
-        if not outputs_dir.exists():
-            response_text = "No outputs directory found. Please run calculations first."
+        workspace_dir = Path(state["workspace"])
+        if not workspace_dir.exists():
+            response_text = "Workspace not found. Please run calculations first."
             return {
                 **updates,
                 "messages": [AIMessage(content=response_text)],
@@ -425,7 +421,7 @@ class PostrunNode(BaseNode):
             content=self._get_system_prompt()
         )
         analysis_msg = HumanMessage(
-            content=f"Analyze the calculation results in workspace: {state['workspace']}/outputs"
+            content=f"Analyze the calculation results in workspace: {state['workspace']}"
         )
         
         # Implement tool loop pattern: model → tools → model until no more tool calls
@@ -497,7 +493,7 @@ class PostrunNode(BaseNode):
                 if '.png' in content or '.pdf' in content or 'plot' in content or 'figure' in content:
                     # This is a heuristic for visualization artifacts
                     if 'figure' in content.lower() or 'plot' in content.lower():
-                        artifacts.append(f"figures/analysis_plot.png")
+                        artifacts.append(f"analysis_plot.png")
         return list(set(artifacts))  # Remove duplicates
     
 

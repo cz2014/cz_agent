@@ -5,56 +5,64 @@ from typing import List, Optional, Literal
 from pydantic import BaseModel, Field
 
 
-class QEParameters(BaseModel):
-    """Parameters for Quantum ESPRESSO calculations."""
-    ecutwfc: float = Field(default=60.0, description="Kinetic energy cutoff in Ry")
-    k_grid: List[int] = Field(default=[12, 12, 1], description="k-point grid")
-    xc_functional: str = Field(default="pbe", description="Exchange-correlation functional")
-    smearing: Optional[str] = Field(default=None, description="Smearing method")
-    degauss: Optional[float] = Field(default=None, description="Smearing parameter")
+# Define supported QE engines as Literal type
+Engine = Literal["pw.x", "ph.x", "epw.x", "pp.x", "bands.x", "dos.x", "projwfc.x", "hp.x"]
 
 
-class QEResources(BaseModel):
-    """HPC resource requirements."""
-    nodes: int = Field(default=1, description="Number of compute nodes")
+class MetaInfo(BaseModel):
+    """Metadata for workflow identification and versioning."""
+    id: str = Field(description="Unique identifier for this workflow (e.g. 'Si-exp-001')")
+    version: int = Field(default=1, description="Version number")
+
+
+class Task(BaseModel):
+    """Individual calculation task within workflow topology."""
+    id: str = Field(description="Unique task identifier (e.g. 'scf-mos2', 'rlx-1', 'bands-hse')")
+    engine: Engine = Field(description="QE executable to use for this task")
+    depends_on: Optional[List[str]] = Field(
+        default=None, 
+        description="List of task IDs that must complete before this task can run"
+    )
+
+
+class Topology(BaseModel):
+    """Workflow topology defining task dependencies and execution order."""
+    tasks: List[Task] = Field(description="List of calculation tasks with unique IDs (e.g., tasks: [{id: 'rlx', engine: 'pw.x', depends_on: null}, {id: 'scf', engine: 'pw.x', depends_on: ['rlx']}, {id: 'nscf', engine: 'pw.x', depends_on: ['scf']}")
+
+
+class Resources(BaseModel):
+    """HPC resource requirements and configuration."""
+    nodes: int = Field(default=1, description="Number of compute nodes per task")
     ntasks_per_node: int = Field(default=48, description="Tasks per node")
     time: str = Field(default="02:00:00", description="Wall time limit")
-    partition: Optional[str] = Field(default=None, description="SLURM partition")
-    account: Optional[str] = Field(default=None, description="SLURM account")
 
 
-class QEPlan(BaseModel):
-    """Structured plan for QE calculations extracted from user input."""
-    
-    user_request: str = Field(description="Original user request")
-    task: Literal["scf", "relax", "nscf", "bands"] = Field(
-        description="Type of QE calculation to perform"
-    )
-    structure: str = Field(
-        description="Material structure identifier (e.g. 'mos2_monolayer', 'si_bulk')"
-    )
-    parameters: QEParameters = Field(
-        default_factory=QEParameters,
-        description="QE calculation parameters"
-    )
-    resources: QEResources = Field(
-        default_factory=QEResources, 
+class Materials(BaseModel):
+    """Material specification for calculations."""
+    name: str = Field(description="Material name (e.g. 'silicon', 'mos2_monolayer')")
+    structure: str = Field(description="Structure file name (e.g. 'Si.cif', 'MoS2.vasp')")
+
+
+class WorkflowPlan(BaseModel):
+    """Structured workflow plan controlling the entire agent lifecycle."""
+    meta: MetaInfo = Field(description="Workflow metadata and identification")
+    objectives: List[str] = Field(description="Compact text descriptions of workflow goals")
+    topology: Topology = Field(description="Task definitions and dependency graph")
+    resources: Resources = Field(
+        default_factory=Resources,
         description="HPC resource requirements"
     )
-    description: str = Field(
-        description="Brief description of what this calculation will accomplish"
-    )
-    notes: Optional[str] = Field(
-        default=None,
-        description="Additional notes or considerations"
+    materials: Materials = Field(description="Material and structure specifications")
+    directives: str = Field(
+        description="Compact Free-text instructions for calculations (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
     )
 
 
 class PlanAnalysis(BaseModel):
-    """LLM analysis of user request for plan extraction."""
+    """LLM analysis of user request for workflow plan extraction."""
     
     analysis: str = Field(description="Analysis of the user's computational request")
-    plan: QEPlan = Field(description="Extracted calculation plan")
+    plan: WorkflowPlan = Field(description="Extracted workflow plan")
     confidence: float = Field(
         ge=0.0, le=1.0,
         description="Confidence in the plan extraction (0-1)"

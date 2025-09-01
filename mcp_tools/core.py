@@ -67,61 +67,57 @@ def safe_call(fn: Callable, **kwargs) -> ResultEnvelope:
         )
 
 
-def fs_workspace(root: str) -> ResultEnvelope:
+def fs_taskspace(root: str, task_id: Optional[str] = None) -> ResultEnvelope:
     """
-    Ensures canonical workspace layout with required subdirectories.
-    Creates directories if they don't exist.
+    Creates a directory for organizing task-specific files.
+    The LLM decides when and how to use this tool.
     
     Args:
-        root: Root directory path for the workspace
+        root: Base directory path (typically the workspace root)
+        task_id: Optional subdirectory name for task organization
     
     Returns:
-        ResultEnvelope with workspace information
+        ResultEnvelope with created directory path
     """
     try:
         root_path = Path(root).resolve()
         
-        # Standard subdirectories
-        subdirs = ["inputs", "outputs", "scripts", "figures", "manifests"]
+        # Determine target directory
+        if task_id:
+            target_path = root_path / task_id
+        else:
+            target_path = root_path
+        
         created = []
         existing = []
         
-        # Create root directory if it doesn't exist
-        if not root_path.exists():
-            root_path.mkdir(parents=True, exist_ok=True)
-            created.append(str(root_path))
+        # Create target directory if it doesn't exist
+        if not target_path.exists():
+            target_path.mkdir(parents=True, exist_ok=True)
+            created.append(str(target_path))
         else:
-            existing.append(str(root_path))
+            existing.append(str(target_path))
         
-        # Create subdirectories
-        for subdir in subdirs:
-            subdir_path = root_path / subdir
-            if not subdir_path.exists():
-                subdir_path.mkdir(parents=True, exist_ok=True)
-                created.append(str(subdir_path))
-            else:
-                existing.append(str(subdir_path))
-        
-        workspace_info = {
-            "root": str(root_path),
-            "subdirectories": {subdir: str(root_path / subdir) for subdir in subdirs},
+        taskspace_info = {
+            "path": str(target_path),
+            "task_id": task_id,
             "created": created,
             "existing": existing
         }
         
         return ResultEnvelope(
             ok=True,
-            data=workspace_info,
-            provenance={"tool": "fs_workspace", "version": "1.0"}
+            data=taskspace_info,
+            provenance={"tool": "fs_taskspace", "version": "1.0"}
         )
         
     except Exception as e:
-        error_msg = f"Failed to setup workspace: {str(e)}"
+        error_msg = f"Failed to setup taskspace: {str(e)}"
         return ResultEnvelope(
             ok=False,
             errors=[error_msg],
             provenance={
-                "tool": "fs_workspace",
+                "tool": "fs_taskspace",
                 "version": "1.0",
                 "traceback": traceback.format_exc()
             }

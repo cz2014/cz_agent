@@ -53,12 +53,12 @@ project-root/
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
-│   └── schemas.py   # Pydantic models for structured data
+│   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis)
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
 ├── mcp_tools/       # Core, QE, viz, SLURM tools (wrapped by @tool decorator)
-│   ├── core.py      # safe_call, fs_workspace
+│   ├── core.py      # safe_call, fs_taskspace
 │   ├── qe.py        # make_input, collect
 │   ├── slurm.py     # emit_single
 │   └── viz.py       # plot
@@ -67,6 +67,19 @@ project-root/
     ├── default.yaml # HPC settings
     └── llm_config.yaml # LLM provider settings
 ```
+
+## WorkflowPlan Schema
+
+The system now uses **WorkflowPlan** (replacing the old QEPlan) to support multi-task workflows with dependencies:
+
+- **meta**: Workflow identification and versioning (`{id: "Si-exp-001", version: 3}`)
+- **objectives**: Compact text descriptions of workflow goals
+- **topology**: Task definitions with dependencies (`tasks: [{id: "scf", engine: "pw.x"}, {id: "bands", depends_on: ["scf"]}]`)
+- **resources**: HPC resource requirements
+- **materials**: Material and structure specifications
+- **directives**: Free-text instructions for calculation details
+
+This enables complex workflows like: SCF → NSCF → Band Structure calculations with proper dependency management.
 
 ## LLM Configuration
 

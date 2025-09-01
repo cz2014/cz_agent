@@ -23,7 +23,7 @@ from agent.graph import create_agent_graph
 from agent.state import create_initial_state
 from mcp_tools.qe import make_input
 from mcp_tools.slurm import emit_single
-from mcp_tools.core import fs_workspace
+# Removed fs_workspace import - using direct directory creation
 
 
 class TestCoreWorkflow:
@@ -35,9 +35,7 @@ class TestCoreWorkflow:
         temp_dir = tempfile.mkdtemp(prefix="cz_agent_test_")
         workspace = Path(temp_dir)
         
-        # Setup workspace structure
-        result = fs_workspace(str(workspace))
-        assert result.ok, f"Failed to setup workspace: {result.errors}"
+        # Workspace directory created by tempfile.mkdtemp
         
         yield workspace
         

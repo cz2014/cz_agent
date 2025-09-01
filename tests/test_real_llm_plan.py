@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 # Import cz_agent components
 from cli.app import CLIApp
-from mcp_tools.core import fs_workspace
+# Removed fs_workspace import - using direct directory creation
 
 
 @pytest.fixture
@@ -32,13 +32,10 @@ def temp_workspace():
         shutil.rmtree(workspace)
         print(f"🧹 Cleaned existing workspace")
     
-    # Create and setup workspace structure
+    # Create workspace directory directly
     workspace.mkdir(exist_ok=True)
-    result = fs_workspace(str(workspace))
-    assert result.ok, f"Failed to setup workspace: {result.errors}"
     
     print(f"\n📁 Test workspace created at: {workspace.absolute()}")
-    print(f"   Workspace structure: inputs/, outputs/, scripts/, figures/, manifests/")
     
     yield workspace
     
@@ -123,30 +120,27 @@ async def test_cli_workflow_with_logging(temp_workspace):
     
     files_found = []
     
-    # Check QE input files
-    inputs_dir = temp_workspace / "inputs"
-    qe_files = list(inputs_dir.glob("*.in")) if inputs_dir.exists() else []
+    # Check for QE input files in workspace (any location)
+    qe_files = list(temp_workspace.rglob("*.in"))
     if qe_files:
         print(f"✓ QE input found: {qe_files[0].name}")
         files_found.append(f"QE input: {qe_files[0]}")
     else:
         print("❌ No QE input files found")
     
-    # Check SLURM scripts
-    scripts_dir = temp_workspace / "scripts"
-    script_files = list(scripts_dir.glob("*.sbatch")) if scripts_dir.exists() else []
-    script_files.extend(list(scripts_dir.glob("*.sh")) if scripts_dir.exists() else [])
+    # Check for SLURM scripts in workspace (any location)
+    script_files = list(temp_workspace.rglob("*.sbatch")) + list(temp_workspace.rglob("*.sh"))
     if script_files:
         print(f"✓ SLURM script found: {script_files[0].name}")
         files_found.append(f"SLURM script: {script_files[0]}")
     else:
         print("❌ No SLURM script files found")
     
-    # Check plan manifest
-    plan_file = temp_workspace / "manifests" / "plan.json"
-    if plan_file.exists():
+    # Check for plan manifest in workspace (any location)
+    plan_files = list(temp_workspace.rglob("plan.json"))
+    if plan_files:
         print(f"✓ Plan manifest found: plan.json")
-        files_found.append(f"Plan manifest: {plan_file}")
+        files_found.append(f"Plan manifest: {plan_files[0]}")
     else:
         print("❌ No plan manifest found")
     
@@ -178,9 +172,8 @@ async def test_cli_workflow_with_logging(temp_workspace):
     print(f"  ✓ Logging system operational")
     print(f"  ✓ Complete end-to-end workflow tested")
     
-    # We should have at least attempted to create the workspace structure
-    assert (temp_workspace / "inputs").exists(), "Workspace structure should be created"
-    assert (temp_workspace / "scripts").exists(), "Scripts directory should be created"
+    # We should have at least created the workspace directory
+    assert temp_workspace.exists(), "Workspace directory should exist"
     
     print("\n🎉 CLI workflow with logging test completed successfully!")
     print("="*60)

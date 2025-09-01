@@ -24,10 +24,8 @@ class CLIApp:
         self.session_id = session_id or f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self.console = Console()
         
-        # Setup workspace directories
+        # Setup workspace directory (flat structure - LLM decides organization via tools)
         self.workspace.mkdir(parents=True, exist_ok=True)
-        for subdir in ["inputs", "outputs", "scripts", "figures", "manifests"]:
-            (self.workspace / subdir).mkdir(exist_ok=True)
         
         # Create agent graph
         try:

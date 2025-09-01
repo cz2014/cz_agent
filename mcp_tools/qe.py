@@ -322,7 +322,7 @@ def collect(workdir_or_files: Union[str, List[str]]) -> ResultEnvelope:
         if isinstance(workdir_or_files, str):
             # Scan directory for output files
             workdir = Path(workdir_or_files)
-            output_files = list(workdir.glob("*.out")) + list(workdir.glob("outputs/*.out"))
+            output_files = list(workdir.glob("*.out"))
         else:
             output_files = [Path(f) for f in workdir_or_files]
         
