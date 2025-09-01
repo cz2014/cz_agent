@@ -19,7 +19,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 # Import cz_agent components
 from agent.graph import create_agent_graph
-from agent.schemas import PlanAnalysis, QEPlan, QEParameters, QEResources, ToolCallProposal
+from agent.schemas import PlanAnalysis, QEPlan, QEParameters, QEResources
 from mcp_tools.core import fs_workspace
 
 
@@ -42,28 +42,6 @@ FIXED_LLM_RESPONSE = {
         },
         "description": "Single-point SCF calculation for MoS2 monolayer to determine ground state energy and electronic structure"
     },
-    "tool_proposals": [
-        {
-            "tool": "make_input",
-            "args": {
-                "task": "scf",
-                "structure": "mos2_monolayer",
-                "params": {
-                    "ecutwfc": 60.0,
-                    "k_grid": [12, 12, 1],
-                    "xc_functional": "pbe"
-                }
-            },
-            "justification": "Generate QE input file for SCF calculation"
-        },
-        {
-            "tool": "emit_single",
-            "args": {
-                "save_path": "scripts/run_all.sbatch"
-            },
-            "justification": "Create SLURM submission script for HPC execution"
-        }
-    ],
     "confidence": 0.95,
     "questions": None
 }
@@ -208,9 +186,8 @@ class TestFixedLLMPlan:
         
         # Test the internal plan generation method directly
         try:
-            plan, tool_proposals = plan_node._generate_or_refine_plan(state, messages)
+            plan = plan_node._generate_or_refine_plan(state, messages)
             print(f"Generated plan: {plan}")
-            print(f"Tool proposals: {tool_proposals}")
             
             # Verify plan structure
             assert plan["task"] == "scf", f"Expected task 'scf', got '{plan.get('task')}'"
@@ -219,16 +196,13 @@ class TestFixedLLMPlan:
             assert plan["parameters"]["k_grid"] == [12, 12, 1]
             assert plan["parameters"]["xc_functional"] == "pbe"
             
-            # Verify tool proposals
-            assert len(tool_proposals) == 2, f"Expected 2 tool proposals, got {len(tool_proposals)}"
-            tool_names = [proposal["name"] for proposal in tool_proposals]
-            assert "make_input" in tool_names
-            assert "emit_single" in tool_names
+            # Tool proposals are no longer generated in PLAN phase
+            # PREPARE phase will determine tools from the structured plan
             
             print("✓ Plan generation test completed successfully")
             print(f"✓ Plan created with task: {plan['task']}")
             print(f"✓ Structure identified as: {plan['structure']}")
-            print(f"✓ Tool proposals: {tool_names}")
+            print("✓ Plan structure verified - tools will be determined in PREPARE phase")
             
             # Final verification - test shows we successfully:
             # 1. Mocked LLM with fixed responses from test file (no API calls)
@@ -243,91 +217,3 @@ class TestFixedLLMPlan:
             print(f"Exception type: {type(e)}")
             raise e
     
-    def test_execute_tool_proposals(self, temp_workspace, fake_llm_monkeypatch):
-        """Test that executes tool proposals to generate real QE input and SLURM files."""
-        from mcp_tools.qe import make_input
-        from mcp_tools.slurm import emit_single
-        from langchain_core.messages import HumanMessage
-        from agent.nodes import PlanNode
-        
-        # Step 1: Generate plan using FakeLLM
-        fake_llm = fake_llm_monkeypatch
-        plan_node = PlanNode(llm_provider="test", config_path="profiles/llm_config.yaml")
-        state = {"workspace": str(temp_workspace), "plan": None}
-        messages = [HumanMessage(content="scf calculation for MoS2 monolayer")]
-        
-        plan, tool_proposals = plan_node._generate_or_refine_plan(state, messages)
-        print(f"\n=== Generated Plan ===")
-        print(f"Task: {plan['task']}, Structure: {plan['structure']}")
-        print(f"Tool proposals: {[tp['name'] for tp in tool_proposals]}")
-        
-        # Step 2: Execute make_input tool
-        print("\n=== Executing make_input ===")
-        make_input_proposal = next(tp for tp in tool_proposals if tp["name"] == "make_input")
-        make_input_args = make_input_proposal["args"].copy()
-        make_input_args["workspace"] = str(temp_workspace)
-        make_input_args["mode"] = "execute"  # Force execute mode
-        
-        print(f"make_input args: {make_input_args}")
-        input_result = make_input(**make_input_args)
-        assert input_result.ok, f"make_input failed: {input_result.errors}"
-        print(f"✓ QE input generated: {input_result.data.get('input_path')}")
-        
-        # Step 3: Execute emit_single tool
-        print("\n=== Executing emit_single ===")
-        emit_single_args = {
-            "commands": ["pw.x -in inputs/*.in > outputs/scf.out"],
-            "profile": {
-                "job_name": "test_mos2_scf",
-                "partition": "normal",
-                "time": "02:00:00", 
-                "nodes": 1,
-                "ntasks_per_node": 48,
-                "modules": ["quantum-espresso/7.0"],
-                "qe_executable": "pw.x",
-                "launcher": "mpirun"
-            },
-            "resources": plan.get("resources", {}),
-            "save_path": f"{temp_workspace}/scripts/run_all.sbatch",
-            "mode": "execute"
-        }
-        
-        print(f"emit_single args: {emit_single_args}")
-        slurm_result = emit_single(**emit_single_args)
-        assert slurm_result.ok, f"emit_single failed: {slurm_result.errors}"
-        print(f"✓ SLURM script generated: {slurm_result.data.get('script_path')}")
-        
-        # Step 4: Verify generated files
-        print("\n=== Verifying Generated Files ===")
-        
-        # Check QE input file - use the actual filename from make_input result
-        if input_result.data and "input_path" in input_result.data:
-            input_file = Path(input_result.data["input_path"])
-        else:
-            # Fallback - check for default filename
-            input_file = temp_workspace / "inputs" / "pwscf.in"
-        assert input_file.exists(), f"QE input file not found at {input_file}"
-        
-        with open(input_file, 'r') as f:
-            content = f.read()
-            assert "&control" in content
-            assert "calculation = 'scf'" in content
-            assert "ecutwfc = 60.0" in content
-            assert "Mo " in content  # Mo atom
-            assert "S " in content   # S atoms
-        print(f"✓ QE input file verified: {input_file}")
-        
-        # Check SLURM script
-        sbatch_file = temp_workspace / "scripts" / "run_all.sbatch"
-        assert sbatch_file.exists(), f"SLURM script not found at {sbatch_file}"
-        
-        with open(sbatch_file, 'r') as f:
-            content = f.read()
-            assert "#!/bin/bash" in content
-            assert "#SBATCH" in content
-            assert "pw.x" in content
-            assert "module load" in content or "ml " in content
-        print(f"✓ SLURM script verified: {sbatch_file}")
-        
-        print(f"\n✅ All files generated successfully in: {temp_workspace.absolute()}")
-        print("   You can inspect the files before they are cleaned up")

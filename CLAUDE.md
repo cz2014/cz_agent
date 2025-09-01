@@ -10,8 +10,8 @@ This is a single-agent, chat-style CLI system powered by **LangGraph** for runni
 
 The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
 
-1. **PLAN** - User request intake, plan proposal, and approval with refinement loop
-2. **PREPARE** - Generate QE inputs and emit a single sbatch script with interrupt-based HPC wait
+1. **PLAN** - User request intake, structured plan generation, and approval with refinement loop
+2. **PREPARE** - Determine required tools from plan, generate QE inputs and emit a single sbatch script with interrupt-based HPC wait
 3. **POSTRUN** - Parse outputs, analyze, and visualize results
 4. **ARCHIVE** - Optional bundling and cleanup
 
@@ -19,7 +19,7 @@ Key features:
 - **LangGraph state machine and interactive** nonlinear state transition, refine the plan and prepare the input, then can return to the plan if input not fit
 - **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
 - **Multi-LLM support**: Gemini (default), DeepSeek, and local models
-- **Automatic tool calling**: LLM-driven parameter extraction and tool selection
+- **Automatic tool calling**: PREPARE phase determines tools from structured plan
 - **Node-specific tool access**: Different phases access different tool subsets
 
 ## Important Notes

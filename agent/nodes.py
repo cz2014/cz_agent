@@ -153,7 +153,7 @@ class PlanNode(BaseNode):
             refinement_count += 1
             
             # Generate or refine plan (this can raise errors now)
-            plan, tool_proposals = self._generate_or_refine_plan(state, messages)
+            plan = self._generate_or_refine_plan(state, messages)
             
             # Save plan to file
             plan_path = Path(state["workspace"]) / "manifests" / "plan.json"
@@ -165,8 +165,7 @@ class PlanNode(BaseNode):
             try:
                 user_response = interrupt({
                     "type": "plan_review",
-                    "plan": plan,
-                    "tool_proposals": tool_proposals
+                    "plan": plan
                 })
                 
                 # Handle user response
@@ -194,7 +193,7 @@ class PlanNode(BaseNode):
             "ui_response": response_text
         }
     
-    def _generate_or_refine_plan(self, state: AgentState, messages: List) -> tuple[dict, list]:
+    def _generate_or_refine_plan(self, state: AgentState, messages: List) -> dict:
         """Generate initial plan or refine existing plan based on messages."""
         try:
             if self.llm is None:
@@ -216,13 +215,7 @@ class PlanNode(BaseNode):
             plan["workspace"] = state["workspace"]
             plan["timestamp"] = datetime.datetime.now().isoformat()
             
-            # Convert tool proposals
-            tool_proposals = [
-                {"name": proposal.tool, "args": proposal.args}
-                for proposal in plan_analysis.tool_proposals
-            ]
-            
-            return plan, tool_proposals
+            return plan
             
         except Exception as e:
             # Helper method already logged the exception details
