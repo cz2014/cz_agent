@@ -83,58 +83,40 @@ class BaseNode:
             structured_llm = self.llm.with_structured_output(schema, include_raw=True)
             result = structured_llm.invoke(messages)
             
-            # Log raw response to session.log for debugging
-            llm_logger = logging.getLogger("cz_agent.llm_io")
+            # Log structured response to session.log for debugging
+            llm_logger = logging.getLogger("cz_agent.structured")
             if isinstance(result, dict) and "raw" in result:
-                llm_logger.info("=== LLM RAW (structured) ===")
                 raw_content = result.get("raw")
-                
-                # For AIMessage-like objects, log content, tool_calls, and additional_kwargs
-                if raw_content is not None and hasattr(raw_content, "content"):
-                    llm_logger.info(f"Content: {raw_content.content}")
-                    
-                    # Log tool calls if present (main structured output mechanism)
-                    if hasattr(raw_content, "tool_calls") and raw_content.tool_calls:
-                        llm_logger.info(f"Tool calls: {raw_content.tool_calls}")
-                    
-                    # Log additional_kwargs (may contain function_call for some providers)
-                    if hasattr(raw_content, "additional_kwargs") and raw_content.additional_kwargs:
-                        llm_logger.info(f"Additional kwargs: {raw_content.additional_kwargs}")
-                    
-                    # If both content and tool_calls are empty/None, indicate this
-                    if (not raw_content.content and 
-                        (not hasattr(raw_content, "tool_calls") or not raw_content.tool_calls) and
-                        (not hasattr(raw_content, "additional_kwargs") or not raw_content.additional_kwargs)):
-                        llm_logger.info("Note: Content, tool_calls, and additional_kwargs are all empty")
-                        
-                elif isinstance(raw_content, (dict, list, str)):
-                    llm_logger.info(f"Raw: {raw_content}")
-                elif raw_content is None:
-                    llm_logger.info("Raw: None (empty response)")
-                else:
-                    llm_logger.info(f"Raw (repr): {repr(raw_content)}")
-                
-                # Log parsed result if available
                 parsed_result = result.get("parsed")
-                if parsed_result:
-                    llm_logger.info("=== LLM PARSED (structured) ===")
-                    if hasattr(parsed_result, "model_dump_json"):
-                        llm_logger.info(parsed_result.model_dump_json())
-                    else:
-                        llm_logger.info(f"Parsed: {parsed_result}")
+                parsing_error = result.get("parsing_error")
                 
-                # Log parsing error if present (before raising)
-                if result.get("parsing_error"):
-                    llm_logger.error(f"=== LLM PARSING ERROR (structured) ===")
-                    llm_logger.error(f"Parsing error: {result.get('parsing_error')}")
-            
-            # Check if we got a dict with raw/parsed/parsing_error structure
-            if isinstance(result, dict) and "raw" in result:
-                if result.get("parsing_error"):
-                    logger.error(f"Structured output parsing failed {context_info}: {result.get('parsing_error')}")
-                    logger.debug(f"Raw output that failed to parse: {result.get('raw')}")
-                    raise ValueError(f"Failed to parse LLM output: {result.get('parsing_error')}")
-                return result.get("parsed")
+                # Check if there's meaningful content to log
+                has_content = False
+                content_text = None
+                tool_calls = None
+                
+                if raw_content and hasattr(raw_content, "content") and raw_content.content:
+                    has_content = True
+                    content_text = raw_content.content
+                if raw_content and hasattr(raw_content, "tool_calls") and raw_content.tool_calls:
+                    has_content = True
+                    tool_calls = raw_content.tool_calls
+                
+                # Log only if there's content, parsed result, or parsing error
+                if has_content or parsed_result or parsing_error:
+                    llm_logger.info("[STRUCTURED] === LLM OUTPUT ===")
+                    if content_text:
+                        llm_logger.info(f"[STRUCTURED] Content: {content_text}")
+                    if tool_calls:
+                        llm_logger.info(f"[STRUCTURED] Tool calls: {tool_calls}")
+                    if parsed_result:
+                        if hasattr(parsed_result, "model_dump_json"):
+                            llm_logger.info(f"[STRUCTURED] Parsed: {parsed_result.model_dump_json()}")
+                        else:
+                            llm_logger.info(f"[STRUCTURED] Parsed: {parsed_result}")
+                    if parsing_error:
+                        llm_logger.error(f"[STRUCTURED] === PARSING ERROR ===")
+                        llm_logger.error(f"[STRUCTURED] Error: {parsing_error}")
             
             # Direct result (no parsing error info available)
             return result

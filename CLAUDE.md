@@ -10,47 +10,38 @@ This is a single-agent, chat-style CLI system powered by **LangGraph** for runni
 
 The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
 
-1. **PLAN** - User request intake, plan proposal, and interrupt-based approval with refinement loop
+1. **PLAN** - User request intake, plan proposal, and approval with refinement loop
 2. **PREPARE** - Generate QE inputs and emit a single sbatch script with interrupt-based HPC wait
 3. **POSTRUN** - Parse outputs, analyze, and visualize results
 4. **ARCHIVE** - Optional bundling and cleanup
 
 Key features:
-- **LangGraph state machine** with automatic checkpointing and streaming responses
-- **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`
+- **LangGraph state machine and interactive** nonlinear state transition, refine the plan and prepare the input, then can return to the plan if input not fit
+- **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
 - **Multi-LLM support**: Gemini (default), DeepSeek, and local models
 - **Automatic tool calling**: LLM-driven parameter extraction and tool selection
 - **Node-specific tool access**: Different phases access different tool subsets
-- **Interactive plan refinement**: Press Enter to approve, type feedback to refine plans iteratively
-- **HPC wait management**: System pauses for manual job submission, resumes after completion
-- 7 minimal MCP tools (core, QE, visualization, SLURM, user extensions)
-- Natural language interaction with streaming responses (no command memorization)
-- User-extensible functions via docstring-described tools
-- Non-linear phase transitions for iterative workflows
-- Reproducible with structured data formats and Python type definitions
-- State persistence across sessions via LangGraph checkpoints
-
-See @PLANS.md for complete specifications.
 
 ## Important Notes
 
 - `/.vaspilot` is a reference project directory that should only be read when necessary for understanding similar implementations
 - `/.ref/` contains example QE input files and job scripts for reference of default values
-- Focus is on Quantum ESPRESSO (QE) for first-principles calculations
-- Manual HPC job submission by user (agent provides single sbatch script)
 - All tools return ResultEnvelope: `{ ok, data, warnings, errors, provenance }`
 - LLM providers configured via environment variables and profiles/llm_config.yaml
 
 ## Development Philosophy
 
 - **Always prefer built-in functionality**: Use built-in functions and classes from packages (LangGraph, LangChain, etc.) instead of creating custom implementations
-- **Follow LangGraph best practices**: Nodes return partial state updates (dict) instead of full state objects; trust reducers to handle merging
+- **Follow LangGraph best practices**: use context7 to fetch the documents and examples
 - **Avoid unnecessary abstractions**: Don't create wrapper classes or custom providers when the underlying framework already provides the functionality
-- **Follow framework patterns**: LangGraph uses LangChain directly; LangChain provides ChatOpenAI/ChatGoogleGenerativeAI as abstractions
 - **Keep it simple**: Custom code should only be added when the built-in functionality is insufficient for the specific requirements
-- **Domain-specific value**: Preserve abstractions that provide clear value for scientific computing (BaseNode inheritance, explicit approval tracking, ResultEnvelope pattern)
-- **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging
+- **Fail-fast approach**: Remove fallback functions and defensive layers - let LLM failures propagate cleanly rather than masking them
 - **Message management**: Implement two-tier system - global conversation state for user interaction, local context for tool execution
+- **Clean logging**: Streamlined logging with clear source identification and reduced verbosity
+
+## LangGraph best practices
+- **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging. 
+- **State update**: Nodes return partial state updates (dict) instead of full state objects; trust reducers to handle merging
 
 ## Project Structure
 
@@ -89,11 +80,9 @@ The system supports multiple LLM providers with automatic tool calling capabilit
 - **Ultra-simple approach**: LangChain's `@tool` decorator applied directly to MCP functions
 - **Zero wrapper overhead**: MCP functions (like `make_input`, `emit_single`) used directly
 - **Auto-documentation**: Tool descriptions auto-extracted from docstrings
-- **Type safety**: Argument schemas auto-inferred from function type hints
 - **Node-specific tools**: Each workflow phase accesses different tool subsets via `get_tools_for_phase()`
 - **State-compatible execution**: Tool results integrated via update dictionaries following LangGraph patterns
 - **Preserved functionality**: ResultEnvelope objects pass through unchanged
-- **Error handling**: Tool failures captured in state updates with proper error messages
 
 API keys are managed via environment variables:
 ```bash
@@ -123,17 +112,6 @@ The system implements a **two-tier message management system** to prevent token 
 - Kept within node execution scope and not persisted to global state
 - Prevents conversation history pollution from internal tool communications
 
-### Implementation Details
-
-**Entry Point (agent/graph.py:362):**
-```python
-# Single point for adding user messages - prevents duplicates
-updated_state = {
-    **state,
-    "messages": [HumanMessage(content=user_input)]  # Reducer will merge
-}
-```
-
 **Node Message Management (agent/nodes.py):**
 - **PREPARE Phase**: Returns `[AIMessage(content=f"Generated {len(all_artifacts)} files for QE calculations")]`
 - **POSTRUN Phase**: Returns `[AIMessage(content=f"Analyzed {len(all_artifacts)} results and generated visualizations")]`  
@@ -145,59 +123,24 @@ updated_state = {
 - **Scalable**: System can handle long sessions without exponential token growth
 - **Interrupt-safe**: Message management works correctly with LangGraph's native interrupts
 
-### Enhanced Logging
+### Streamlined Logging System
 
-The system provides comprehensive logging in `session.log` that captures both global and local message flows:
+The system provides comprehensive but efficient logging in `session.log` with clear source identification:
+
+Three types of logging implemented, from different sources of code:
+- **[USER]**: `agent/graph.py:306` - Logs user input when processing begins
+- **[CALLBACK]**: `agent/graph.py:18-67` - SessionFileCallbackHandler class that logs LLM interactions  
+- **[STRUCTURED]**: `agent/nodes.py:107-119` - BaseNode._invoke_structured_llm method for structured output logging
 
 ```
-=== CHAT MODEL INPUT START ===
-Model: ChatGoogleGenerativeAI
-Message batch 1:
-  Message 1 [SystemMessage]: [Phase-specific system prompt]
-  Message 2 [HumanMessage]: [User request]
-=== CHAT MODEL INPUT END ===
-
-=== LLM RAW (structured) ===
-Content: [Traditional text content - often empty for structured output]
-Tool calls: [Detailed function calls with arguments]
-Additional kwargs: [Full structured response data]
-=== LLM PARSED (structured) ===
-[Parsed structured output ready for workflow processing]
+[USER] === INPUT: scf calculation for MoS2 monolayer ===
+[CALLBACK] === CHAT MODEL INPUT START ===
+[CALLBACK] Model: ChatGoogleGenerativeAI
+[CALLBACK] Message batch 1:
+[CALLBACK]   Message 1 [SystemMessage]: [Phase-specific system prompt]
+[CALLBACK]   Message 2 [HumanMessage]: [User request]
+[CALLBACK] === CHAT MODEL INPUT END ===
+[STRUCTURED] === LLM OUTPUT ===
+[STRUCTURED] Tool calls: [Detailed function calls with arguments]
+[STRUCTURED] Parsed: [Parsed structured output ready for workflow processing]
 ```
-
-This logging architecture reveals that modern LLMs use structured output via function/tool calling rather than traditional text content, explaining why some log entries show "empty" content while containing rich structured data.
-
-## Current Implementation Status
-
-**Completed (Following LangGraph Best Practices):**
-- ✅ LangGraph state machine with proper reducers (`add_messages`, `add_unique`)
-- ✅ **Native interrupt-based human-in-the-loop workflow** using `interrupt()` and `Command(resume=...)`
-- ✅ **Plan approval with iterative refinement** - press Enter to approve, type feedback to refine
-- ✅ **HPC wait interrupts** - pause for manual job submission, resume after completion
-- ✅ Nodes return dict updates instead of full state objects
-- ✅ Multi-LLM support (Gemini, DeepSeek, local) with proper SecretStr handling
-- ✅ Phase-specific tool access and execution
-- ✅ State persistence via LangGraph checkpoints (interrupt-compatible)
-- ✅ Error handling with structured error state updates
-- ✅ **Simplified graph routing** based on phase fields set by nodes
-- ✅ **Unified prompt architecture** - all prompts centralized in `llm_config.yaml` for consistency
-- ✅ **LLM-powered analysis for all phases** - PostrunNode and ArchiveNode use intelligent tool selection
-- ✅ **Clean separation of concerns** - formatting logic extracted to dedicated `formatters.py` module
-- ✅ Clean codebase with unused functions and error classes removed for simplicity
-- ✅ **Fail-fast error handling** - LLM failures propagate cleanly without infinite loops
-- ✅ **Token explosion prevention** - Error accumulation in conversation history eliminated
-- ✅ **Configurable refinement limits** - max_refinements setting prevents endless plan iterations
-- ✅ **Two-tier message management** - Global conversation state vs local tool execution context separation
-- ✅ **Duplicate message elimination** - Single user message entry point prevents duplicate processing
-- ✅ **Enhanced structured output logging** - Tool calls and function responses properly captured in session logs
-
-## Deferred Features
-
-Features planned for future development beyond MVP:
-- Multi-agent routing (easier with LangGraph subgraphs)
-- SLURM job arrays/dependencies
-- Remote submission/monitoring
-- Additional calculation engines beyond QE
-- XML deep parsing for QE outputs
-- Advanced ToolNode integration patterns
-- Comprehensive documentation, tests, and examples

@@ -18,7 +18,7 @@ from agent.graph import create_agent_graph
 class CLIApp:
     """Minimal CLI application - pure UI layer."""
     
-    def __init__(self, workspace: str = "./workspace", session_id: Optional[str] = None, enable_debug: bool = False):
+    def __init__(self, workspace: str = "./workspace", session_id: Optional[str] = None):
         # Direct attributes - no context object
         self.workspace = Path(workspace).resolve()
         self.session_id = session_id or f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -29,9 +29,9 @@ class CLIApp:
         for subdir in ["inputs", "outputs", "scripts", "figures", "manifests"]:
             (self.workspace / subdir).mkdir(exist_ok=True)
         
-        # Create agent graph with debug setting
+        # Create agent graph
         try:
-            self.agent_graph = create_agent_graph(enable_debug_stream=enable_debug)
+            self.agent_graph = create_agent_graph()
         except Exception as e:
             self.console.print(f"[red]Error setting up agent: {e}[/red]")
             self.agent_graph = None

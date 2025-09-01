@@ -7,7 +7,6 @@ from pathlib import Path
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.messages import HumanMessage, BaseMessage
-from langchain_core.globals import set_debug
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.outputs import LLMResult
 
@@ -50,11 +49,11 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         **kwargs: Any
     ) -> None:
         """Log raw LLM input prompts."""
-        self.logger.info("=== LLM INPUT START ===")
-        self.logger.info(f"Model: {serialized.get('name', 'unknown')}")
+        self.logger.info("[CALLBACK] === LLM INPUT START ===")
+        self.logger.info(f"[CALLBACK] Model: {serialized.get('name', 'unknown')}")
         for i, prompt in enumerate(prompts):
-            self.logger.info(f"Prompt {i+1}: {prompt}")
-        self.logger.info("=== LLM INPUT END ===")
+            self.logger.info(f"[CALLBACK] Prompt {i+1}: {prompt}")
+        self.logger.info("[CALLBACK] === LLM INPUT END ===")
     
     def on_chat_model_start(
         self,
@@ -63,24 +62,24 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         **kwargs: Any
     ) -> None:
         """Log raw chat model input messages."""
-        self.logger.info("=== CHAT MODEL INPUT START ===")
-        self.logger.info(f"Model: {serialized.get('name', 'unknown')}")
+        self.logger.info("[CALLBACK] === CHAT MODEL INPUT START ===")
+        self.logger.info(f"[CALLBACK] Model: {serialized.get('name', 'unknown')}")
         for i, message_list in enumerate(messages):
-            self.logger.info(f"Message batch {i+1}:")
+            self.logger.info(f"[CALLBACK] Message batch {i+1}:")
             for j, message in enumerate(message_list):
-                self.logger.info(f"  Message {j+1} [{message.__class__.__name__}]: {message.content}")
-        self.logger.info("=== CHAT MODEL INPUT END ===")
+                self.logger.info(f"[CALLBACK]   Message {j+1} [{message.__class__.__name__}]: {message.content}")
+        self.logger.info("[CALLBACK] === CHAT MODEL INPUT END ===")
     
     def on_llm_end(self, response: LLMResult, **kwargs: Any) -> None:
         """Log raw LLM output responses."""
-        self.logger.info("=== LLM OUTPUT START ===")
+        self.logger.info("[CALLBACK] === LLM OUTPUT START ===")
         for i, generation in enumerate(response.generations):
-            self.logger.info(f"Generation {i+1}:")
+            self.logger.info(f"[CALLBACK] Generation {i+1}:")
             for j, gen in enumerate(generation):
-                self.logger.info(f"  Text {j+1}: {gen.text}")
+                self.logger.info(f"[CALLBACK]   Text {j+1}: {gen.text}")
         if response.llm_output:
-            self.logger.info(f"LLM Output: {response.llm_output}")
-        self.logger.info("=== LLM OUTPUT END ===")
+            self.logger.info(f"[CALLBACK] LLM Output: {response.llm_output}")
+        self.logger.info("[CALLBACK] === LLM OUTPUT END ===")
     
     def on_llm_error(
         self, 
@@ -88,45 +87,23 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         **kwargs: Any
     ) -> None:
         """Log LLM errors."""
-        self.logger.error(f"=== LLM ERROR === {str(error)}")
+        self.logger.error(f"[CALLBACK] === LLM ERROR === {str(error)}")
     
-    def on_chain_start(
-        self,
-        serialized: Dict[str, Any],
-        inputs: Dict[str, Any],
-        **kwargs: Any
-    ) -> None:
-        """Log chain/workflow context start."""
-        if serialized is not None:
-            chain_name = serialized.get('name', 'unknown_chain')
-            self.logger.info(f"=== CHAIN START: {chain_name} ===")
-        else:
-            self.logger.info("=== CHAIN START: unknown ===")
-    
-    def on_chain_end(self, outputs: Dict[str, Any], **kwargs: Any) -> None:
-        """Log chain/workflow context end."""
-        self.logger.info("=== CHAIN END ===")
 
 
 class AgentGraph:
     """Main LangGraph state machine for the agent workflow."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None, llm=None, enable_debug_stream: bool = False):
+    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None, llm=None):
         """Initialize graph with dependency injection support.
         
         Args:
             llm_provider: Provider name (gemini, deepseek, local)
             config_path: Path to config file
             llm: Optional pre-built LLM for testing (dependency injection)
-            enable_debug_stream: Whether to enable debug streaming (default: False for performance)
         """
         self.llm_provider = llm_provider
         self.config_path = config_path or "profiles/llm_config.yaml"
-        self.enable_debug_stream = enable_debug_stream
-        
-        # Enable LangChain debug mode when debug streaming is requested
-        if self.enable_debug_stream:
-            set_debug(True)
         
         # Load config once and cache it
         self.config = load_config(self.config_path)
@@ -137,14 +114,8 @@ class AgentGraph:
         if not self.llm:
             raise ValueError(f"Failed to initialize LLM for provider: {llm_provider}")
         
-        # Initialize session callback handler for debug logging if enabled
+        # Initialize session callback handler 
         self.session_callback_handler = None
-        if self.enable_debug_stream:
-            # We'll set this up later when we know the workspace path
-            # Store a flag to initialize it in process_user_input
-            self._needs_callback_setup = True
-        else:
-            self._needs_callback_setup = False
         
         # Initialize all nodes with shared LLM and config
         # Nodes are now lightweight - no I/O or side effects
@@ -310,11 +281,9 @@ class AgentGraph:
         log_path = Path(workspace) / "session.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         
-        # Setup session callback handler for LLM I/O logging if needed
-        if self._needs_callback_setup and self.session_callback_handler is None:
+        # Setup session callback handler for LLM I/O logging if not already set
+        if self.session_callback_handler is None:
             self.session_callback_handler = SessionFileCallbackHandler(log_path)
-            # Mark setup as complete
-            self._needs_callback_setup = False
         
         # Configure logging to always include file handler for other events
         # Check if our specific file handler already exists to avoid duplicates
@@ -333,8 +302,8 @@ class AgentGraph:
             root_logger.addHandler(file_handler)
             root_logger.setLevel(min(root_logger.level, logging.INFO))
         
-        logger = logging.getLogger("langgraph.execution")
-        logger.info(f"=== User Input: {user_input} ===")
+        logger = logging.getLogger("cz_agent.session")
+        logger.info(f"[USER] === INPUT: {user_input} ===")
         
         try:
             # Get current state or create initial state
@@ -367,17 +336,8 @@ class AgentGraph:
             if self.session_callback_handler is not None:
                 config["callbacks"] = [self.session_callback_handler]
             
-            # Choose execution mode: debug stream OR direct invocation (not both)
-            if self.enable_debug_stream:
-                # Run with debug logging (slower but with detailed logs)
-                async for chunk in self.compiled_graph.astream(updated_state, config, stream_mode="debug"):
-                    logger.info(f"Debug: {chunk}")
-                # Get the actual final state after debug streaming completes
-                final_state = self.compiled_graph.get_state({"configurable": {"thread_id": session_id}}).values or {}
-                result = final_state
-            else:
-                # Run without debug overhead (faster)
-                result = await self.compiled_graph.ainvoke(updated_state, config)
+            # Execute graph workflow
+            result = await self.compiled_graph.ainvoke(updated_state, config)
             
             return {
                 "response": result.get("last_response", "Processing..."),
@@ -437,8 +397,7 @@ class AgentGraph:
 def create_agent_graph(
     llm_provider: str = "gemini",
     config_path: Optional[str] = None,
-    llm=None,
-    enable_debug_stream: bool = False
+    llm=None
 ) -> AgentGraph:
     """Create and configure the agent graph with dependency injection support.
     
@@ -446,9 +405,8 @@ def create_agent_graph(
         llm_provider: Provider name (gemini, deepseek, local)
         config_path: Path to config file
         llm: Optional pre-built LLM for testing
-        enable_debug_stream: Whether to enable debug streaming
         
     Returns:
         Configured AgentGraph instance
     """
-    return AgentGraph(llm_provider, config_path, llm, enable_debug_stream)
+    return AgentGraph(llm_provider, config_path, llm)
