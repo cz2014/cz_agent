@@ -115,7 +115,9 @@ class BaseNode:
                         llm_logger.error(f"[STRUCTURED] === PARSING ERROR ===")
                         llm_logger.error(f"[STRUCTURED] Error: {parsing_error}")
             
-            # Direct result (no parsing error info available)
+            # Extract parsed result when using include_raw=True
+            if isinstance(result, dict) and "parsed" in result:
+                return result["parsed"]
             return result
         except Exception as e:
             logger.exception(f"Structured LLM invocation failed {context_info}")
@@ -140,6 +142,9 @@ class PlanNode(BaseNode):
         max_refinements = self.config.get("request", {}).get("max_refinements", 1)
         refinement_count = 0
         
+        # Initialize plan_path to handle interrupt failures
+        plan_path = Path(state["workspace"]) / "plan.json"
+        
         while refinement_count < max_refinements:
             refinement_count += 1
             
@@ -162,7 +167,6 @@ class PlanNode(BaseNode):
                         plan["meta"] = {"version": 2}  # Start at version 2 since this is first approval
                     
                     # Save plan to file after approval and version increment
-                    plan_path = Path(state["workspace"]) / "plan.json"
                     with open(plan_path, 'w') as f:
                         json.dump(plan, f, indent=2)
                     
@@ -173,6 +177,9 @@ class PlanNode(BaseNode):
                     
             except Exception as interrupt_error:
                 # Handle interrupt failure (e.g., in test environment)
+                # Save plan anyway for testing/non-interactive environments
+                with open(plan_path, 'w') as f:
+                    json.dump(plan, f, indent=2)
                 break
         
         # If we've exhausted refinement attempts, proceed with last plan

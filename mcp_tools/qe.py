@@ -6,7 +6,7 @@ import re
 import json
 import hashlib
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Union, Tuple, Literal
+from typing import Dict, List, Optional, Any, Union, Tuple
 
 from .core import ResultEnvelope
 
@@ -192,8 +192,7 @@ def make_input(
     task: str,
     structure: Union[str, Dict],
     params: Optional[Dict] = None,
-    workspace: str = "./",
-    mode: Literal["plan", "execute"] = "execute"
+    taskspace: str = "./"
 ) -> ResultEnvelope:
     """
     Generate QE input files and manifest.
@@ -202,11 +201,10 @@ def make_input(
         task: Type of calculation ('scf', 'relax', 'nscf', 'bands')
         structure: Structure identifier or custom structure dict
         params: Calculation parameters (ecutwfc, k-grid, etc.)
-        workspace: Working directory path
-        mode: 'plan' for validation/preview only, 'execute' for actual file creation
+        taskspace: Task-specific directory path
     
     Returns:
-        ResultEnvelope with input file information or preview
+        ResultEnvelope with input file information
     """
     try:
         generator = QEInputGenerator()
@@ -232,7 +230,7 @@ def make_input(
         # Determine output filename
         prefix = defaults.get("prefix", "pwscf")
         input_filename = f"{prefix}.in"
-        input_path = Path(workspace) / "inputs" / input_filename
+        input_path = Path(taskspace) / input_filename
         
         # Create manifest
         manifest = {
@@ -253,25 +251,7 @@ def make_input(
                 if element in QEInputGenerator.PP_MAPPING:
                     manifest["pseudopotentials"][element] = QEInputGenerator.PP_MAPPING[element]
         
-        # Handle mode-specific behavior
-        if mode == "plan":
-            # Plan mode: return preview without writing files
-            return ResultEnvelope(
-                ok=True,
-                data={
-                    "mode": "plan",
-                    "preview": {
-                        "input_file": input_filename,
-                        "input_path": str(input_path),
-                        "input_content": input_content[:500] + "..." if len(input_content) > 500 else input_content,
-                        "manifest": manifest,
-                        "files_to_create": [str(input_path), str(Path(workspace) / "manifests" / f"{prefix}_manifest.json")]
-                    }
-                },
-                provenance={"tool": "qe.make_input", "version": "1.0", "mode": mode}
-            )
-        
-        # Execute mode: actually create files
+        # Create files
         # Create inputs directory if needed
         input_path.parent.mkdir(parents=True, exist_ok=True)
         
@@ -280,7 +260,7 @@ def make_input(
             f.write(input_content)
         
         # Save manifest
-        manifest_path = Path(workspace) / "manifests" / f"{prefix}_manifest.json"
+        manifest_path = Path(taskspace) / f"{prefix}_manifest.json"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         with open(manifest_path, 'w') as f:
             json.dump(manifest, f, indent=2)
@@ -294,7 +274,7 @@ def make_input(
                 "manifest_path": str(manifest_path),
                 "manifest": manifest
             },
-            provenance={"tool": "qe.make_input", "version": "1.0", "mode": mode}
+            provenance={"tool": "qe.make_input", "version": "1.0"}
         )
         
     except Exception as e:

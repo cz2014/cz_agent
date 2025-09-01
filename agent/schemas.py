@@ -46,8 +46,8 @@ class Materials(BaseModel):
 class WorkflowPlan(BaseModel):
     """Structured workflow plan controlling the entire agent lifecycle."""
     meta: MetaInfo = Field(description="Workflow metadata and identification")
-    objectives: List[str] = Field(description="Compact text descriptions of workflow goals")
-    topology: Topology = Field(description="Task definitions and dependency graph")
+    objectives: List[str] = Field(description="Crisp objectives that reflect the user's end goals; seperated by ';'")
+    topology: Topology = Field(description="Tasks topology for user's end goals")
     resources: Resources = Field(
         default_factory=Resources,
         description="HPC resource requirements"
@@ -61,7 +61,7 @@ class WorkflowPlan(BaseModel):
 class PlanAnalysis(BaseModel):
     """LLM analysis of user request for workflow plan extraction."""
     
-    analysis: str = Field(description="Analysis of the user's computational request")
+    analysis: str = Field(description="Brief summary of the user’s goal and the scientific/technical intent (2–4 sentences")
     plan: WorkflowPlan = Field(description="Extracted workflow plan")
     confidence: float = Field(
         ge=0.0, le=1.0,

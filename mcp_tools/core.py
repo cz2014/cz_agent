@@ -73,7 +73,7 @@ def fs_taskspace(root: str, task_id: Optional[str] = None) -> ResultEnvelope:
     The LLM decides when and how to use this tool.
     
     Args:
-        root: Base directory path (typically the workspace root)
+        root: Base directory path (typically the taskspace root)
         task_id: Optional subdirectory name for task organization
     
     Returns:

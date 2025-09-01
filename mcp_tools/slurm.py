@@ -81,8 +81,8 @@ def emit_single(
                 script_lines.append(f"export {key}={value}")
             script_lines.append("")
         
-        # Add workspace setup
-        script_lines.append("# Initialize workspace")
+        # Add taskspace setup
+        script_lines.append("# Initialize taskspace")
         script_lines.append("date")
         script_lines.append('echo "Starting QE calculations..."')
         script_lines.append("")
@@ -96,7 +96,7 @@ def emit_single(
         
         # If no specific commands provided, create default loop over inputs
         if not commands or (len(commands) == 1 and not commands[0].strip()):
-            script_lines.append("# Process all input files in workspace directory")
+            script_lines.append("# Process all input files in taskspace directory")
             script_lines.append("for input_file in *.in; do")
             script_lines.append("    if [ -f \"$input_file\" ]; then")
             script_lines.append("        base_name=$(basename \"$input_file\" .in)")

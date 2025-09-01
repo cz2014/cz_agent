@@ -63,12 +63,9 @@ class TestCoreWorkflow:
     
     def test_workspace_setup(self, temp_workspace):
         """Test workspace directory setup."""
-        expected_dirs = ["inputs", "outputs", "scripts", "figures", "manifests"]
-        
-        for dirname in expected_dirs:
-            dir_path = temp_workspace / dirname
-            assert dir_path.exists(), f"Directory {dirname} was not created"
-            assert dir_path.is_dir(), f"{dirname} is not a directory"
+        # Workspace should exist as a directory - files will be created directly in it
+        assert temp_workspace.exists(), "Workspace directory was not created"
+        assert temp_workspace.is_dir(), "Workspace is not a directory"
     
     def test_qe_input_generation(self, temp_workspace, test_plan):
         """Test Quantum ESPRESSO input file generation."""
@@ -76,7 +73,7 @@ class TestCoreWorkflow:
             task=test_plan["task"],
             structure=test_plan["structure"],
             params=test_plan["parameters"],
-            workspace=str(temp_workspace)
+            taskspace=str(temp_workspace)
         )
         
         assert result.ok, f"QE input generation failed: {result.errors}"
@@ -167,9 +164,8 @@ class TestCoreWorkflow:
         assert "module load quantum-espresso/7.0" in content
         
         # Verify execution logic
-        assert "for input_file in inputs/*.in" in content
+        assert "for input_file in *.in" in content
         assert "mpirun pw.x" in content
-        assert "outputs/" in content
         
         # Verify error handling and cleanup
         assert "if [ $? -ne 0 ]" in content  # Error checking
@@ -187,7 +183,7 @@ class TestCoreWorkflow:
             task=test_plan["task"],
             structure=test_plan["structure"],
             params=test_plan["parameters"],
-            workspace=str(temp_workspace)
+            taskspace=str(temp_workspace)
         )
         assert input_result.ok
         
@@ -209,17 +205,15 @@ class TestCoreWorkflow:
         
         # Verify the script will find the input file
         input_file = Path(input_result.data["input_path"])
-        inputs_dir = temp_workspace / "inputs"
         
-        assert input_file.parent == inputs_dir
+        assert input_file.parent == temp_workspace
         assert input_file.suffix == ".in"
         
         # Verify script logic matches input location
         with open(script_path, 'r') as f:
             script_content = f.read()
         
-        assert "inputs/*.in" in script_content
-        assert "outputs/" in script_content
+        assert "*.in" in script_content
     
     def test_agent_state_initialization(self, temp_workspace):
         """Test agent state initialization without LLM dependency."""
@@ -244,7 +238,7 @@ class TestCoreWorkflow:
             task=test_plan["task"],
             structure=test_plan["structure"],
             params=test_plan["parameters"],
-            workspace=str(temp_workspace)
+            taskspace=str(temp_workspace)
         )
         
         assert input_result.ok
@@ -313,7 +307,7 @@ class TestCoreWorkflow:
         result = make_input(
             task="scf",
             structure="invalid_structure",
-            workspace=str(temp_workspace)
+            taskspace=str(temp_workspace)
         )
         assert not result.ok
         assert len(result.errors) > 0
@@ -323,7 +317,7 @@ class TestCoreWorkflow:
         result = make_input(
             task="invalid_task",
             structure="mos2_monolayer",
-            workspace=str(temp_workspace)
+            taskspace=str(temp_workspace)
         )
         assert not result.ok
         assert "not implemented" in result.errors[0]
