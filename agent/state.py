@@ -50,26 +50,16 @@ class AgentState(TypedDict):
     # Working directory path
     workspace: str
     
-    # Context and metadata
-    context: Dict[str, Any]
-    
-    # LLM provider being used
-    llm_provider: str
-    
     # Additional fields for workflow management
     user_input: Optional[str]
-    session_id: Optional[str]
     
-    # Tool calling workflow fields
-    tool_proposals: Optional[List[Dict[str, Any]]]
-    last_response: Optional[str]
+    # UI response for CLI display
+    ui_response: Optional[str]
 
 
 
 def create_initial_state(
-    workspace: str = "./workspace",
-    llm_provider: str = "gemini",
-    session_id: Optional[str] = None
+    workspace: str = "./workspace"
 ) -> AgentState:
     """Create initial agent state with proper reducer-compatible types."""
     return AgentState(
@@ -79,12 +69,8 @@ def create_initial_state(
         errors=[],  # Will be handled by add_unique reducer
         plan=None,
         workspace=workspace,
-        context={},
-        llm_provider=llm_provider,
         user_input=None,
-        session_id=session_id,
-        tool_proposals=None,
-        last_response=None
+        ui_response=None
     )
 
 

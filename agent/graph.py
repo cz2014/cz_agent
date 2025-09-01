@@ -316,11 +316,11 @@ class AgentGraph:
                 else:
                     # Create initial state
                     from .state import create_initial_state
-                    state = create_initial_state(workspace, self.llm_provider, session_id)
+                    state = create_initial_state(workspace)
             except Exception:
                 # Create initial state if no existing state
                 from .state import create_initial_state
-                state = create_initial_state(workspace, self.llm_provider, session_id)
+                state = create_initial_state(workspace)
             
             # Update state with user input and add proper message
             state["user_input"] = user_input
@@ -340,7 +340,7 @@ class AgentGraph:
             result = await self.compiled_graph.ainvoke(updated_state, config)
             
             return {
-                "response": result.get("last_response", "Processing..."),
+                "response": result.get("ui_response", "Processing..."),
                 "phase": result.get("phase"),
                 "artifacts": result.get("artifacts", []),
                 "errors": result.get("errors", []),
@@ -375,7 +375,7 @@ class AgentGraph:
             result = await self.compiled_graph.ainvoke(Command(resume=resume_data), config)
             
             return {
-                "response": result.get("last_response", "Resumed processing..."),
+                "response": result.get("ui_response", "Resumed processing..."),
                 "phase": result.get("phase"),
                 "artifacts": result.get("artifacts", []),
                 "errors": result.get("errors", []),

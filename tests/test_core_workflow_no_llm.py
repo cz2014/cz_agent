@@ -227,8 +227,7 @@ class TestCoreWorkflow:
         """Test agent state initialization without LLM dependency."""
         # Create initial state
         state = create_initial_state(
-            workspace=str(temp_workspace),
-            llm_provider="local"
+            workspace=str(temp_workspace)
         )
         
         # Test state structure (validation function removed)
@@ -236,11 +235,9 @@ class TestCoreWorkflow:
         # Verify state structure
         assert state["phase"] == "PLAN"
         assert state["workspace"] == str(temp_workspace)
-        assert state["llm_provider"] == "local"
         assert isinstance(state["messages"], list)
         assert isinstance(state["artifacts"], list)
         assert isinstance(state["errors"], list)
-        assert isinstance(state["context"], dict)
     
     def test_file_validation_and_structure(self, temp_workspace, test_plan):
         """Test detailed validation of generated files."""

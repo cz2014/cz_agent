@@ -73,7 +73,7 @@ class BaseNode:
         return {
             "errors": [error],
             # Removed messages to prevent conversation growth
-            "last_response": response
+            "ui_response": response
         }
     
     def _invoke_structured_llm(self, schema, messages, context_info=""):
@@ -190,9 +190,8 @@ class PlanNode(BaseNode):
             "phase": "PREPARE",
             "plan": plan,
             "messages": messages + [AIMessage(content=response_text)],
-            "tool_proposals": tool_proposals,
             "artifacts": [str(plan_path)],
-            "last_response": response_text
+            "ui_response": response_text
         }
     
     def _generate_or_refine_plan(self, state: AgentState, messages: List) -> tuple[dict, list]:
@@ -209,7 +208,7 @@ class PlanNode(BaseNode):
             plan_analysis = self._invoke_structured_llm(
                 PlanAnalysis, 
                 conversation,
-                context_info=f"(phase=PLAN, provider={state.get('llm_provider')})"
+                context_info="(phase=PLAN)"
             )
             
             # Convert to dict format for state storage
@@ -267,15 +266,15 @@ class PrepareNode(BaseNode):
             return {
                 **updates,
                 "messages": [AIMessage(content=response_text)],
-                "last_response": response_text
+                "ui_response": response_text
             }
         
         # Display plan and last response at start of PREPARE phase
         plan_display = format_plan_summary(plan)
         display_text = f"**Approved Plan:**\n{plan_display}\n\n"
         
-        if state.get("last_response"):
-            display_text += f"**LLM Analysis:** {state['last_response']}\n\n"
+        if state.get("ui_response"):
+            display_text += f"**LLM Analysis:** {state['ui_response']}\n\n"
         
         display_text += "Generating QE inputs and SLURM script...\n"
         
@@ -361,8 +360,8 @@ class PrepareNode(BaseNode):
             return {
                 "phase": "POSTRUN",
                 "messages": [AIMessage(content=summary_msg)],  # Summary for global state
-                "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                "last_response": "Ready to analyze results!"  # User-facing response for CLI
+                "artifacts": all_artifacts,  # Reducer handles deduplication
+                "ui_response": "Ready to analyze results!"  # User-facing response for CLI
             }
             
         except Exception as e:
@@ -422,7 +421,7 @@ class PostrunNode(BaseNode):
             return {
                 **updates,
                 "messages": [AIMessage(content=response_text)],
-                "last_response": response_text
+                "ui_response": response_text
             }
         
         # Use LLM to determine what tools to execute for analysis
@@ -488,8 +487,8 @@ class PostrunNode(BaseNode):
             return {
                 **updates,
                 "messages": [AIMessage(content=summary_msg)],  # Summary for global state
-                "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                "last_response": "Analysis complete!"  # User-facing response for CLI
+                "artifacts": all_artifacts,  # Reducer handles deduplication
+                "ui_response": "Analysis complete!"  # User-facing response for CLI
             }
             
         except Exception as e:
@@ -600,8 +599,8 @@ class ArchiveNode(BaseNode):
             return {
                 **updates,
                 "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],  # Summary for global state
-                "artifacts": list(set(all_artifacts)),  # Remove duplicates
-                "last_response": "Session archived with comprehensive report!"  # User-facing response for CLI
+                "artifacts": all_artifacts,  # Reducer handles deduplication
+                "ui_response": "Session archived with comprehensive report!"  # User-facing response for CLI
             }
             
         except Exception as e:
