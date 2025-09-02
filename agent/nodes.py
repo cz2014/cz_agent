@@ -10,9 +10,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt, Command
 
 from .state import AgentState
-from .formatters import format_plan_summary
 from .tools import get_tools_for_phase
-from .schemas import WorkflowPlan, PlanAnalysis
+from .schemas import PlanAnalysis
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -39,6 +38,8 @@ class BaseNode:
         
         # Don't bind tools yet - do it lazily via property
         self._llm_with_tools = None
+        # Initialize ToolNode lazily
+        self._tool_node = None
     
     @property
     def llm_with_tools(self):
@@ -54,6 +55,18 @@ class BaseNode:
                 self._llm_with_tools = self.llm
         return self._llm_with_tools
     
+    @property
+    def tool_node(self):
+        """Lazy creation of ToolNode."""
+        if self._tool_node is None:
+            try:
+                from langgraph.prebuilt import ToolNode
+                # Use self.tools instead of calling get_tools_for_phase again
+                self._tool_node = ToolNode(self.tools) if self.tools else None
+            except ImportError:
+                pass
+        return self._tool_node
+    
     def _get_system_prompt(self) -> str:
         """Get system prompt from injected config."""
         prompts = self.config.get("system_prompts", {})
@@ -65,16 +78,41 @@ class BaseNode:
         raise NotImplementedError
     
     
-    def _build_error_update(self, error: str, response: str) -> dict:
-        """Build state update for error handling without adding to messages."""
-        return {
-            "errors": [error],
-            # Removed messages to prevent conversation growth
-            "ui_response": response
-        }
+    def _invoke_tool_llm(self, messages):
+        """Helper to invoke LLM with tool calling and comprehensive logging."""
+        phase_header = f"[{self.node_name.upper()} PHASE]"
+        llm_logger = logging.getLogger("cz_agent.tool")
+        
+        try:
+            if self.llm_with_tools is None:
+                raise RuntimeError("LLM with tools not available for tool invocation")
+            
+            llm_logger.info(f"[INVOKING] {phase_header} === TOOL LLM INVOCATION ===")
+            llm_logger.debug(f"[INVOKING] {phase_header} Input messages count: {len(messages)}")
+            
+            result = self.llm_with_tools.invoke(messages)
+            
+            # Enhanced logging to match _invoke_structured_llm
+            if hasattr(result, 'content') and result.content:
+                llm_logger.info(f"[INVOKING] {phase_header} LLM Response Content: {result.content}")
+            
+            if hasattr(result, 'tool_calls') and result.tool_calls:
+                llm_logger.info(f"[INVOKING] {phase_header} Tool calls requested: {len(result.tool_calls)}")
+                for tc in result.tool_calls:
+                    llm_logger.info(f"[INVOKING] {phase_header}   - {tc.get('name', 'unknown')}: {tc.get('args', {})}")
+            else:
+                llm_logger.info(f"[INVOKING] {phase_header} No tool calls requested")
+            
+            return result
+            
+        except Exception as e:
+            llm_logger.exception(f"{phase_header} Tool LLM invocation failed")
+            raise
     
     def _invoke_structured_llm(self, schema, messages, context_info=""):
         """Helper to invoke LLM with structured output and capture parsing errors."""
+        phase_header = f"[{self.node_name.upper()} PHASE]"
+        
         try:
             # Use include_raw=True to capture both parsed and raw output
             structured_llm = self.llm.with_structured_output(schema, include_raw=True)
@@ -101,27 +139,93 @@ class BaseNode:
                 
                 # Log only if there's content, parsed result, or parsing error
                 if has_content or parsed_result or parsing_error:
-                    llm_logger.info("[STRUCTURED] === LLM OUTPUT ===")
+                    llm_logger.info(f"[INVOKING] {phase_header} === LLM OUTPUT ===")
                     if content_text:
-                        llm_logger.info(f"[STRUCTURED] Content: {content_text}")
+                        llm_logger.info(f"[INVOKING] {phase_header} Content: {content_text}")
                     if tool_calls:
-                        llm_logger.info(f"[STRUCTURED] Tool calls: {tool_calls}")
+                        llm_logger.info(f"[INVOKING] {phase_header} Tool calls: {tool_calls}")
                     if parsed_result:
                         if hasattr(parsed_result, "model_dump_json"):
-                            llm_logger.info(f"[STRUCTURED] Parsed: {parsed_result.model_dump_json()}")
+                            llm_logger.info(f"[INVOKING] {phase_header} Parsed: {parsed_result.model_dump_json()}")
                         else:
-                            llm_logger.info(f"[STRUCTURED] Parsed: {parsed_result}")
+                            llm_logger.info(f"[INVOKING] {phase_header} Parsed: {parsed_result}")
                     if parsing_error:
-                        llm_logger.error(f"[STRUCTURED] === PARSING ERROR ===")
-                        llm_logger.error(f"[STRUCTURED] Error: {parsing_error}")
+                        llm_logger.error(f"[INVOKING] {phase_header} === PARSING ERROR ===")
+                        llm_logger.error(f"[INVOKING] {phase_header} Error: {parsing_error}")
             
             # Extract parsed result when using include_raw=True
             if isinstance(result, dict) and "parsed" in result:
                 return result["parsed"]
             return result
         except Exception as e:
-            logger.exception(f"Structured LLM invocation failed {context_info}")
+            logger.exception(f"{phase_header} Structured LLM invocation failed {context_info}")
             raise
+    
+    def _execute_tool_loop(self, conversation_starter, summary_template="Completed {count} operations"):
+        """Execute model-tools loop until no more tool calls are needed.
+        
+        Args:
+            conversation_starter: List of messages to start conversation
+            summary_template: Template for final summary message
+        """
+        try:
+            # Use unified max_iterations from config
+            max_iterations = self.config.get("request", {}).get("max_retries", 5)
+            
+            conversation = list(conversation_starter)
+            all_artifacts = []
+            total_tool_calls = 0
+            
+            for iteration in range(max_iterations):
+                # Invoke LLM using enhanced logging
+                response = self._invoke_tool_llm(conversation)
+                conversation.append(response)
+                
+                # Check if LLM wants to call tools
+                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
+                    tool_calls = getattr(response, 'tool_calls', [])
+                    total_tool_calls += len(tool_calls)
+                    
+                    # Execute tools using ToolNode (fail-fast if error)
+                    tool_state = {"messages": [response]}
+                    tool_result = self.tool_node.invoke(tool_state)
+                    
+                    # Add tool results to conversation
+                    tool_messages = tool_result.get("messages", [])
+                    conversation.extend(tool_messages)
+                    
+                    # Extract artifacts using unified method with node-specific patterns
+                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
+                    all_artifacts.extend(iteration_artifacts)
+                    
+                else:
+                    # No more tool calls, we're done
+                    break
+            
+            return all_artifacts, total_tool_calls
+            
+        except Exception as e:
+            phase_header = f"[{self.node_name.upper()} PHASE]"
+            raise RuntimeError(f"{phase_header} Tool loop execution failed: {str(e)}") from e
+    
+    def _extract_artifacts_from_messages(self, messages, patterns=None):
+        """Universal artifact extraction with phase-specific patterns."""
+        if patterns is None:
+            patterns = self._get_artifact_patterns()
+        
+        artifacts = []
+        for msg in messages:
+            if hasattr(msg, 'content') and isinstance(msg.content, str):
+                content = msg.content.lower()
+                for keyword, artifact_name in patterns.items():
+                    if keyword in content:
+                        artifacts.append(artifact_name)
+        return list(set(artifacts))  # Remove duplicates
+    
+    def _get_artifact_patterns(self):
+        """Get phase-specific patterns - to be overridden by subclasses."""
+        # Default/fallback patterns
+        return {}
 
 
 class PlanNode(BaseNode):
@@ -235,102 +339,42 @@ class PrepareNode(BaseNode):
     
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("prepare", llm, config)
-        # Initialize ToolNode lazily
-        self._tool_node = None
     
-    @property
-    def tool_node(self):
-        """Lazy creation of ToolNode."""
-        if self._tool_node is None:
-            try:
-                from langgraph.prebuilt import ToolNode
-                # Use self.tools instead of calling get_tools_for_phase again
-                self._tool_node = ToolNode(self.tools) if self.tools else None
-            except ImportError:
-                pass
-        return self._tool_node
+    def _get_artifact_patterns(self):
+        """Get artifact patterns specific to PREPARE phase."""
+        return {
+            '.in': 'calculation.in',
+            '.sbatch': 'run_all.sbatch',
+            'input': 'calculation.in',
+            'script': 'run_all.sbatch'
+        }
     
     def execute(self, state: AgentState) -> dict:
         """Execute preparation phase using LLM-driven tool calls."""
-        # Base update with phase
-        updates = {"phase": "PREPARE"}
-        
         # Check if we have an approved plan
         plan = state.get("plan")
         if not plan:
             response_text = "No approved plan found. Please go back to planning phase."
             return {
-                **updates,
+                "phase": "PREPARE",
                 "messages": [AIMessage(content=response_text)],
                 "ui_response": response_text
             }
         
-        # Display plan and last response at start of PREPARE phase
-        plan_display = format_plan_summary(plan)
-        display_text = f"**Approved Plan:**\n{plan_display}\n\n"
-        
-        if state.get("ui_response"):
-            display_text += f"**LLM Analysis:** {state['ui_response']}\n\n"
-        
-        display_text += "Generating QE inputs and SLURM script...\n"
-        
-        # Use LLM to determine what tools to execute
+        # Create conversation starter
         messages = state.get("messages", [])
-        
-        # Create a message to the LLM about executing the plan
-        system_msg = SystemMessage(
-            content=self._get_system_prompt()
-        )
+        system_msg = SystemMessage(content=self._get_system_prompt())
         plan_msg = HumanMessage(
             content=f"Execute this plan: {plan.get('description', 'Generate QE inputs and SLURM script')}"
         )
         
-        # Implement tool loop pattern: model → tools → model until no more tool calls
+        conversation_starter = [system_msg, plan_msg]
+        if messages:
+            conversation_starter.extend(messages[-3:])  # Add last 3 messages for context
+        
+        # Implement tool loop pattern using unified method
         if self.llm_with_tools is not None and self.tool_node is not None:
-            return self._execute_tool_loop(updates, state, plan, system_msg, plan_msg, messages)
-        else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for PrepareNode execution")
-    
-    def _execute_tool_loop(self, updates: dict, state: AgentState, plan: Dict[str, Any], 
-                          system_msg: SystemMessage, plan_msg: HumanMessage, 
-                          messages: List[Any]) -> dict:
-        """Execute model-tools loop until no more tool calls are needed."""
-        try:
-            # Initialize conversation with system and plan messages
-            conversation = [system_msg, plan_msg]
-            if messages:
-                conversation.extend(messages[-3:])  # Add last 3 messages for context
-            
-            all_artifacts = []
-            total_tool_calls = 0
-            max_iterations = self.config.get("request", {}).get("max_retries", 5)  # Use config max_retries
-            
-            for iteration in range(max_iterations):
-                # Invoke LLM
-                response = self.llm_with_tools.invoke(conversation)
-                conversation.append(response)
-                
-                # Check if LLM wants to call tools
-                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
-                    tool_calls = getattr(response, 'tool_calls', [])
-                    total_tool_calls += len(tool_calls)
-                    
-                    # Execute tools using ToolNode
-                    tool_state = {"messages": [response]}
-                    tool_result = self.tool_node.invoke(tool_state)
-                    
-                    # Add tool results to conversation
-                    tool_messages = tool_result.get("messages", [])
-                    conversation.extend(tool_messages)
-                    
-                    # Extract artifacts from this iteration
-                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
-                    all_artifacts.extend(iteration_artifacts)
-                    
-                else:
-                    # No more tool calls, we're done
-                    break
+            all_artifacts, total_tool_calls = self._execute_tool_loop(conversation_starter)
             
             # After tool execution completes, interrupt for HPC submission
             script_path = None
@@ -351,7 +395,6 @@ class PrepareNode(BaseNode):
             })
             
             # After resume, signal transition to POSTRUN
-            # Return clean summary instead of full conversation
             summary_msg = f"Generated {len(all_artifacts)} files for QE calculations"
             return {
                 "phase": "POSTRUN",
@@ -359,24 +402,9 @@ class PrepareNode(BaseNode):
                 "artifacts": all_artifacts,  # Reducer handles deduplication
                 "ui_response": "Ready to analyze results!"  # User-facing response for CLI
             }
-            
-        except Exception as e:
-            raise RuntimeError(f"Tool loop execution failed: {str(e)}") from e
-    
-    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
-        """Extract artifact paths from tool result messages."""
-        artifacts = []
-        for msg in messages:
-            if hasattr(msg, 'content') and isinstance(msg.content, str):
-                # Look for common file patterns in tool results
-                content = msg.content
-                if '.in' in content or '.sbatch' in content or 'input' in content or 'script' in content:
-                    # This is a simple heuristic - in practice you'd parse the actual tool results
-                    if 'input' in content.lower():
-                        artifacts.append(f"calculation.in")
-                    if 'script' in content.lower() or '.sbatch' in content:
-                        artifacts.append(f"run_all.sbatch")
-        return list(set(artifacts))  # Remove duplicates
+        else:
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for PrepareNode execution")
     
     
     
@@ -390,118 +418,54 @@ class PostrunNode(BaseNode):
     
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("postrun", llm, config)
-        # Initialize ToolNode lazily
-        self._tool_node = None
     
-    @property
-    def tool_node(self):
-        """Lazy creation of ToolNode."""
-        if self._tool_node is None:
-            try:
-                from langgraph.prebuilt import ToolNode
-                # Use self.tools instead of calling get_tools_for_phase again
-                self._tool_node = ToolNode(self.tools) if self.tools else None
-            except ImportError:
-                pass
-        return self._tool_node
+    def _get_artifact_patterns(self):
+        """Get artifact patterns specific to POSTRUN phase."""
+        return {
+            '.png': 'analysis_plot.png',
+            '.pdf': 'analysis_plot.png',
+            'plot': 'analysis_plot.png',
+            'figure': 'analysis_plot.png'
+        }
     
     def execute(self, state: AgentState) -> dict:
         """Execute postrun analysis phase using LLM-driven tool calls."""
-        # Base update with phase
-        updates = {"phase": "POSTRUN"}
-        
         # Check for output files
         workspace_dir = Path(state["workspace"])
         if not workspace_dir.exists():
             response_text = "Workspace not found. Please run calculations first."
             return {
-                **updates,
+                "phase": "POSTRUN",
                 "messages": [AIMessage(content=response_text)],
                 "ui_response": response_text
             }
         
-        # Use LLM to determine what tools to execute for analysis
+        # Create conversation starter
         messages = state.get("messages", [])
-        
-        # Create a message to the LLM about analyzing results
-        system_msg = SystemMessage(
-            content=self._get_system_prompt()
-        )
+        system_msg = SystemMessage(content=self._get_system_prompt())
         analysis_msg = HumanMessage(
             content=f"Analyze the calculation results in workspace: {state['workspace']}"
         )
         
-        # Implement tool loop pattern: model → tools → model until no more tool calls
+        conversation_starter = [system_msg, analysis_msg]
+        if messages:
+            conversation_starter.extend(messages[-3:])  # Add last 3 messages for context
+        
+        # Implement tool loop pattern using unified method
         if self.llm_with_tools is not None and self.tool_node is not None:
-            return self._execute_tool_loop(updates, state, system_msg, analysis_msg, messages)
-        else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for PostrunNode execution")
-    
-    def _execute_tool_loop(self, updates: dict, state: AgentState, 
-                          system_msg: SystemMessage, analysis_msg: HumanMessage, 
-                          messages: List[Any]) -> dict:
-        """Execute model-tools loop until no more tool calls are needed."""
-        try:
-            # Initialize conversation with system and analysis messages
-            conversation = [system_msg, analysis_msg]
-            if messages:
-                conversation.extend(messages[-3:])  # Add last 3 messages for context
+            all_artifacts, total_tool_calls = self._execute_tool_loop(conversation_starter)
             
-            all_artifacts = []
-            total_tool_calls = 0
-            max_iterations = self.config.get("request", {}).get("max_retries", 5)  # Use config max_retries
-            
-            for iteration in range(max_iterations):
-                # Invoke LLM
-                response = self.llm_with_tools.invoke(conversation)
-                conversation.append(response)
-                
-                # Check if LLM wants to call tools
-                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
-                    tool_calls = getattr(response, 'tool_calls', [])
-                    total_tool_calls += len(tool_calls)
-                    
-                    # Execute tools using ToolNode
-                    tool_state = {"messages": [response]}
-                    tool_result = self.tool_node.invoke(tool_state)
-                    
-                    # Add tool results to conversation
-                    tool_messages = tool_result.get("messages", [])
-                    conversation.extend(tool_messages)
-                    
-                    # Extract artifacts from this iteration
-                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
-                    all_artifacts.extend(iteration_artifacts)
-                    
-                else:
-                    # No more tool calls, we're done
-                    break
-            
-            # Build final response with clean summary instead of full conversation
+            # Build final response with clean summary
             summary_msg = f"Analyzed {len(all_artifacts)} results and generated visualizations"
             return {
-                **updates,
+                "phase": "POSTRUN",
                 "messages": [AIMessage(content=summary_msg)],  # Summary for global state
                 "artifacts": all_artifacts,  # Reducer handles deduplication
                 "ui_response": "Analysis complete!"  # User-facing response for CLI
             }
-            
-        except Exception as e:
-            raise RuntimeError(f"Tool loop execution failed: {str(e)}") from e
-    
-    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
-        """Extract artifact paths from tool result messages."""
-        artifacts = []
-        for msg in messages:
-            if hasattr(msg, 'content') and isinstance(msg.content, str):
-                # Look for common file patterns in tool results
-                content = msg.content
-                if '.png' in content or '.pdf' in content or 'plot' in content or 'figure' in content:
-                    # This is a heuristic for visualization artifacts
-                    if 'figure' in content.lower() or 'plot' in content.lower():
-                        artifacts.append(f"analysis_plot.png")
-        return list(set(artifacts))  # Remove duplicates
+        else:
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for PostrunNode execution")
     
 
 
@@ -511,105 +475,41 @@ class ArchiveNode(BaseNode):
     
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("archive", llm, config)
-        # Initialize ToolNode lazily  
-        self._tool_node = None
     
-    @property
-    def tool_node(self):
-        """Lazy creation of ToolNode."""
-        if self._tool_node is None:
-            try:
-                from langgraph.prebuilt import ToolNode
-                # Use self.tools instead of calling get_tools_for_phase again
-                self._tool_node = ToolNode(self.tools) if self.tools else None
-            except ImportError:
-                pass
-        return self._tool_node
+    def _get_artifact_patterns(self):
+        """Get artifact patterns specific to ARCHIVE phase."""
+        return {
+            'report': 'reports/session_summary.md',
+            'summary': 'reports/session_summary.md'
+        }
     
     def execute(self, state: AgentState) -> dict:
         """Execute archive/cleanup phase using LLM-driven report generation."""
-        # Base update with phase
-        updates = {"phase": "ARCHIVE"}
-        
-        # Use LLM to generate comprehensive session report
+        # Create conversation starter
         messages = state.get("messages", [])
-        
-        # Create a message to the LLM about generating report
-        system_msg = SystemMessage(
-            content=self._get_system_prompt()
-        )
+        system_msg = SystemMessage(content=self._get_system_prompt())
         report_msg = HumanMessage(
             content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
                    f"Artifacts: {state.get('artifacts', [])}. Errors: {state.get('errors', [])}. "
                    f"Previous phase: {state.get('phase', 'unknown')}"
         )
         
-        # Implement tool loop pattern: model → tools → model until no more tool calls
+        conversation_starter = [system_msg, report_msg]
+        if messages:
+            conversation_starter.extend(messages[-3:])  # Add last 3 messages for context
+        
+        # Implement tool loop pattern using unified method
         if self.llm_with_tools is not None and self.tool_node is not None:
-            return self._execute_tool_loop(updates, state, system_msg, report_msg, messages)
-        else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for ArchiveNode execution")
-    
-    def _execute_tool_loop(self, updates: dict, state: AgentState, 
-                          system_msg: SystemMessage, report_msg: HumanMessage, 
-                          messages: List[Any]) -> dict:
-        """Execute model-tools loop until no more tool calls are needed."""
-        try:
-            # Initialize conversation with system and report messages
-            conversation = [system_msg, report_msg]
-            if messages:
-                conversation.extend(messages[-3:])  # Add last 3 messages for context
+            all_artifacts, total_tool_calls = self._execute_tool_loop(conversation_starter)
             
-            all_artifacts = []
-            total_tool_calls = 0
-            max_iterations = self.config.get("request", {}).get("max_retries", 3)  # Use config max_retries
-            
-            for iteration in range(max_iterations):
-                # Invoke LLM
-                response = self.llm_with_tools.invoke(conversation)
-                conversation.append(response)
-                
-                # Check if LLM wants to call tools
-                if hasattr(response, 'tool_calls') and getattr(response, 'tool_calls', None):
-                    tool_calls = getattr(response, 'tool_calls', [])
-                    total_tool_calls += len(tool_calls)
-                    
-                    # Execute tools using ToolNode
-                    tool_state = {"messages": [response]}
-                    tool_result = self.tool_node.invoke(tool_state)
-                    
-                    # Add tool results to conversation
-                    tool_messages = tool_result.get("messages", [])
-                    conversation.extend(tool_messages)
-                    
-                    # Extract artifacts from this iteration
-                    iteration_artifacts = self._extract_artifacts_from_messages(tool_messages)
-                    all_artifacts.extend(iteration_artifacts)
-                    
-                else:
-                    # No more tool calls, we're done
-                    break
-            
-            # Build final response with clean summary instead of full conversation
+            # Build final response with clean summary
             return {
-                **updates,
+                "phase": "ARCHIVE",
                 "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],  # Summary for global state
                 "artifacts": all_artifacts,  # Reducer handles deduplication
                 "ui_response": "Session archived with comprehensive report!"  # User-facing response for CLI
             }
-            
-        except Exception as e:
-            raise RuntimeError(f"Tool loop execution failed: {str(e)}") from e
-    
-    def _extract_artifacts_from_messages(self, messages: List[Any]) -> List[str]:
-        """Extract artifact paths from tool result messages."""
-        artifacts = []
-        for msg in messages:
-            if hasattr(msg, 'content') and isinstance(msg.content, str):
-                # Look for common file patterns in tool results
-                content = msg.content
-                if 'report' in content.lower() or 'summary' in content.lower():
-                    artifacts.append(f"reports/session_summary.md")
-        return list(set(artifacts))  # Remove duplicates
+        else:
+            # LLM not available, fail fast
+            raise RuntimeError("LLM and tools are required for ArchiveNode execution")
     
