@@ -207,6 +207,16 @@ def make_input(
         ResultEnvelope with input file information
     """
     try:
+        # Add workspace validation if taskspace is not default
+        if taskspace != "./":
+            from .core import validate_workspace_path
+            valid, error = validate_workspace_path(taskspace, "taskspace")
+            if not valid:
+                return ResultEnvelope(
+                    ok=False,
+                    errors=[error or "Taskspace validation failed"],
+                    provenance={"tool": "qe.make_input", "version": "1.0"}
+                )
         generator = QEInputGenerator()
         params = params or {}
         

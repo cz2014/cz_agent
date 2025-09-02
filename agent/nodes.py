@@ -209,17 +209,44 @@ class BaseNode:
             raise RuntimeError(f"{phase_header} Tool loop execution failed: {str(e)}") from e
     
     def _extract_artifacts_from_messages(self, messages, patterns=None):
-        """Universal artifact extraction with phase-specific patterns."""
+        """
+        Extract artifacts from tool messages, searching only 2 levels:
+        1. Root workspace directory
+        2. Direct subdirectories under root
+        
+        This simple approach avoids complex path parsing.
+        """
+        import os
+        from pathlib import Path
+        
+        # Get workspace from environment
+        workspace = os.environ.get('AGENT_WORKSPACE')
+        if not workspace:
+            return []
+        
+        workspace_path = Path(workspace)
         if patterns is None:
             patterns = self._get_artifact_patterns()
         
         artifacts = []
-        for msg in messages:
-            if hasattr(msg, 'content') and isinstance(msg.content, str):
-                content = msg.content.lower()
-                for keyword, artifact_name in patterns.items():
-                    if keyword in content:
-                        artifacts.append(artifact_name)
+        
+        # Search for files matching our patterns
+        for extension, description in patterns.items():
+            try:
+                # Level 1: Files in workspace root
+                root_files = list(workspace_path.glob(f"*{extension}"))
+                for file_path in root_files:
+                    artifacts.append(str(file_path))
+                
+                # Level 2: Files in immediate subdirectories
+                subdir_files = list(workspace_path.glob(f"*/*{extension}"))
+                for file_path in subdir_files:
+                    artifacts.append(str(file_path))
+                    
+            except (OSError, PermissionError):
+                # Skip if can't access directory
+                continue
+        
         return list(set(artifacts))  # Remove duplicates
     
     def _get_artifact_patterns(self):
@@ -343,10 +370,8 @@ class PrepareNode(BaseNode):
     def _get_artifact_patterns(self):
         """Get artifact patterns specific to PREPARE phase."""
         return {
-            '.in': 'calculation.in',
-            '.sbatch': 'run_all.sbatch',
-            'input': 'calculation.in',
-            'script': 'run_all.sbatch'
+            '.in': 'QE input file',
+            '.sbatch': 'SLURM script',
         }
     
     def execute(self, state: AgentState) -> dict:
@@ -422,10 +447,9 @@ class PostrunNode(BaseNode):
     def _get_artifact_patterns(self):
         """Get artifact patterns specific to POSTRUN phase."""
         return {
-            '.png': 'analysis_plot.png',
-            '.pdf': 'analysis_plot.png',
-            'plot': 'analysis_plot.png',
-            'figure': 'analysis_plot.png'
+            '.png': 'Plot figure',
+            '.pdf': 'PDF figure',
+            '.json': 'Analysis results',
         }
     
     def execute(self, state: AgentState) -> dict:
@@ -479,8 +503,8 @@ class ArchiveNode(BaseNode):
     def _get_artifact_patterns(self):
         """Get artifact patterns specific to ARCHIVE phase."""
         return {
-            'report': 'reports/session_summary.md',
-            'summary': 'reports/session_summary.md'
+            '.md': 'Report file',
+            '.txt': 'Summary file',
         }
     
     def execute(self, state: AgentState) -> dict:

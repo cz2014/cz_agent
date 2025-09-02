@@ -4,7 +4,7 @@ Core MCP tools: fs_taskspace and ResultEnvelope.
 import os
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 
@@ -17,27 +17,66 @@ class ResultEnvelope(BaseModel):
     provenance: Dict[str, Any] = Field(default_factory=dict)
 
 
-
-def fs_taskspace(root: str, task_id: Optional[str] = None) -> ResultEnvelope:
+def validate_workspace_path(path: str, path_type: str = "path") -> Tuple[bool, Optional[str]]:
     """
-    Creates a directory for organizing task-specific files.
-    The LLM decides when and how to use this tool.
+    Validate that a path is within the AGENT_WORKSPACE.
     
     Args:
-        root: Base directory path (typically the taskspace root)
-        task_id: Optional subdirectory name for task organization
+        path: Path to validate
+        path_type: Description for error messages (e.g., "save_path", "taskspace")
+    
+    Returns:
+        Tuple of (is_valid, error_message)
+    """
+    workspace = os.environ.get('AGENT_WORKSPACE')
+    if not workspace:
+        return False, "AGENT_WORKSPACE environment variable not set"
+    
+    try:
+        workspace_path = Path(workspace).resolve()
+        target_path = Path(path).resolve()
+        
+        # Check if target is within workspace
+        target_path.relative_to(workspace_path)
+        return True, None
+    except ValueError:
+        return False, f"{path_type} '{path}' is outside workspace '{workspace}'"
+
+
+
+def fs_taskspace(task_id: str) -> ResultEnvelope:
+    """
+    Creates a subdirectory for organizing task-specific files.
+    Always creates subdirectory under AGENT_WORKSPACE.
+    
+    Args:
+        task_id: Required subdirectory name for task organization
     
     Returns:
         ResultEnvelope with created directory path
     """
     try:
-        root_path = Path(root).resolve()
+        # Get workspace from environment
+        workspace = os.environ.get('AGENT_WORKSPACE')
+        if not workspace:
+            return ResultEnvelope(
+                ok=False,
+                errors=["AGENT_WORKSPACE environment variable not set"],
+                provenance={"tool": "fs_taskspace", "version": "1.0"}
+            )
         
-        # Determine target directory
-        if task_id:
-            target_path = root_path / task_id
-        else:
-            target_path = root_path
+        # Create target path
+        workspace_path = Path(workspace).resolve()
+        target_path = workspace_path / task_id
+        
+        # Validate path is within workspace
+        valid, error = validate_workspace_path(str(target_path), "task directory")
+        if not valid:
+            return ResultEnvelope(
+                ok=False,
+                errors=[error or "Path validation failed"],
+                provenance={"tool": "fs_taskspace", "version": "1.0"}
+            )
         
         created = []
         existing = []

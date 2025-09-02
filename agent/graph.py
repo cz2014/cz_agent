@@ -366,6 +366,10 @@ class AgentGraph:
                 # Create initial state if no existing state
                 from .state import create_initial_state
                 state = create_initial_state(workspace)
+                
+                # Set workspace environment variable for tool validation
+                import os
+                os.environ['AGENT_WORKSPACE'] = str(Path(workspace).resolve())
             
             # Update state with user input and add proper message
             state["user_input"] = user_input

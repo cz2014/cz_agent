@@ -28,6 +28,9 @@ Key features:
 - `/.ref/` contains example QE input files and job scripts for reference of default values
 - All tools return ResultEnvelope: `{ ok, data, warnings, errors, provenance }`
 - LLM providers configured via environment variables and profiles/llm_config.yaml
+- AGENT_WORKSPACE environment variable controls all file operations
+- fs_taskspace now only accepts task_id parameter (root is always AGENT_WORKSPACE)
+- All MCP tools validate paths to prevent operations outside workspace
 
 ## Development Philosophy
 
@@ -96,6 +99,9 @@ The system supports multiple LLM providers with automatic tool calling capabilit
 - **Node-specific tools**: Each workflow phase accesses different tool subsets via `get_tools_for_phase()`
 - **State-compatible execution**: Tool results integrated via update dictionaries following LangGraph patterns
 - **Preserved functionality**: ResultEnvelope objects pass through unchanged
+- **Workspace-aware execution**: All tools automatically operate within AGENT_WORKSPACE
+- **Path validation**: Built-in security to prevent file operations outside workspace
+- **Simplified artifact tracking**: 2-level file search using glob patterns
 
 API keys are managed via environment variables:
 ```bash

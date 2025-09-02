@@ -27,6 +27,10 @@ class CLIApp:
         # Setup workspace directory (flat structure - LLM decides organization via tools)
         self.workspace.mkdir(parents=True, exist_ok=True)
         
+        # Set workspace environment variable for tool validation
+        import os
+        os.environ['AGENT_WORKSPACE'] = str(self.workspace)
+        
         # Create agent graph
         try:
             self.agent_graph = create_agent_graph()

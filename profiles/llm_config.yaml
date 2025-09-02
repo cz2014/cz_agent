@@ -76,7 +76,7 @@ system_prompts:
     Evaluate the following before executing:
     
     1. Focus summary: State in one short sentence what you will prepare based on the approved plan (state.plan). 
-    2. Taskpace: The subdir for each task performed (use tool: fs_taskspace), if there is only one task, let the taskspace identical to the workspace (state.workspace)
+    2. Taskpace: Create subdir following task id (use tool: fs_taskspace). If only one task, then do not create subdir and work on ${workspace}.
     3. Inputs: For each task in the plan topology, generate only the inputs supported by the available tools using concise, safe defaults from the plan (use tool: make_input). Use the plan’s materials/parameters; save under corresponding taskspace.
     4. Scheduling: Emit a single SLURM script for the prepared inputs using the plan’s resources; keep the script minimal and sequential unless the plan indicates safe parallelism (use tool: emit_single, save to ${workspace}/run_all.sbatch by default).
     5. Status: Report only created artifact paths and a brief success line. Do not print full file contents.

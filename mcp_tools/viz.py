@@ -258,6 +258,15 @@ def plot(
         ResultEnvelope with plot information
     """
     try:
+        # Add workspace validation for save_path
+        from .core import validate_workspace_path
+        valid, error = validate_workspace_path(save_path, "save_path")
+        if not valid:
+            return ResultEnvelope(
+                ok=False,
+                errors=[error or "Save path validation failed"],
+                provenance={"tool": "viz.plot", "version": "1.0"}
+            )
         # Ensure save directory exists
         save_path_obj = Path(save_path)
         save_path_obj.parent.mkdir(parents=True, exist_ok=True)
