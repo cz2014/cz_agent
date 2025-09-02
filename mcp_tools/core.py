@@ -1,70 +1,21 @@
 """
-Core MCP tools: safe_call and fs_workspace.
+Core MCP tools: fs_taskspace and ResultEnvelope.
 """
 import os
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Callable
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
 
 
-class ResultEnvelope:
-    """Standard result envelope for all MCP tools."""
-    
-    def __init__(
-        self,
-        ok: bool = True,
-        data: Any = None,
-        warnings: Optional[List[str]] = None,
-        errors: Optional[List[str]] = None,
-        provenance: Optional[Dict[str, Any]] = None
-    ):
-        self.ok = ok
-        self.data = data
-        self.warnings = warnings or []
-        self.errors = errors or []
-        self.provenance = provenance or {}
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "data": self.data,
-            "warnings": self.warnings,
-            "errors": self.errors,
-            "provenance": self.provenance
-        }
+class ResultEnvelope(BaseModel):
+    """Standard result envelope using Pydantic for automatic serialization."""
+    ok: bool = True
+    data: Dict[str, Any] = Field(default_factory=dict)
+    warnings: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    provenance: Dict[str, Any] = Field(default_factory=dict)
 
-
-def safe_call(fn: Callable, **kwargs) -> ResultEnvelope:
-    """
-    Wraps any function call and returns a ResultEnvelope.
-    Exceptions are caught and returned as errors in the envelope.
-    
-    Args:
-        fn: Function to call
-        **kwargs: Arguments to pass to the function
-    
-    Returns:
-        ResultEnvelope with result or error information
-    """
-    try:
-        result = fn(**kwargs)
-        return ResultEnvelope(
-            ok=True,
-            data=result,
-            provenance={"function": fn.__name__, "module": fn.__module__}
-        )
-    except Exception as e:
-        error_msg = f"{type(e).__name__}: {str(e)}"
-        return ResultEnvelope(
-            ok=False,
-            errors=[error_msg],
-            data=None,
-            provenance={
-                "function": fn.__name__,
-                "module": fn.__module__,
-                "traceback": traceback.format_exc()
-            }
-        )
 
 
 def fs_taskspace(root: str, task_id: Optional[str] = None) -> ResultEnvelope:

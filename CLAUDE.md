@@ -58,7 +58,7 @@ project-root/
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
 ├── mcp_tools/       # Core, QE, viz, SLURM tools (wrapped by @tool decorator)
-│   ├── core.py      # safe_call, fs_taskspace
+│   ├── core.py      # fs_taskspace, ResultEnvelope (Pydantic)
 │   ├── qe.py        # make_input, collect
 │   ├── slurm.py     # emit_single
 │   └── viz.py       # plot

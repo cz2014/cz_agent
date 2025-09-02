@@ -89,6 +89,51 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         """Log LLM errors."""
         self.logger.error(f"[CALLBACK] === LLM ERROR === {str(error)}")
     
+    def on_tool_start(
+        self,
+        serialized: Dict[str, Any],
+        input_str: str,
+        **kwargs: Any
+    ) -> None:
+        """Log tool invocation start."""
+        self.logger.info("[CALLBACK] === TOOL START ===")
+        self.logger.info(f"[CALLBACK] Tool: {serialized.get('name', 'unknown')}")
+        self.logger.info(f"[CALLBACK] Input: {input_str}")
+        self.logger.info("[CALLBACK] === TOOL START END ===")
+
+    def on_tool_end(
+        self,
+        output: Any,
+        **kwargs: Any
+    ) -> None:
+        """Log tool execution result."""
+        import json
+        
+        self.logger.info("[CALLBACK] === TOOL OUTPUT ===")
+        
+        # Handle different output formats
+        if hasattr(output, 'content'):
+            # It's a ToolMessage from LangGraph
+            self.logger.info(f"[CALLBACK] Tool: {getattr(output, 'name', 'unknown')}")
+            
+            # Content should now be automatically serialized by LangGraph
+            try:
+                content = output.content
+                if isinstance(content, str):
+                    # Parse JSON string to pretty print
+                    parsed = json.loads(content)
+                    self.logger.info(f"[CALLBACK] Output: {json.dumps(parsed, indent=2)}")
+                elif isinstance(content, dict):
+                    # Already a dict from Pydantic serialization
+                    self.logger.info(f"[CALLBACK] Output: {json.dumps(content, indent=2)}")
+                else:
+                    self.logger.info(f"[CALLBACK] Output: {content}")
+            except Exception:
+                self.logger.info(f"[CALLBACK] Output: {output.content}")
+        else:
+            self.logger.info(f"[CALLBACK] Output: {output}")
+        
+        self.logger.info("[CALLBACK] === TOOL OUTPUT END ===")
 
 
 class AgentGraph:
