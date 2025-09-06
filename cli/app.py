@@ -115,7 +115,8 @@ Type your request or command below.
             
             # Check for interrupts first
             if result.get("__interrupt__"):
-                await self._handle_interrupt(result["__interrupt__"])
+                interrupt_payload = result["__interrupt__"][0].value
+                await self._handle_phase_transition_interrupt(interrupt_payload)
                 return
             
             # Display response
@@ -140,29 +141,60 @@ Type your request or command below.
         except Exception as e:
             self.console.print(f"[red]Processing error: {e}[/red]")
     
-    async def _handle_interrupt(self, interrupt_data: list) -> None:
-        """Handle interrupt from the graph."""
-        if not interrupt_data:
-            return
+    async def _handle_phase_transition_interrupt(self, payload: dict) -> None:
+        """Handle unified phase transition interrupt."""
+        from rich.prompt import Prompt
+        from rich.panel import Panel
         
-        # Get the interrupt payload
-        interrupt_payload = interrupt_data[0]["value"]
-        interrupt_type = interrupt_payload.get("type")
+        # Get phase information
+        current_phase = payload.get("current_phase", "")
+        next_phase = payload.get("next_phase", "")
+        summary = payload.get("summary", "")
         
-        if interrupt_type == "await_hpc":
-            await self._handle_hpc_wait_interrupt(interrupt_payload)
-        else:
-            self.console.print(f"[yellow]Unknown interrupt type: {interrupt_type}[/yellow]")
-    
-    async def _handle_hpc_wait_interrupt(self, payload: dict) -> None:
-        """Handle HPC wait interrupt."""
-        print(payload["message"])
-        print(f"Outputs will be in: {payload['outputs_dir']}")
-        print("\nPress Enter when jobs are complete...")
-        input()
+        # Display phase summary and options
+        options_text = (
+            f"[bold]Phase: {current_phase}[/bold]\n\n"
+            f"{summary}\n\n"
+            f"[bold]Options:[/bold]\n"
+            f"• Press [green]Enter[/green] to proceed to {next_phase}\n"
+            f"• Enter text to provide feedback and stay in {current_phase}\n"
+            f"• Type [yellow]'q'[/yellow] for more options"
+        )
         
-        # Resume to POSTRUN
-        await self._resume_with_data({"status": "complete"})
+        self.console.print(Panel(
+            options_text,
+            title=f"Phase Complete: {current_phase}",
+            border_style="cyan"
+        ))
+        
+        # Get user input
+        user_input = Prompt.ask(f"[bold blue]{current_phase}[/bold blue]")
+        
+        if user_input == "":  # Enter pressed
+            await self._resume_with_data({"action": "proceed"})
+        elif user_input.lower() == "q":  # q typed - show more options
+            # Display submenu options
+            self.console.print("\n[bold]More Options:[/bold]")
+            self.console.print("• Type [red]'q'[/red] to quit the application")
+            self.console.print("• Type [cyan]'r'[/cyan] to return to PLAN phase")
+            self.console.print("• Press [green]Enter[/green] to go back")
+            
+            option = Prompt.ask("[bold]Choose option[/bold]")
+            
+            if option.lower() == "q":  # Really quit
+                await self._resume_with_data({"action": "quit"})
+            elif option.lower() == "r":  # Return to PLAN
+                await self._resume_with_data({"action": "return_to_plan"})
+            else:  # Enter or any other input - go back to previous menu
+                # Re-display the original phase transition menu
+                self.console.print(f"\n[dim]Returning to {current_phase} phase options...[/dim]")
+                # Recursively call the handler to show the menu again
+                await self._handle_phase_transition_interrupt(payload)
+        else:  # Text entered - feedback for refinement
+            await self._resume_with_data({
+                "action": "refine",
+                "feedback": user_input
+            })
     
     async def _resume_with_data(self, resume_data: dict) -> None:
         """Resume graph with provided data."""
@@ -179,7 +211,8 @@ Type your request or command below.
             
             # Handle the resume result (might contain another interrupt)
             if result.get("__interrupt__"):
-                await self._handle_interrupt(result["__interrupt__"])
+                interrupt_payload = result["__interrupt__"][0].value
+                await self._handle_phase_transition_interrupt(interrupt_payload)
             else:
                 # Display final response
                 if result.get("response"):

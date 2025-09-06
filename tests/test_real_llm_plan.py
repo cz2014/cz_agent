@@ -13,12 +13,12 @@ This provides a realistic test of the complete stack: CLI → Graph → Nodes �
 
 import pytest
 import shutil
+import json
 from pathlib import Path
 from unittest.mock import patch
 
 # Import cz_agent components
 from cli.app import CLIApp
-# Removed fs_workspace import - using direct directory creation
 
 
 @pytest.fixture
@@ -68,13 +68,9 @@ async def test_cli_workflow_with_logging(temp_workspace):
     
     user_message = "scf calculation for MoS2 monolayer"
     print(f"Simulating user input: '{user_message}'")
-    print("Mocking approval inputs (Enter key presses)")
+    print("Mocking phase transitions and quit after PREPARE")
     
-    # Mock the CLI prompts to simulate user behavior
-    mock_inputs = [
-        "",  # Press Enter to approve plan (empty input = approval)
-        ""   # Press Enter after HPC wait confirmation
-    ]
+    # Mock user interactions: initial input and phase transitions
     
     # Step 3: Run CLI workflow
     print("\n📋 STEP 3: Execute CLI Workflow")
@@ -84,26 +80,30 @@ async def test_cli_workflow_with_logging(temp_workspace):
     workflow_completed = False
     llm_error = None
     
-    with patch('rich.prompt.Prompt.ask', side_effect=[user_message] + mock_inputs):
-        with patch('builtins.input', return_value=""):
-            # Create CLI app and process the workflow
-            app = CLIApp(workspace, session_id)
-            print("✓ CLI app created with improved logging system")
-            
-            if not app.agent_graph:
-                print("❌ Agent graph failed to initialize")
-                llm_error = "Agent initialization failed"
-            else:
-                try:
-                    # Process user input through CLI
-                    await app.process_user_input(user_message)
-                    print("✓ CLI workflow executed")
-                    workflow_completed = True
-                except Exception as e:
-                    print(f"❌ CLI workflow error: {e}")
-                    print("This might be due to LLM quota or API issues")
-                    llm_error = str(e)
-                    # Continue - logging should still have been set up
+    # Mock user interactions properly
+    with patch('rich.prompt.Prompt.ask', side_effect=[
+        "",           # PLAN->PREPARE transition (Enter)
+        "q",          # PREPARE phase: type 'q' for more options
+        "q"           # In submenu: type 'q' again to really quit (do not enter POSTRUN)
+    ]):
+        # Create CLI app and process the workflow
+        app = CLIApp(workspace, session_id)
+        print("✓ CLI app created with improved logging system")
+        
+        if not app.agent_graph:
+            print("❌ Agent graph failed to initialize")
+            llm_error = "Agent initialization failed"
+        else:
+            try:
+                # Process user input through CLI
+                await app.process_user_input(user_message)
+                print("✓ CLI workflow executed")
+                workflow_completed = True
+            except Exception as e:
+                print(f"❌ CLI workflow error: {e}")
+                print("This might be due to LLM quota or API issues")
+                llm_error = str(e)
+                # Continue - logging should still have been set up
     
     # Report execution status
     if workflow_completed:
@@ -141,6 +141,15 @@ async def test_cli_workflow_with_logging(temp_workspace):
     if plan_files:
         print(f"✓ Plan manifest found: plan.json")
         files_found.append(f"Plan manifest: {plan_files[0]}")
+        
+        # Verify plan was properly approved (version should be incremented)
+        with open(plan_files[0], 'r') as f:
+            saved_plan = json.load(f)
+            version = saved_plan.get("meta", {}).get("version", 1)
+            if version > 1:
+                print(f"  ✓ Plan was approved (version: {version})")
+            else:
+                print(f"  ⚠️ Plan version not incremented (version: {version})")
     else:
         print("❌ No plan manifest found")
     

@@ -246,9 +246,7 @@ class AgentGraph:
         return workflow
     
     def _route_from_plan(self, state: AgentState) -> str:
-        """Determine next step from PLAN phase."""
-        # The node itself handles approval via interrupts
-        # Router just follows the phase set by the node
+        """Route from PLAN phase based on state phase."""
         phase = state.get("phase", "PLAN")
         
         if phase == "PREPARE":
@@ -257,14 +255,13 @@ class AgentGraph:
             return "archive"
         elif phase == "POSTRUN":
             return "postrun"
+        elif phase == "END":
+            return "end"
         else:
-            return "stay"  # Stay in PLAN by default
-    
+            return "plan"  # Stay in PLAN for refinement
     
     def _route_from_prepare(self, state: AgentState) -> str:
-        """Determine next step from PREPARE phase."""
-        # The node itself handles HPC wait via interrupts
-        # Router just follows the phase set by the node
+        """Route from PREPARE phase based on state phase."""
         phase = state.get("phase", "PREPARE")
         
         if phase == "POSTRUN":
@@ -273,34 +270,36 @@ class AgentGraph:
             return "plan"
         elif phase == "ARCHIVE":
             return "archive"
+        elif phase == "END":
+            return "end"
         else:
-            return "stay"  # Stay in PREPARE by default
+            return "prepare"  # Stay in PREPARE for refinement
     
     def _route_from_postrun(self, state: AgentState) -> str:
-        """Determine next step from POSTRUN phase."""
-        user_input = state.get("user_input", "").lower()
+        """Route from POSTRUN phase based on state phase."""
+        phase = state.get("phase", "POSTRUN")
         
-        if "plan" in user_input or "new" in user_input:
-            return "plan"
-        elif "prepare" in user_input or "generate" in user_input or "more" in user_input:
-            return "prepare"
-        elif "archive" in user_input or "done" in user_input or "finish" in user_input:
+        if phase == "ARCHIVE":
             return "archive"
-        elif "end" in user_input or "quit" in user_input:
+        elif phase == "PLAN":
+            return "plan"
+        elif phase == "PREPARE":
+            return "prepare"
+        elif phase == "END":
             return "end"
-        
-        # Default: stay in postrun for iterative analysis
-        return "stay"
+        else:
+            return "postrun"  # Stay in POSTRUN for refinement
     
     def _route_from_archive(self, state: AgentState) -> str:
-        """Determine next step from ARCHIVE phase."""
-        user_input = state.get("user_input", "").lower()
+        """Route from ARCHIVE phase based on state phase."""
+        phase = state.get("phase", "ARCHIVE")
         
-        if "plan" in user_input or "new" in user_input or "start" in user_input:
+        if phase == "PLAN":
             return "plan"
-        
-        # Default: end after archive
-        return "end"
+        elif phase == "END":
+            return "end"
+        else:
+            return "end"  # Default: end after archive
     
     async def process_user_input(
         self,

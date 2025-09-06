@@ -73,6 +73,54 @@ class BaseNode:
         phase_key = f"{self.node_name}_phase"
         return prompts.get(phase_key, f"You are a helpful assistant in the {self.node_name.upper()} phase.")
     
+    def _handle_phase_transition(self, current_phase: str, next_phase: str, summary: str) -> dict:
+        """Handle unified phase transition with user interaction via interrupt.
+        
+        Args:
+            current_phase: Current phase name (PLAN/PREPARE/POSTRUN)
+            next_phase: Default next phase if user presses Enter
+            summary: Summary of what was accomplished in current phase
+            
+        Returns:
+            State update dict with new phase based on user choice
+        """
+        from langgraph.types import interrupt
+        from langchain_core.messages import HumanMessage
+        
+        # Create interrupt payload with standard structure
+        user_response = interrupt({
+            "type": "phase_transition",
+            "current_phase": current_phase,
+            "next_phase": next_phase,
+            "summary": summary,
+            "options": {
+                "enter": f"Proceed to {next_phase}",
+                "text": f"Provide feedback and stay in {current_phase}",
+                "esc": "More options"
+            }
+        })
+        
+        # Process user response
+        action = user_response.get("action", "proceed")
+        
+        if action == "proceed":
+            return {"phase": next_phase}
+        elif action == "refine":
+            # Stay in current phase with feedback
+            feedback = user_response.get("feedback", "")
+            return {
+                "phase": current_phase,
+                "user_input": feedback,
+                "messages": [HumanMessage(content=feedback)]
+            }
+        elif action == "return_to_plan":
+            return {"phase": "PLAN"}
+        elif action == "quit":
+            return {"phase": "END"}
+        else:
+            # Default: stay in current phase
+            return {"phase": current_phase}
+    
     def execute(self, state: AgentState) -> dict:
         """Execute the node logic. Returns partial state updates."""
         raise NotImplementedError
@@ -265,7 +313,6 @@ class PlanNode(BaseNode):
         """Execute planning phase with interrupt-based approval."""
         # Get conversation messages for refinement loop
         messages = list(state.get("messages", []))
-        user_input = state.get("user_input", "")
         
         # User message already added by graph.py at entry point - no need to add again
         
@@ -282,50 +329,31 @@ class PlanNode(BaseNode):
             # Generate or refine plan (this can raise errors now)
             plan = self._generate_or_refine_plan(state, messages)
             
-            # Interrupt for user review (before saving)
-            try:
-                user_response = interrupt({
-                    "type": "plan_review",
-                    "plan": plan
-                })
-                
-                # Handle user response
-                if user_response["action"] == "approve":
-                    # Increment version number upon approval
-                    if "meta" in plan and plan["meta"]:
-                        plan["meta"]["version"] = plan["meta"].get("version", 1) + 1
-                    else:
-                        plan["meta"] = {"version": 2}  # Start at version 2 since this is first approval
-                    
-                    # Save plan to file after approval and version increment
-                    with open(plan_path, 'w') as f:
-                        json.dump(plan, f, indent=2)
-                    
-                    break  # Exit refinement loop
-                else:
-                    # Add refinement feedback to conversation
-                    messages.append(HumanMessage(content=user_response["feedback"]))
-                    
-            except Exception as interrupt_error:
-                # Handle interrupt failure (e.g., in test environment)
-                # Save plan anyway for testing/non-interactive environments
-                with open(plan_path, 'w') as f:
-                    json.dump(plan, f, indent=2)
-                break
+            # Save plan to file for user review
+            with open(plan_path, 'w') as f:
+                json.dump(plan, f, indent=2)
+            
+            break  # Exit refinement loop after first plan generation
         
-        # If we've exhausted refinement attempts, proceed with last plan
-        if refinement_count >= max_refinements:
-            pass
+        # Plan generated - use unified phase transition
+        plan_summary = f"Generated workflow plan with {len(plan.get('topology', {}).get('tasks', []))} tasks"
         
-        # Plan approved - signal transition to PREPARE
-        response_text = "Plan approved! Generating inputs and SLURM script..."
-        return {
-            "phase": "PREPARE",
+        # Get base state update
+        base_update = {
             "plan": plan,
-            "messages": messages + [AIMessage(content=response_text)],
+            "messages": messages + [AIMessage(content=plan_summary)],
             "artifacts": [str(plan_path)],
-            "ui_response": response_text
+            "ui_response": plan_summary
         }
+        
+        # Handle phase transition via unified method
+        transition_update = self._handle_phase_transition(
+            current_phase="PLAN",
+            next_phase="PREPARE",
+            summary=plan_summary
+        )
+        
+        return {**base_update, **transition_update}
     
     def _generate_or_refine_plan(self, state: AgentState, messages: List) -> dict:
         """Generate initial plan or refine existing plan based on messages."""
@@ -401,7 +429,17 @@ class PrepareNode(BaseNode):
         if self.llm_with_tools is not None and self.tool_node is not None:
             all_artifacts, total_tool_calls = self._execute_tool_loop(conversation_starter)
             
-            # After tool execution completes, interrupt for HPC submission
+            # Files generated - use unified phase transition
+            prepare_summary = f"Generated {len(all_artifacts)} files for QE calculations"
+            
+            # Get base state update
+            base_update = {
+                "messages": [AIMessage(content=prepare_summary)],
+                "artifacts": all_artifacts,
+                "ui_response": prepare_summary
+            }
+            
+            # Find script path for HPC submission info
             script_path = None
             for artifact in all_artifacts:
                 if 'sbatch' in artifact or 'script' in artifact.lower():
@@ -411,22 +449,14 @@ class PrepareNode(BaseNode):
             if not script_path:
                 script_path = f"{state['workspace']}/run_all.sbatch"
             
-            # Interrupt for HPC wait
-            user_response = interrupt({
-                "type": "await_hpc",
-                "script_path": script_path,
-                "outputs_dir": f"{state['workspace']}",
-                "message": f"Submit job: sbatch {script_path}"
-            })
+            # Handle phase transition via unified method with HPC submission info
+            transition_update = self._handle_phase_transition(
+                current_phase="PREPARE",
+                next_phase="POSTRUN",
+                summary=f"{prepare_summary}. Submit jobs with: sbatch {script_path}"
+            )
             
-            # After resume, signal transition to POSTRUN
-            summary_msg = f"Generated {len(all_artifacts)} files for QE calculations"
-            return {
-                "phase": "POSTRUN",
-                "messages": [AIMessage(content=summary_msg)],  # Summary for global state
-                "artifacts": all_artifacts,  # Reducer handles deduplication
-                "ui_response": "Ready to analyze results!"  # User-facing response for CLI
-            }
+            return {**base_update, **transition_update}
         else:
             # LLM not available, fail fast
             raise RuntimeError("LLM and tools are required for PrepareNode execution")
@@ -479,14 +509,24 @@ class PostrunNode(BaseNode):
         if self.llm_with_tools is not None and self.tool_node is not None:
             all_artifacts, total_tool_calls = self._execute_tool_loop(conversation_starter)
             
-            # Build final response with clean summary
-            summary_msg = f"Analyzed {len(all_artifacts)} results and generated visualizations"
-            return {
-                "phase": "POSTRUN",
-                "messages": [AIMessage(content=summary_msg)],  # Summary for global state
-                "artifacts": all_artifacts,  # Reducer handles deduplication
-                "ui_response": "Analysis complete!"  # User-facing response for CLI
+            # Analysis complete - use unified phase transition
+            postrun_summary = f"Analyzed {len(all_artifacts)} results and generated visualizations"
+            
+            # Get base state update
+            base_update = {
+                "messages": [AIMessage(content=postrun_summary)],
+                "artifacts": all_artifacts,
+                "ui_response": "Analysis complete!"
             }
+            
+            # Handle phase transition via unified method
+            transition_update = self._handle_phase_transition(
+                current_phase="POSTRUN",
+                next_phase="ARCHIVE",
+                summary=postrun_summary
+            )
+            
+            return {**base_update, **transition_update}
         else:
             # LLM not available, fail fast
             raise RuntimeError("LLM and tools are required for PostrunNode execution")

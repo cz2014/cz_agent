@@ -10,13 +10,13 @@ This is a single-agent, chat-style CLI system powered by **LangGraph** for runni
 
 The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
 
-1. **PLAN** - User request intake, structured plan generation, and approval with refinement loop
-2. **PREPARE** - Determine required tools from plan, generate QE inputs and emit a single sbatch script with interrupt-based HPC wait
-3. **POSTRUN** - Parse outputs, analyze, and visualize results
+1. **PLAN** - User request intake, structured plan generation, and approval with unified phase transition
+2. **PREPARE** - Determine required tools from plan, generate QE inputs and emit a single sbatch script with interrupt-based HPC wait and unified phase transition
+3. **POSTRUN** - Parse outputs, analyze, and visualize results with unified phase transition
 4. **ARCHIVE** - Optional bundling and cleanup
 
 Key features:
-- **LangGraph state machine and interactive** nonlinear state transition, refine the plan and prepare the input, then can return to the plan if input not fit
+- **LangGraph state machine and interactive** nonlinear state transition, unified phase transitions for user interaction, refine the plan and prepare the input, then can return to the plan if input not fit
 - **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
 - **Multi-LLM support**: Gemini (default), DeepSeek, and local models
 - **Automatic tool calling**: PREPARE phase determines tools from structured plan
@@ -51,8 +51,8 @@ Key features:
 ```
 project-root/
 ├── agent/           # LangGraph-powered single agent with 4-phase lifecycle
-│   ├── graph.py     # LangGraph state machine definition and routing
-│   ├── nodes.py     # Graph nodes for each phase (return dict updates)
+│   ├── graph.py     # LangGraph state machine definition and phase-based routing
+│   ├── nodes.py     # Graph nodes for each phase (return dict updates), unified _handle_phase_transition() method
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
@@ -132,6 +132,7 @@ The system implements a **two-tier message management system** to prevent token 
 - Prevents conversation history pollution from internal tool communications
 
 **Node Message Management (agent/nodes.py):**
+- **PLAN Phase**: Uses unified phase transition with plan summary
 - **PREPARE Phase**: Returns `[AIMessage(content=f"Generated {len(all_artifacts)} files for QE calculations")]`
 - **POSTRUN Phase**: Returns `[AIMessage(content=f"Analyzed {len(all_artifacts)} results and generated visualizations")]`  
 - **ARCHIVE Phase**: Returns `[AIMessage(content="Archived calculation results and cleaned workspace")]`
@@ -147,9 +148,9 @@ The system implements a **two-tier message management system** to prevent token 
 The system provides comprehensive but efficient logging in `session.log` with clear source identification:
 
 Three types of logging implemented, from different sources of code:
-- **[USER]**: `agent/graph.py:306` - Logs user input when processing begins
+- **[USER]**: `agent/graph.py:304` - Logs user input when processing begins
 - **[CALLBACK]**: `agent/graph.py:18-67` - SessionFileCallbackHandler class that logs LLM interactions  
-- **[STRUCTURED]**: `agent/nodes.py:107-119` - BaseNode._invoke_structured_llm method for structured output logging
+- **[STRUCTURED]**: `agent/nodes.py:160` - BaseNode._invoke_structured_llm method for structured output logging
 
 ```
 [USER] === INPUT: scf calculation for MoS2 monolayer ===
