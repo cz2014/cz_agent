@@ -39,7 +39,6 @@ request:
   timeout: 60                   # Request timeout in seconds
   max_retries: 2               # Maximum retry attempts
   retry_delay: 1               # Delay between retries (seconds)
-  max_refinements: 2           # Maximum iterations for plan refinement loop
   
 # Rate limiting (if needed)
 rate_limit:

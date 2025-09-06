@@ -311,29 +311,18 @@ class PlanNode(BaseNode):
     
     def execute(self, state: AgentState) -> dict:
         """Execute planning phase with interrupt-based approval."""
-        # Get conversation messages for refinement loop
+        # Get conversation messages
         messages = list(state.get("messages", []))
         
-        # User message already added by graph.py at entry point - no need to add again
-        
-        # Refinement loop with interrupt (with iteration limit from config to prevent infinite LLM calls)
-        max_refinements = self.config.get("request", {}).get("max_refinements", 1)
-        refinement_count = 0
-        
-        # Initialize plan_path to handle interrupt failures
+        # Initialize plan_path
         plan_path = Path(state["workspace"]) / "plan.json"
         
-        while refinement_count < max_refinements:
-            refinement_count += 1
-            
-            # Generate or refine plan (this can raise errors now)
-            plan = self._generate_or_refine_plan(state, messages)
-            
-            # Save plan to file for user review
-            with open(plan_path, 'w') as f:
-                json.dump(plan, f, indent=2)
-            
-            break  # Exit refinement loop after first plan generation
+        # Generate plan
+        plan = self._generate_or_refine_plan(state, messages)
+        
+        # Save plan to file for user review
+        with open(plan_path, 'w') as f:
+            json.dump(plan, f, indent=2)
         
         # Plan generated - use unified phase transition
         plan_summary = f"Generated workflow plan with {len(plan.get('topology', {}).get('tasks', []))} tasks"
