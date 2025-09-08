@@ -28,7 +28,7 @@ class AgentState(TypedDict):
     This defines the complete state that flows through the graph.
     
     Uses LangGraph reducers for intelligent state merging:
-    - messages: Built-in add_messages handles deduplication and ordering
+    - global_messages: Built-in add_messages handles deduplication and ordering
     - artifacts: Custom add_unique prevents duplicate file paths
     - errors: Custom add_unique prevents duplicate error messages
     """
@@ -36,7 +36,7 @@ class AgentState(TypedDict):
     phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE"]
     
     # Message history for LLM context (with built-in reducer)
-    messages: Annotated[Sequence[BaseMessage], add_messages]
+    global_messages: Annotated[Sequence[BaseMessage], add_messages]
     
     # Generated artifacts with deduplication (custom reducer)
     artifacts: Annotated[List[str], add_unique]
@@ -55,6 +55,9 @@ class AgentState(TypedDict):
     
     # UI response for CLI display
     ui_response: Optional[str]
+    
+    # Local conversation for current phase
+    local_messages: Annotated[Sequence[BaseMessage], add_messages]
 
 
 
@@ -64,9 +67,10 @@ def create_initial_state(
     """Create initial agent state with proper reducer-compatible types."""
     return AgentState(
         phase="PLAN",
-        messages=[],  # Will be handled by add_messages reducer
+        global_messages=[],  # Will be handled by add_messages reducer
         artifacts=[],  # Will be handled by add_unique reducer
         errors=[],  # Will be handled by add_unique reducer
+        local_messages=[],  # Will be handled by add_messages reducer
         plan=None,
         workspace=workspace,
         user_input=None,

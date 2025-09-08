@@ -114,6 +114,13 @@ system_prompts:
     Available tools for archiving:
     - taskspace_tool: Manage taskspace
 
+# Default QE input templates for different calculation types
+default_qe_inputs:
+  scf: .ref/scf.in
+  relax: .ref/scf.in     # Same template for now
+  nscf: .ref/scf.in      # Same template for now  
+  bands: .ref/scf.in     # Same template for now
+
 # Tool-specific configuration (currently unused - tools use their own defaults)
 # tools:
 #   qe_make_input:

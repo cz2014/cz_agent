@@ -227,7 +227,7 @@ class TestCoreWorkflow:
         # Verify state structure
         assert state["phase"] == "PLAN"
         assert state["workspace"] == str(temp_workspace)
-        assert isinstance(state["messages"], list)
+        assert isinstance(state["global_messages"], list)
         assert isinstance(state["artifacts"], list)
         assert isinstance(state["errors"], list)
     

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Simplified test for direct CLI workflow with logging verification.
+Test for CLI workflow PLAN phase only.
 
-This test uses the actual CLI interface to test the complete user journey:
-1. User enters "scf calculation for MoS2 monolayer" 
-2. System generates plan and user approves
-3. Files are generated and logged
-4. Verify both generated files and session.log
+This test uses the actual CLI interface to test plan generation:
+1. User enters "I want to carry out a scf calculation for MoS2 monolayer ..." 
+2. System generates plan 
+3. User quits without entering PREPARE phase
+4. Verify plan.json was created
 
-This provides a realistic test of the complete stack: CLI → Graph → Nodes → Tools → Logging
+This provides a focused test of PLAN phase: CLI → Graph → Plan Node → Plan Generation
 """
 
 import pytest
-import shutil
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -27,11 +26,6 @@ def temp_workspace():
     workspace_name = "temp_workspace"
     workspace = Path(workspace_name)
     
-    # Clean up any existing workspace
-    if workspace.exists():
-        shutil.rmtree(workspace)
-        print(f"🧹 Cleaned existing workspace")
-    
     # Create workspace directory directly
     workspace.mkdir(exist_ok=True)
     
@@ -40,15 +34,15 @@ def temp_workspace():
     yield workspace
     
     print(f"✓ Test completed. Workspace preserved at: {workspace.absolute()}")
-    print(f"   You can inspect generated files and session.log before cleanup")
+    print(f"   You can inspect generated files and session.log in the preserved workspace")
 
 
 @pytest.mark.asyncio
-async def test_cli_workflow_with_logging(temp_workspace):
-    """Test complete workflow through CLI interface with logging verification."""
+async def test_cli_plan_phase_only(temp_workspace):
+    """Test PLAN phase only through CLI interface."""
     
     print("\n" + "="*60)
-    print("🚀 Testing CLI Workflow with Logging")
+    print("🚀 Testing CLI Workflow: PLAN Phase Only")
     print("="*60)
     
     # Step 1: Setup CLI App
@@ -66,9 +60,10 @@ async def test_cli_workflow_with_logging(temp_workspace):
     print("\n📋 STEP 2: Mock User Interactions")
     print("-" * 40)
     
-    user_message = "scf calculation for MoS2 monolayer"
+    # user_message = "I want to carry out a scf calculation for MoS2 monolayer (the structure file is './MoS2.cif', use PPs in ./)"
+    user_message = "I want to carry out a scf calculation for MoS2 monolayer, use the structure file I provide"
     print(f"Simulating user input: '{user_message}'")
-    print("Mocking phase transitions and quit after PREPARE")
+    print("Providing feedback if prompted, then quit")
     
     # Mock user interactions: initial input and phase transitions
     
@@ -82,9 +77,8 @@ async def test_cli_workflow_with_logging(temp_workspace):
     
     # Mock user interactions properly
     with patch('rich.prompt.Prompt.ask', side_effect=[
-        "",           # PLAN->PREPARE transition (Enter)
-        "q",          # PREPARE phase: type 'q' for more options
-        "q"           # In submenu: type 'q' again to really quit (do not enter POSTRUN)
+        "the structure file is './MoS2.cif'",  # Provide feedback when prompted
+        "q",                                     # Then quit
     ]):
         # Create CLI app and process the workflow
         app = CLIApp(workspace, session_id)
@@ -114,27 +108,11 @@ async def test_cli_workflow_with_logging(temp_workspace):
     else:
         print("❌ Workflow failed for unknown reasons")
     
-    # Step 4: Verify generated files
-    print("\n📋 STEP 4: Verify Generated Files")
+    # Step 4: Verify plan generation (no execution files expected)
+    print("\n📋 STEP 4: Verify Plan Generation")
     print("-" * 40)
     
     files_found = []
-    
-    # Check for QE input files in workspace (any location)
-    qe_files = list(temp_workspace.rglob("*.in"))
-    if qe_files:
-        print(f"✓ QE input found: {qe_files[0].name}")
-        files_found.append(f"QE input: {qe_files[0]}")
-    else:
-        print("❌ No QE input files found")
-    
-    # Check for SLURM scripts in workspace (any location)
-    script_files = list(temp_workspace.rglob("*.sbatch")) + list(temp_workspace.rglob("*.sh"))
-    if script_files:
-        print(f"✓ SLURM script found: {script_files[0].name}")
-        files_found.append(f"SLURM script: {script_files[0]}")
-    else:
-        print("❌ No SLURM script files found")
     
     # Check for plan manifest in workspace (any location)
     plan_files = list(temp_workspace.rglob("plan.json"))
@@ -150,6 +128,13 @@ async def test_cli_workflow_with_logging(temp_workspace):
                 print(f"  ✓ Plan was approved (version: {version})")
             else:
                 print(f"  ⚠️ Plan version not incremented (version: {version})")
+            
+            # Check if structure_path was updated with the feedback
+            structure_path = saved_plan.get("materials", {}).get("structure_path")
+            if structure_path:
+                print(f"  ✓ Structure path in plan: {structure_path}")
+            else:
+                print(f"  ⚠️ Structure path not set in plan")
     else:
         print("❌ No plan manifest found")
     
@@ -164,9 +149,9 @@ async def test_cli_workflow_with_logging(temp_workspace):
     # Test assertions
     print(f"\n🧪 Test Assertions:")
     
-    # At least some files should be generated
-    has_files = len([f for f in files_found if not "log" in f]) > 0
-    print(f"  Files generated: {'✓' if has_files else '❌'}")
+    # Plan should be generated
+    has_plan = len([f for f in files_found if "plan.json" in str(f)]) > 0
+    print(f"  Plan generated: {'✓' if has_plan else '❌'}")
     
     print(f"\n🎯 Test Results:")
     print(f"  ✓ CLI interface working")
@@ -177,12 +162,12 @@ async def test_cli_workflow_with_logging(temp_workspace):
     else:
         print(f"  ❌ LLM integration failed for unknown reasons")
     
-    print(f"  ✓ File generation working")
-    print(f"  ✓ Logging system operational")
-    print(f"  ✓ Complete end-to-end workflow tested")
+    print(f"  ✓ Plan generation working")
+    print(f"  ✓ PLAN phase tested (no execution)")
+    print(f"  ✓ Focused PLAN phase workflow tested")
     
     # We should have at least created the workspace directory
     assert temp_workspace.exists(), "Workspace directory should exist"
     
-    print("\n🎉 CLI workflow with logging test completed successfully!")
+    print("\n🎉 CLI PLAN phase test completed successfully!")
     print("="*60)

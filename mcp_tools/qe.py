@@ -1,124 +1,139 @@
 """
 Quantum ESPRESSO input generation and output parsing tools.
 """
-import os
 import re
-import json
-import hashlib
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Tuple
+from pydantic import BaseModel, Field
 
 from .core import ResultEnvelope
 
 
-class QEInputGenerator:
-    """Generate Quantum ESPRESSO input files."""
+class Atom(BaseModel):
+    """Single atom in the structure."""
+    element: str = Field(description="Chemical element symbol (e.g., 'Si', 'Mo', 'S')")
+    position: List[float] = Field(description="Atomic position (fractional or cartesian coordinates)")
     
-    # Standard pseudopotentials mapping
-    PP_MAPPING = {
-        "H": {"file": "H.upf", "mass": 1.008},
-        "Li": {"file": "Li.upf", "mass": 6.941},
-        "C": {"file": "C.upf", "mass": 12.011},
-        "N": {"file": "N.upf", "mass": 14.007},
-        "O": {"file": "O.upf", "mass": 15.999},
-        "S": {"file": "S.upf", "mass": 32.060},
-        "Mo": {"file": "Mo.upf", "mass": 95.940},
-        "Te": {"file": "Te.upf", "mass": 127.600},
-        "W": {"file": "W.upf", "mass": 183.840},
-        "Se": {"file": "Se.upf", "mass": 78.960},
-    }
+
+class Structure(BaseModel):
+    """Crystal structure for QE calculations.
     
-    # Common crystal structures
-    STRUCTURES = {
-        "mos2_monolayer": {
-            "ibrav": 4,
-            "A": 3.16,
-            "C": 20.0,
-            "atoms": [
-                {"element": "Mo", "pos": [0.333333, 0.666667, 0.5]},
-                {"element": "S", "pos": [0.666667, 0.333333, 0.421]},
-                {"element": "S", "pos": [0.666667, 0.333333, 0.579]},
-            ]
-        }
-    }
+    Supports both ibrav>0 (standard lattices) and ibrav=0 (general lattice).
+    For ibrav=0, cell_parameters must be provided. 
+    For some ibrav, lattice parameters except A are optional. Please provide minimal lattice parameters.
+    """
+    atoms: List[Atom] = Field(description="List of atoms in the structure")
     
-    def generate_scf_input(
-        self,
-        structure: str,
-        prefix: str = "pwscf",
-        ecutwfc: float = 60.0,
-        k_grid: Tuple[int, int, int] = (12, 12, 1),
-        xc_functional: str = "pbe",
-        **kwargs
-    ) -> str:
-        """Generate SCF input file content."""
+    # Lattice specification
+    ibrav: int = Field(default=0, description="Bravais lattice index (0 for general lattice)")
+    
+    # For ibrav=0: provide cell_parameters (3x3 matrix of lattice vectors)
+    cell_parameters: Optional[List[List[float]]] = Field(
+        default=None,
+        description="3x3 matrix of lattice vectors in Angstrom (for ibrav=0)"
+    )
+    
+    # For ibrav>0: provide lattice parameters
+    A: Optional[float] = Field(default=None, description="Lattice parameter A in Angstrom")
+    B: Optional[float] = Field(default=None, description="Lattice parameter B in Angstrom") 
+    C: Optional[float] = Field(default=None, description="Lattice parameter C in Angstrom")
+    cosAB: Optional[float] = Field(default=None, description="Cosine of angle between A and B")
+    cosAC: Optional[float] = Field(default=None, description="Cosine of angle between A and C")
+    cosBC: Optional[float] = Field(default=None, description="Cosine of angle between B and C")
+    
+    # Optional metadata
+    formula: Optional[str] = Field(default=None, description="Chemical formula (e.g., 'MoS2')")
+    source: Optional[str] = Field(default=None, description="Source of structure (file path or database ID)")
+
+
+def read_structure(file_path: str) -> ResultEnvelope:
+    """
+    Read crystal structure from file using pymatgen.
+    
+    Args:
+        file_path: Path to structure file
         
-        if structure not in self.STRUCTURES:
-            raise ValueError(f"Unknown structure: {structure}")
+    Returns:
+        ResultEnvelope containing Structure model
+    """
+    try:
+        from pymatgen.core import Structure as PymatgenStructure
         
-        struct = self.STRUCTURES[structure]
+        # Use built-in from_file - handles all formats automatically
+        pmg_struct = PymatgenStructure.from_file(file_path)
         
-        # Control section
-        control = f"""&control
- calculation = 'scf'
- prefix = '{prefix}'
- pseudo_dir = './'
- outdir = './'
- verbosity = 'low'
- etot_conv_thr = 1.0D-6
- forc_conv_thr = 1.0D-5
-/"""
+        # Convert to our Structure model with ibrav=0
+        structure = Structure(
+            atoms=[
+                Atom(element=str(site.specie), position=list(site.frac_coords))
+                for site in pmg_struct
+            ],
+            ibrav=0,
+            cell_parameters=[list(row) for row in pmg_struct.lattice.matrix],
+            formula=str(pmg_struct.composition.reduced_formula),
+            source=file_path
+        )
         
-        # System section
-        nat = len(struct["atoms"])
-        ntyp = len(set(atom["element"] for atom in struct["atoms"]))
+        return ResultEnvelope(
+            ok=True,
+            data={"structure": structure.model_dump()},
+            provenance={"tool": "qe.read_structure", "version": "1.0"}
+        )
+    except Exception as e:
+        # Single catch-all for any error
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Failed to read structure: {str(e)}"],
+            provenance={"tool": "qe.read_structure", "version": "1.0"}
+        )
+
+
+def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
+    """
+    Scan directory for QE pseudopotential files and create element mapping.
+    Select appropriate PP directory from plan.pp_paths based on task requirements.
+    
+    Args:
+        pp_directory: Directory path containing .upf/.UPF files
         
-        system = f"""&system
- ibrav = {struct["ibrav"]}
- A = {struct["A"]}
- C = {struct["C"]}
- nat = {nat}
- ntyp = {ntyp}
- ecutwfc = {ecutwfc}
-"""
+    Returns:
+        ResultEnvelope containing pp_map: Dict[element, filename]
+        Example: {"Mo": "Mo_ONCV_PBE-1.2.upf", "S": "S.pbe-n-rrkjus_psl.1.0.0.UPF"}
+    """
+    try:
+        pp_path = Path(pp_directory)
+        if not pp_path.exists():
+            raise FileNotFoundError(f"Directory {pp_directory} does not exist")
         
-        # Add DFT+D2 for layered materials
-        if "mos2" in structure.lower():
-            system += " vdw_corr = 'grimme-d2'\n"
+        # Find all .upf and .UPF files
+        pp_files = list(pp_path.glob("*.upf")) + list(pp_path.glob("*.UPF"))
         
-        system += "/"
+        # Create element → filename mapping
+        pp_map = {}
+        # Pattern matches element at start: Mo.upf, Mo_ONCV_PBE-1.2.upf, Mo.pbe-spn-rrkjus_psl.1.0.0.UPF
+        element_pattern = re.compile(r'^([A-Z][a-z]?)[\._\-]')
         
-        # Electrons section
-        electrons = """&electrons
- electron_maxstep = 300
- mixing_beta = 0.7d0
- conv_thr = 1.0e-8
- diagonalization = 'david'
-/"""
+        for pp_file in pp_files:
+            filename = pp_file.name
+            match = element_pattern.match(filename)
+            if match:
+                element = match.group(1)
+                # If multiple PPs for same element, prefer shorter names (simpler)
+                if element not in pp_map or len(filename) < len(pp_map[element]):
+                    pp_map[element] = filename
         
-        # Atomic species
-        species = set(atom["element"] for atom in struct["atoms"])
-        species_section = "\nATOMIC_SPECIES\n"
-        for element in sorted(species):
-            if element in self.PP_MAPPING:
-                pp_info = self.PP_MAPPING[element]
-                species_section += f"{element:<4} {pp_info['mass']:<10.3f} {pp_info['file']}\n"
-        
-        # Atomic positions
-        positions_section = "\nATOMIC_POSITIONS crystal\n"
-        for atom in struct["atoms"]:
-            elem = atom["element"]
-            x, y, z = atom["pos"]
-            positions_section += f"{elem:<4} {x:15.9f} {y:15.9f} {z:15.9f}\n"
-        
-        # K-points
-        kx, ky, kz = k_grid
-        kpoints_section = f"\nK_POINTS automatic\n{kx} {ky} {kz} 0 0 0\n"
-        
-        # Combine all sections
-        input_content = f"{control}\n{system}\n{electrons}\n{species_section}{positions_section}{kpoints_section}"
-        
-        return input_content
+        return ResultEnvelope(
+            ok=True,
+            data={"pp_map": pp_map},
+            provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+        )
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Failed to scan pseudopotentials: {str(e)}"],
+            provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+        )
+
 
 
 class QEOutputParser:
@@ -190,108 +205,146 @@ class QEOutputParser:
 
 def make_input(
     task: str,
-    structure: Union[str, Dict],
+    structure: Structure,
     params: Optional[Dict] = None,
+    pp_map: Optional[Dict[str, str]] = None,
     taskspace: str = "./"
 ) -> ResultEnvelope:
     """
-    Generate QE input files and manifest.
-    
-    Args:
-        task: Type of calculation ('scf', 'relax', 'nscf', 'bands')
-        structure: Structure identifier or custom structure dict
-        params: Calculation parameters (ecutwfc, k-grid, etc.)
-        taskspace: Task-specific directory path
-    
-    Returns:
-        ResultEnvelope with input file information
+    Generate QE input file for given task and structure.
+    Priority: user params > template (.ref/scf.in) > defaults.
     """
     try:
-        # Add workspace validation if taskspace is not default
-        if taskspace != "./":
-            from .core import validate_workspace_path
-            valid, error = validate_workspace_path(taskspace, "taskspace")
-            if not valid:
-                return ResultEnvelope(
-                    ok=False,
-                    errors=[error or "Taskspace validation failed"],
-                    provenance={"tool": "qe.make_input", "version": "1.0"}
-                )
-        generator = QEInputGenerator()
+        # Handle dict input from read_structure - convert to Structure object
+        if isinstance(structure, dict):
+            structure = Structure(**structure)
+        from pymatgen.io.pwscf import PWInput
+        from pymatgen.core import Structure as PymatgenStructure
+        import yaml
+        
         params = params or {}
         
-        # Set default parameters
-        defaults = {
-            "ecutwfc": 60.0,
-            "k_grid": (12, 12, 1),
-            "prefix": "pwscf",
-            "xc_functional": "pbe"
-        }
-        defaults.update(params)
+        # Load config to get default template path
+        config_path = Path("profiles/llm_config.yaml")
+        if not config_path.exists():
+            raise FileNotFoundError(f"Configuration file {config_path} does not exist")
         
-        if task == "scf":
-            if isinstance(structure, str):
-                input_content = generator.generate_scf_input(structure, **defaults)
-            else:
-                raise ValueError("Custom structure dict not implemented yet")
+        with open(config_path) as f:
+            config = yaml.safe_load(f)
+        default_inputs = config.get("default_qe_inputs", {})
+        template_path = default_inputs.get(task, ".ref/scf.in")
+        
+        # Convert our Structure to pymatgen Structure
+        if structure.ibrav == 0 and structure.cell_parameters:
+            # Use provided cell parameters for ibrav=0
+            pmg_struct = PymatgenStructure(
+                lattice=structure.cell_parameters,
+                species=[atom.element for atom in structure.atoms],
+                coords=[atom.position for atom in structure.atoms],
+                coords_are_cartesian=False
+            )
         else:
-            raise ValueError(f"Task '{task}' not implemented yet")
+            # For ibrav>0 or missing cell_parameters, we need lattice parameters
+            # This is a limitation - pymatgen requires lattice matrix
+            # For now, use cell_parameters if available, otherwise raise error
+            if not structure.cell_parameters:
+                raise ValueError(f"No cell_parameters provided for structure")
+            pmg_struct = PymatgenStructure(
+                lattice=structure.cell_parameters,
+                species=[atom.element for atom in structure.atoms],
+                coords=[atom.position for atom in structure.atoms],
+                coords_are_cartesian=False
+            )
         
-        # Determine output filename
-        prefix = defaults.get("prefix", "pwscf")
+        # Add pseudopotential properties to structure sites
+        for site in pmg_struct:
+            element = str(site.specie)
+            # Use pp_map if provided, otherwise default
+            if pp_map and element in pp_map:
+                site.properties["pseudo"] = pp_map[element]
+            else:
+                site.properties["pseudo"] = f"{element}.UPF"  # Default
+        
+        # Try to read default template file (priority 2: default file params)
+        if Path(template_path).exists():
+            try:
+                # Load template as base
+                pw_input = PWInput.from_file(template_path)
+                # Update structure from user input
+                pw_input.structure = pmg_struct
+                
+                # Update calculation type based on task
+                pw_input.sections['control']['calculation'] = task
+                
+                # Use chemical formula as default prefix
+                prefix = structure.formula or 'qe'
+                pw_input.sections['control']['prefix'] = prefix
+            except Exception:
+                # Template parsing failed (e.g., ibrav>0 templates), create from scratch
+                pw_input = None
+        else:
+            pw_input = None
+            
+        if pw_input is None:
+            # No template - use hardcoded defaults (priority 1: hardcoded params)
+            prefix = structure.formula or 'qe'
+            control = {'calculation': task, 'prefix': prefix}
+            system = {'ecutwfc': 60.0}
+            electrons = {}
+            k_grid = (12, 12, 1)
+            
+            pw_input = PWInput(
+                structure=pmg_struct,
+                control=control,
+                system=system,
+                electrons=electrons,
+                kpoints_grid=k_grid
+            )
+        
+        # Apply user parameters (priority 3: user params - highest priority)
+        if params:
+            # Update sections with user params
+            for section in ['control', 'system', 'electrons', 'ions', 'cell']:
+                if section in params:
+                    pw_input.sections[section].update(params[section])
+            
+            # Handle k_grid specially
+            if 'k_grid' in params:
+                pw_input.kpoints_grid = params['k_grid']
+            
+            # Single-level params go to system section
+            system_params = {k: v for k, v in params.items() 
+                            if k not in ['control', 'system', 'electrons', 
+                                       'ions', 'cell', 'k_grid', 'prefix']}
+            if system_params:
+                pw_input.sections['system'].update(system_params)
+            
+            # Allow prefix override if explicitly provided by user
+            if 'prefix' in params:
+                pw_input.sections['control']['prefix'] = params['prefix']
+        
+        # Write file
+        prefix = pw_input.sections.get('control', {}).get('prefix', 'qe')
         input_filename = f"{prefix}.in"
         input_path = Path(taskspace) / input_filename
         
-        # Create manifest
-        manifest = {
-            "task": task,
-            "structure": structure,
-            "parameters": defaults,
-            "input_file": input_filename,
-            "input_path": str(input_path),
-            "input_hash": hashlib.md5(input_content.encode()).hexdigest(),
-            "pseudopotentials": {}
-        }
-        
-        # Add PP information if structure is known
-        if isinstance(structure, str) and structure in QEInputGenerator.STRUCTURES:
-            struct = QEInputGenerator.STRUCTURES[structure]
-            species = set(atom["element"] for atom in struct["atoms"])
-            for element in species:
-                if element in QEInputGenerator.PP_MAPPING:
-                    manifest["pseudopotentials"][element] = QEInputGenerator.PP_MAPPING[element]
-        
-        # Create files
-        # Create inputs directory if needed
         input_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Write input file
-        with open(input_path, 'w') as f:
-            f.write(input_content)
-        
-        # Save manifest
-        manifest_path = Path(taskspace) / f"{prefix}_manifest.json"
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(manifest_path, 'w') as f:
-            json.dump(manifest, f, indent=2)
+        pw_input.write_file(str(input_path))
         
         return ResultEnvelope(
             ok=True,
             data={
-                "mode": "execute",
                 "input_file": input_filename,
-                "input_path": str(input_path),
-                "manifest_path": str(manifest_path),
-                "manifest": manifest
+                "input_path": str(input_path)
             },
-            provenance={"tool": "qe.make_input", "version": "1.0"}
+            provenance={"tool": "qe.make_input", "version": "2.0"}
         )
         
     except Exception as e:
         return ResultEnvelope(
             ok=False,
             errors=[f"Failed to generate QE input: {str(e)}"],
-            provenance={"tool": "qe.make_input", "version": "1.0"}
+            provenance={"tool": "qe.make_input", "version": "2.0"}
         )
 
 

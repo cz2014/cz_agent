@@ -150,6 +150,14 @@ Type your request or command below.
         current_phase = payload.get("current_phase", "")
         next_phase = payload.get("next_phase", "")
         summary = payload.get("summary", "")
+        ui_response = payload.get("ui_response", "")
+        
+        # Display the full plan/output first if available
+        if ui_response:
+            # Show the complete plan with questions
+            response_md = Markdown(ui_response)
+            self.console.print(Panel(response_md, title=f"Agent ({current_phase})", border_style="green"))
+            self.console.print()  # Add spacing
         
         # Display phase summary and options
         options_text = (

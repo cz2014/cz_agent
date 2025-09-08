@@ -73,13 +73,17 @@ class BaseNode:
         phase_key = f"{self.node_name}_phase"
         return prompts.get(phase_key, f"You are a helpful assistant in the {self.node_name.upper()} phase.")
     
-    def _handle_phase_transition(self, current_phase: str, next_phase: str, summary: str) -> dict:
+    def _handle_phase_transition(self, current_phase: str, next_phase: str, summary: str, 
+                                global_message_on_proceed=None, state=None, assistant_msg=None) -> dict:
         """Handle unified phase transition with user interaction via interrupt.
         
         Args:
             current_phase: Current phase name (PLAN/PREPARE/POSTRUN)
             next_phase: Default next phase if user presses Enter
             summary: Summary of what was accomplished in current phase
+            global_message_on_proceed: Message to add to global_messages when proceeding
+            state: Current state dict (for accessing ui_response)
+            assistant_msg: AI's response message to preserve in refinement
             
         Returns:
             State update dict with new phase based on user choice
@@ -93,6 +97,7 @@ class BaseNode:
             "current_phase": current_phase,
             "next_phase": next_phase,
             "summary": summary,
+            "ui_response": state.get("ui_response", "") if state else "",
             "options": {
                 "enter": f"Proceed to {next_phase}",
                 "text": f"Provide feedback and stay in {current_phase}",
@@ -104,21 +109,42 @@ class BaseNode:
         action = user_response.get("action", "proceed")
         
         if action == "proceed":
-            return {"phase": next_phase}
+            # Clear local messages when proceeding and optionally add to global
+            update = {
+                "phase": next_phase,
+                "local_messages": []
+            }
+            if global_message_on_proceed:
+                update["global_messages"] = [global_message_on_proceed]
+            return update
         elif action == "refine":
-            # Stay in current phase with feedback
+            # Stay in current phase with both AI response and feedback in local messages
             feedback = user_response.get("feedback", "")
+            messages = []
+            if assistant_msg:
+                messages.append(assistant_msg)
+            messages.append(HumanMessage(content=feedback))
             return {
                 "phase": current_phase,
                 "user_input": feedback,
-                "messages": [HumanMessage(content=feedback)]
+                "local_messages": messages
             }
         elif action == "return_to_plan":
-            return {"phase": "PLAN"}
+            # Save work to global before returning
+            update = {
+                "phase": "PLAN",
+                "local_messages": []
+            }
+            if global_message_on_proceed:
+                update["global_messages"] = [global_message_on_proceed]
+            return update
         elif action == "quit":
-            return {"phase": "END"}
+            # Save work to global before quitting
+            update = {"phase": "END"}
+            if global_message_on_proceed:
+                update["global_messages"] = [global_message_on_proceed]
+            return update
         else:
-            # Default: stay in current phase
             return {"phase": current_phase}
     
     def execute(self, state: AgentState) -> dict:
@@ -312,40 +338,62 @@ class PlanNode(BaseNode):
     def execute(self, state: AgentState) -> dict:
         """Execute planning phase with interrupt-based approval."""
         # Get conversation messages
-        messages = list(state.get("messages", []))
+        global_messages = list(state.get("global_messages", []))
+        local_messages = list(state.get("local_messages", []))
         
-        # Initialize plan_path
+        # Generate or refine plan with combined messages
+        plan_analysis = self._generate_or_refine_plan(global_messages + local_messages)
+        
+        # Extract plan dict and add metadata
+        plan = plan_analysis.plan.model_dump()
+        plan["workspace"] = state["workspace"]
+        plan["timestamp"] = datetime.datetime.now().isoformat()
+        
+        # Save plan to file
         plan_path = Path(state["workspace"]) / "plan.json"
-        
-        # Generate plan
-        plan = self._generate_or_refine_plan(state, messages)
-        
-        # Save plan to file for user review
         with open(plan_path, 'w') as f:
             json.dump(plan, f, indent=2)
         
-        # Plan generated - use unified phase transition
+        # Format UI response with questions if any
+        ui_response = self._format_plan_with_questions(plan_analysis)
+        
+        # Create summary for local tracking
         plan_summary = f"Generated workflow plan with {len(plan.get('topology', {}).get('tasks', []))} tasks"
         
-        # Get base state update
+        # Create AI's response message (but don't add to base_update to avoid overwrite)
+        assistant_msg = AIMessage(content=f"{plan_summary}. Analysis: {plan_analysis.analysis}")
+        
+        # Build state update WITHOUT local_messages
         base_update = {
             "plan": plan,
-            "messages": messages + [AIMessage(content=plan_summary)],
             "artifacts": [str(plan_path)],
-            "ui_response": plan_summary
+            "ui_response": ui_response
         }
         
-        # Handle phase transition via unified method
+        # Prepare message for global when transitioning
+        global_message_on_proceed = AIMessage(
+            content=f"{plan_summary}. Plan approved: {plan_analysis.analysis}"
+        )
+        
+        # Handle phase transition with unified pattern
         transition_update = self._handle_phase_transition(
             current_phase="PLAN",
             next_phase="PREPARE",
-            summary=plan_summary
+            summary=plan_summary,
+            global_message_on_proceed=global_message_on_proceed,
+            state=state,
+            assistant_msg=assistant_msg
         )
         
-        return {**base_update, **transition_update}
+        # If transition_update doesn't have local_messages (no interrupt case), add assistant_msg
+        result = {**base_update, **transition_update}
+        if "local_messages" not in result and assistant_msg:
+            result["local_messages"] = [assistant_msg]
+        return result
     
-    def _generate_or_refine_plan(self, state: AgentState, messages: List) -> dict:
-        """Generate initial plan or refine existing plan based on messages."""
+    def _generate_or_refine_plan(self, messages: List) -> PlanAnalysis:
+        """Generate initial plan or refine existing plan based on messages.
+        Returns full PlanAnalysis object to preserve questions."""
         try:
             if self.llm is None:
                 raise RuntimeError("LLM not available for plan generation")
@@ -361,18 +409,33 @@ class PlanNode(BaseNode):
                 context_info="(phase=PLAN)"
             )
             
-            # Convert to dict format for state storage
-            plan = plan_analysis.plan.model_dump()
-            plan["workspace"] = state["workspace"]
-            plan["timestamp"] = datetime.datetime.now().isoformat()
-            
-            return plan
+            return plan_analysis
             
         except Exception as e:
             # Helper method already logged the exception details
             raise RuntimeError(f"LLM plan generation failed") from e
     
-    
+    def _format_plan_with_questions(self, plan_analysis: PlanAnalysis) -> str:
+        """Format plan summary with any clarifying questions."""
+        lines = []
+        
+        # Show analysis
+        lines.append(f"**Analysis:** {plan_analysis.analysis}\n")
+        
+        # Show plan highlights
+        plan = plan_analysis.plan
+        lines.append(f"**Workflow:** {', '.join([t.id for t in plan.topology.tasks])}")
+        lines.append(f"**Material:** {plan.materials.name}")
+        lines.append(f"**Confidence:** {plan_analysis.confidence:.0%}\n")
+        
+        # Show questions if any
+        if plan_analysis.questions:
+            lines.append("📝 **Clarifying Questions:**")
+            for i, q in enumerate(plan_analysis.questions, 1):
+                lines.append(f"  {i}. {q}")
+            lines.append("\n💡 *Consider these questions when providing feedback*")
+        
+        return "\n".join(lines)
     
     
     
@@ -399,12 +462,12 @@ class PrepareNode(BaseNode):
             response_text = "No approved plan found. Please go back to planning phase."
             return {
                 "phase": "PREPARE",
-                "messages": [AIMessage(content=response_text)],
+                "global_messages": [AIMessage(content=response_text)],
                 "ui_response": response_text
             }
         
         # Create conversation starter
-        messages = state.get("messages", [])
+        messages = state.get("global_messages", [])
         system_msg = SystemMessage(content=self._get_system_prompt())
         plan_msg = HumanMessage(
             content=f"Execute this plan: {plan.get('description', 'Generate QE inputs and SLURM script')}"
@@ -423,7 +486,7 @@ class PrepareNode(BaseNode):
             
             # Get base state update
             base_update = {
-                "messages": [AIMessage(content=prepare_summary)],
+                "global_messages": [AIMessage(content=prepare_summary)],
                 "artifacts": all_artifacts,
                 "ui_response": prepare_summary
             }
@@ -442,7 +505,8 @@ class PrepareNode(BaseNode):
             transition_update = self._handle_phase_transition(
                 current_phase="PREPARE",
                 next_phase="POSTRUN",
-                summary=f"{prepare_summary}. Submit jobs with: sbatch {script_path}"
+                summary=f"{prepare_summary}. Submit jobs with: sbatch {script_path}",
+                state=state
             )
             
             return {**base_update, **transition_update}
@@ -479,12 +543,12 @@ class PostrunNode(BaseNode):
             response_text = "Workspace not found. Please run calculations first."
             return {
                 "phase": "POSTRUN",
-                "messages": [AIMessage(content=response_text)],
+                "global_messages": [AIMessage(content=response_text)],
                 "ui_response": response_text
             }
         
         # Create conversation starter
-        messages = state.get("messages", [])
+        messages = state.get("global_messages", [])
         system_msg = SystemMessage(content=self._get_system_prompt())
         analysis_msg = HumanMessage(
             content=f"Analyze the calculation results in workspace: {state['workspace']}"
@@ -503,7 +567,7 @@ class PostrunNode(BaseNode):
             
             # Get base state update
             base_update = {
-                "messages": [AIMessage(content=postrun_summary)],
+                "global_messages": [AIMessage(content=postrun_summary)],
                 "artifacts": all_artifacts,
                 "ui_response": "Analysis complete!"
             }
@@ -512,7 +576,8 @@ class PostrunNode(BaseNode):
             transition_update = self._handle_phase_transition(
                 current_phase="POSTRUN",
                 next_phase="ARCHIVE",
-                summary=postrun_summary
+                summary=postrun_summary,
+                state=state
             )
             
             return {**base_update, **transition_update}
@@ -539,7 +604,7 @@ class ArchiveNode(BaseNode):
     def execute(self, state: AgentState) -> dict:
         """Execute archive/cleanup phase using LLM-driven report generation."""
         # Create conversation starter
-        messages = state.get("messages", [])
+        messages = state.get("global_messages", [])
         system_msg = SystemMessage(content=self._get_system_prompt())
         report_msg = HumanMessage(
             content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
@@ -558,7 +623,7 @@ class ArchiveNode(BaseNode):
             # Build final response with clean summary
             return {
                 "phase": "ARCHIVE",
-                "messages": [AIMessage(content="Archived calculation results and cleaned workspace")],  # Summary for global state
+                "global_messages": [AIMessage(content="Archived calculation results and cleaned workspace")],  # Summary for global state
                 "artifacts": all_artifacts,  # Reducer handles deduplication
                 "ui_response": "Session archived with comprehensive report!"  # User-facing response for CLI
             }

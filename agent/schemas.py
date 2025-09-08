@@ -39,8 +39,28 @@ class Resources(BaseModel):
 
 class Materials(BaseModel):
     """Material specification for calculations."""
-    name: str = Field(description="Material name (e.g. 'silicon', 'mos2_monolayer')")
-    structure: str = Field(description="Structure file name (e.g. 'Si.cif', 'MoS2.vasp')")
+    name: str = Field(description="Material name (e.g. 'silicon', 'MoS2')")
+    structure_from: Literal["materials_project", "from_file", "fallback"] = Field(
+        description="Source of structure data: 'materials_project' (download from MP), 'from_file' (read local file), 'fallback' (let LLM decide)"
+    )
+    structure_path: Optional[str] = Field(
+        default=None,
+        description="Path to structure file when structure_from='from_file' (e.g., 'structures/MoS2.cif')"
+    )
+    material_id: Optional[str] = Field(
+        default=None,
+        description="Materials Project ID when structure_from='materials_project' (e.g., 'mp-1018809')"
+    )
+    structure_name: Optional[str] = Field(
+        default=None,
+        description="Builtin structure name when structure_from='fallback' (e.g., 'mos2_monolayer')"
+    )
+
+
+class PPPath(BaseModel):
+    """Pseudopotential directory specification."""
+    path: str = Field(description="Path to directory containing pseudopotential files")
+    description: str = Field(description="Brief description (e.g., 'soc', 'pbe', 'oncv')")
 
 
 class WorkflowPlan(BaseModel):
@@ -53,6 +73,10 @@ class WorkflowPlan(BaseModel):
         description="HPC resource requirements"
     )
     materials: Materials = Field(description="Material and structure specifications")
+    pp_paths: Optional[List[PPPath]] = Field(
+        default=None,
+        description="List of pseudopotential directories with descriptions"
+    )
     directives: str = Field(
         description="Compact Free-text instructions for calculations (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
     )

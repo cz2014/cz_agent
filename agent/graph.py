@@ -258,7 +258,7 @@ class AgentGraph:
         elif phase == "END":
             return "end"
         else:
-            return "plan"  # Stay in PLAN for refinement
+            return "stay"  # Stay in PLAN for refinement
     
     def _route_from_prepare(self, state: AgentState) -> str:
         """Route from PREPARE phase based on state phase."""
@@ -273,7 +273,7 @@ class AgentGraph:
         elif phase == "END":
             return "end"
         else:
-            return "prepare"  # Stay in PREPARE for refinement
+            return "stay"  # Stay in PREPARE for refinement
     
     def _route_from_postrun(self, state: AgentState) -> str:
         """Route from POSTRUN phase based on state phase."""
@@ -288,7 +288,7 @@ class AgentGraph:
         elif phase == "END":
             return "end"
         else:
-            return "postrun"  # Stay in POSTRUN for refinement
+            return "stay"  # Stay in POSTRUN for refinement
     
     def _route_from_archive(self, state: AgentState) -> str:
         """Route from ARCHIVE phase based on state phase."""
@@ -327,6 +327,9 @@ class AgentGraph:
         
         # Setup session callback handler for LLM I/O logging if not already set
         if self.session_callback_handler is None:
+            # Clear existing log file for new session
+            if log_path.exists():
+                log_path.write_text("")  # Truncate the file
             self.session_callback_handler = SessionFileCallbackHandler(log_path)
         
         # Configure logging to always include file handler for other events
@@ -373,10 +376,10 @@ class AgentGraph:
             # Update state with user input and add proper message
             state["user_input"] = user_input
             
-            # Use reducer-friendly state update for messages
+            # Use reducer-friendly state update for global_messages
             updated_state = {
                 **state,
-                "messages": [HumanMessage(content=user_input)]  # Reducer will merge
+                "global_messages": [HumanMessage(content=user_input)]  # Reducer will merge
             }
             
             # Create execution config with callbacks if we have a callback handler
@@ -417,6 +420,9 @@ class AgentGraph:
         """Resume graph execution from an interrupt with provided data."""
         try:
             config = {"configurable": {"thread_id": session_id}}
+            # Add callbacks if we have a callback handler
+            if self.session_callback_handler is not None:
+                config["callbacks"] = [self.session_callback_handler]
             from langgraph.types import Command
             
             # Resume with the provided data
