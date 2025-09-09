@@ -61,7 +61,7 @@ async def test_cli_plan_phase_only(temp_workspace):
     print("-" * 40)
     
     # user_message = "I want to carry out a scf calculation for MoS2 monolayer (the structure file is './MoS2.cif', use PPs in ./)"
-    user_message = "I want to carry out a scf calculation for MoS2 monolayer, use the structure file I provide"
+    user_message = "I want to carry out a scf calculation for MoS2 monolayer, use PPs in ./, use the structure file I provide"
     print(f"Simulating user input: '{user_message}'")
     print("Providing feedback if prompted, then quit")
     

@@ -176,12 +176,11 @@ class BaseNode:
             logger.exception(f"{phase_header} Structured LLM invocation failed {context_info}")
             raise
     
-    def _execute_tool_loop(self, conversation_starter, summary_template="Completed {count} operations"):
+    def _execute_tool_loop(self, conversation_starter):
         """Execute model-tools loop until no more tool calls are needed.
         
         Args:
             conversation_starter: List of messages to start conversation
-            summary_template: Template for final summary message
         """
         try:
             # Use unified max_iterations from config
