@@ -52,7 +52,7 @@ Key features:
 project-root/
 ├── agent/           # LangGraph-powered single agent with 4-phase lifecycle
 │   ├── graph.py     # LangGraph state machine definition and phase-based routing
-│   ├── nodes.py     # Graph nodes for each phase (return dict updates), unified _handle_phase_transition() method
+│   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
@@ -132,7 +132,7 @@ The system implements a **two-tier message management system** to prevent token 
 - Prevents conversation history pollution from internal tool communications
 
 **Node Message Management (agent/nodes.py):**
-- **PLAN Phase**: Uses unified phase transition with plan summary
+- **PLAN Phase**: Handles structured plan generation with interrupt-based refinement
 - **PREPARE Phase**: Returns `[AIMessage(content=f"Generated {len(all_artifacts)} files for QE calculations")]`
 - **POSTRUN Phase**: Returns `[AIMessage(content=f"Analyzed {len(all_artifacts)} results and generated visualizations")]`  
 - **ARCHIVE Phase**: Returns `[AIMessage(content="Archived calculation results and cleaned workspace")]`
@@ -142,6 +142,29 @@ The system implements a **two-tier message management system** to prevent token 
 - **Clean UI**: Users see high-level summaries, not verbose tool interactions
 - **Scalable**: System can handle long sessions without exponential token growth
 - **Interrupt-safe**: Message management works correctly with LangGraph's native interrupts
+
+## Compute/Gate Routing Pattern
+
+The system implements a **compute/gate pattern** to efficiently handle LangGraph's interrupt/resume cycles:
+
+**Compute Nodes (BaseNode subclasses):**
+- **PlanNode, PrepareNode, PostrunNode, ArchiveNode**: Perform heavy computational work
+- Execute LLM calls, tool invocations, and complex logic
+- Store pending updates before interrupts (pending_global_message, pending_assistant_msg)
+- Each phase has its own compute node with phase-specific tools and prompts
+
+**Gate Node (Single parameterized instance):**
+- **Universal control flow**: Single GateNode instance handles all phase transitions
+- Pure function with no LLM or tool dependencies - lightweight for replay
+- Dynamically determines current phase from state and routes accordingly
+- Processes pending updates from compute nodes after resume
+- Routes to next phase using PHASE_TRANSITIONS dictionary: PLAN→PREPARE→POSTRUN→ARCHIVE
+
+**Benefits:**
+- **Efficient replay**: Only lightweight gate replays on resume, not heavy compute work
+- **Clean separation**: Compute nodes can't interrupt, gates can't do heavy work
+- **Simplified architecture**: Single gate instance instead of multiple gate classes
+- **Predictable flow**: Phase transitions are explicit and centralized
 
 ### Streamlined Logging System
 
