@@ -58,6 +58,10 @@ class AgentState(TypedDict):
     
     # Local conversation for current phase
     local_messages: Annotated[Sequence[BaseMessage], add_messages]
+    
+    # Pending data for gate nodes to pass between compute and interrupt
+    pending_global_message: Optional[str]
+    pending_assistant_msg: Optional[BaseMessage]
 
 
 
@@ -74,7 +78,9 @@ def create_initial_state(
         plan=None,
         workspace=workspace,
         user_input=None,
-        ui_response=None
+        ui_response=None,
+        pending_global_message=None,
+        pending_assistant_msg=None
     )
 
 

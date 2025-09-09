@@ -11,7 +11,11 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.outputs import LLMResult
 
 from .state import AgentState
-from .nodes import PlanNode, PrepareNode, PostrunNode, ArchiveNode
+from .nodes import (
+    PlanNode, PrepareNode, 
+    PostrunNode, ArchiveNode,
+    GateNode  # Single universal gate class
+)
 from .llm_factory import get_llm, load_config
 
 
@@ -162,12 +166,14 @@ class AgentGraph:
         # Initialize session callback handler 
         self.session_callback_handler = None
         
-        # Initialize all nodes with shared LLM and config
-        # Nodes are now lightweight - no I/O or side effects
+        # Initialize nodes
         self.plan_node = PlanNode(llm=self.llm, config=self.config)
         self.prepare_node = PrepareNode(llm=self.llm, config=self.config)
         self.postrun_node = PostrunNode(llm=self.llm, config=self.config)
         self.archive_node = ArchiveNode(llm=self.llm, config=self.config)
+        
+        # Initialize single universal gate node
+        self.gate_node = GateNode()
         
         # Build the graph
         self.graph = self._build_graph()
@@ -188,118 +194,128 @@ class AgentGraph:
         # Create the graph
         workflow = StateGraph(AgentState)
         
-        # Add nodes
-        workflow.add_node("plan", self.plan_node.execute)
-        workflow.add_node("prepare", self.prepare_node.execute)
-        workflow.add_node("postrun", self.postrun_node.execute)
-        workflow.add_node("archive", self.archive_node.execute)
+        # Add all compute/gate node pairs
+        workflow.add_node("plan_compute", self.plan_node.execute)
+        workflow.add_node("plan_gate", self.gate_node.execute)
         
-        # Define entry point
-        workflow.set_entry_point("plan")
+        workflow.add_node("prepare_compute", self.prepare_node.execute)
+        workflow.add_node("prepare_gate", self.gate_node.execute)
         
-        # Add conditional edges based on user intent and state
+        workflow.add_node("postrun_compute", self.postrun_node.execute)
+        workflow.add_node("postrun_gate", self.gate_node.execute)
+        
+        workflow.add_node("archive_compute", self.archive_node.execute)
+        workflow.add_node("archive_gate", self.gate_node.execute)
+        
+        # Define entry point - start with plan compute
+        workflow.set_entry_point("plan_compute")
+        
+        # Add unconditional edges (compute always goes to gate)
+        workflow.add_edge("plan_compute", "plan_gate")
+        workflow.add_edge("prepare_compute", "prepare_gate")
+        workflow.add_edge("postrun_compute", "postrun_gate")
+        workflow.add_edge("archive_compute", "archive_gate")
+        
+        # Conditional edges from plan_gate
         workflow.add_conditional_edges(
-            "plan",
-            self._route_from_plan,
+            "plan_gate",
+            self._route_from_plan_gate,
             {
-                "prepare": "prepare",
-                "postrun": "postrun",
-                "archive": "archive",
-                "stay": "plan",
-                "end": END
+                "plan_compute": "plan_compute",      # Refine
+                "prepare_compute": "prepare_compute", # Proceed  
+                "end": END                            # Quit
             }
         )
         
+        # Conditional edges from prepare_gate
         workflow.add_conditional_edges(
-            "prepare",
-            self._route_from_prepare,
+            "prepare_gate",
+            self._route_from_prepare_gate,
             {
-                "postrun": "postrun",
-                "plan": "plan",
-                "archive": "archive",
-                "stay": "prepare",
-                "end": END
+                "prepare_compute": "prepare_compute",   # Refine
+                "postrun_compute": "postrun_compute",   # Proceed
+                "plan_compute": "plan_compute",         # Return to plan
+                "end": END                              # Quit
             }
         )
         
+        # Conditional edges from postrun_gate
         workflow.add_conditional_edges(
-            "postrun",
-            self._route_from_postrun,
+            "postrun_gate",
+            self._route_from_postrun_gate,
             {
-                "plan": "plan",
-                "prepare": "prepare",
-                "archive": "archive",
-                "stay": "postrun",
-                "end": END
+                "postrun_compute": "postrun_compute",   # Refine
+                "archive_compute": "archive_compute",   # Proceed
+                "plan_compute": "plan_compute",         # Return to plan
+                "end": END                              # Quit
             }
         )
         
+        # Conditional edges from archive_gate
         workflow.add_conditional_edges(
-            "archive",
-            self._route_from_archive,
+            "archive_gate",
+            self._route_from_archive_gate,
             {
-                "plan": "plan",
-                "end": END
+                "archive_compute": "archive_compute",   # Refine (rare)
+                "plan_compute": "plan_compute",         # Return to plan
+                "end": END                              # Complete
             }
         )
         
         return workflow
     
-    def _route_from_plan(self, state: AgentState) -> str:
-        """Route from PLAN phase based on state phase."""
+    def _route_from_plan_gate(self, state: AgentState) -> str:
+        """Route from plan gate based on phase."""
         phase = state.get("phase", "PLAN")
         
         if phase == "PREPARE":
-            return "prepare"
-        elif phase == "ARCHIVE":
-            return "archive"
-        elif phase == "POSTRUN":
-            return "postrun"
+            return "prepare_compute"
         elif phase == "END":
             return "end"
         else:
-            return "stay"  # Stay in PLAN for refinement
+            # phase == "PLAN" means refine
+            return "plan_compute"
     
-    def _route_from_prepare(self, state: AgentState) -> str:
-        """Route from PREPARE phase based on state phase."""
+    def _route_from_prepare_gate(self, state: AgentState) -> str:
+        """Route from prepare gate based on phase."""
         phase = state.get("phase", "PREPARE")
         
         if phase == "POSTRUN":
-            return "postrun"
+            return "postrun_compute"
         elif phase == "PLAN":
-            return "plan"
-        elif phase == "ARCHIVE":
-            return "archive"
+            return "plan_compute"
         elif phase == "END":
             return "end"
         else:
-            return "stay"  # Stay in PREPARE for refinement
+            # phase == "PREPARE" means refine
+            return "prepare_compute"
     
-    def _route_from_postrun(self, state: AgentState) -> str:
-        """Route from POSTRUN phase based on state phase."""
+    def _route_from_postrun_gate(self, state: AgentState) -> str:
+        """Route from postrun gate based on phase."""
         phase = state.get("phase", "POSTRUN")
         
         if phase == "ARCHIVE":
-            return "archive"
+            return "archive_compute"
         elif phase == "PLAN":
-            return "plan"
-        elif phase == "PREPARE":
-            return "prepare"
+            return "plan_compute"
         elif phase == "END":
             return "end"
         else:
-            return "stay"  # Stay in POSTRUN for refinement
+            # phase == "POSTRUN" means refine
+            return "postrun_compute"
     
-    def _route_from_archive(self, state: AgentState) -> str:
-        """Route from ARCHIVE phase based on state phase."""
+    def _route_from_archive_gate(self, state: AgentState) -> str:
+        """Route from archive gate based on phase."""
         phase = state.get("phase", "ARCHIVE")
         
         if phase == "PLAN":
-            return "plan"
+            return "plan_compute"
         elif phase == "END":
             return "end"
         else:
-            return "end"  # Default: end after archive
+            # phase == "ARCHIVE" means refine (rare)
+            return "archive_compute"
+    
     
     async def process_user_input(
         self,
@@ -376,10 +392,10 @@ class AgentGraph:
             # Update state with user input and add proper message
             state["user_input"] = user_input
             
-            # Use reducer-friendly state update for global_messages
+            # Use reducer-friendly state update for local_messages
             updated_state = {
                 **state,
-                "global_messages": [HumanMessage(content=user_input)]  # Reducer will merge
+                "local_messages": [HumanMessage(content=user_input)]  # Initial input goes to local
             }
             
             # Create execution config with callbacks if we have a callback handler
