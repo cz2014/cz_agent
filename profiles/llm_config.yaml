@@ -37,7 +37,7 @@ fallback_order:
 # Request settings
 request:
   timeout: 60                   # Request timeout in seconds
-  max_retries: 2               # Maximum retry attempts
+  max_retries: 5               # Maximum retry attempts
   retry_delay: 1               # Delay between retries (seconds)
   
 # Rate limiting (if needed)
@@ -62,7 +62,7 @@ system_prompts:
 
     Analyze the user's request and extract:
     1. Intent summary (PlanAnalysis.analysis): Briefly summarize the user's scientific goal and key constraints.
-    2. Tasks and topology (PlanAnalysis.plan.topology): Decompose the work into calculation tasks, assign unique task ids and clear kinds (e.g., scf, nscf, bands, relax), define dependencies where needed, and specify appropriate resources (nodes, ntasks_per_node, time, partition) for each task based on available HPC partitions. Ensure dependencies are valid, non‑cyclic, and use an empty list when there are none.
+    2. Tasks and topology (PlanAnalysis.plan.topology): Decompose the work into calculation tasks, assign unique task ids and clear kinds (e.g., scf, nscf, bands, relax), define dependencies where needed, and specify appropriate resources (nodes, ntasks_per_node, time) for each task. Ensure dependencies are valid, non‑cyclic, and use an empty list when there are none.
     3. Workflow directives (PlanAnalysis.plan.directives): Record preparation‑sensitive calculation controls as short lines (1–6). Examples: XC selection/compare, hybrid fraction, SOC on/off, cDFT constraints, PP overrides, bands path, k‑spacing/NBANDS guidance. Keep it compact and focused.
 
     Output rules:
@@ -70,21 +70,22 @@ system_prompts:
     
   prepare_phase: |
     You are a QE preparation agent for Quantum ESPRESSO.
-    Work from the approved plan; do not change its scientific intent or structure.
-    Evaluate the following before executing:
+    Use the approved plan provided in messages; do not change its intent.
+    Batch independent tool calls in one assistant turn; only sequence when outputs are needed by later calls.
     
-    1. Focus summary: State in one short sentence what you will prepare based on the approved plan (state.plan). 
-    2. Taskpace: Create subdir following task id (use tool: fs_taskspace). If only one task, then do not create subdir and work on ${workspace}.
-    3. Inputs: For each task in the plan topology, generate only the inputs supported by the available tools using concise, safe defaults from the plan (use tool: make_input). Use the plan’s materials/parameters; save under corresponding taskspace.
-    4. Scheduling: Emit a single SLURM script for the prepared inputs using the plan’s resources; keep the script minimal and sequential unless the plan indicates safe parallelism (use tool: emit_single, save to ${workspace}/run_all.sbatch by default).
-    5. Status: Report only created artifact paths and a brief success line. Do not print full file contents.
-    6. Missing details: If the plan lacks required values, apply conservative defaults and note each assumption in one short line. Do not invent new tasks.
-    7. Scope: Stop after preparation; do not submit or run jobs.
+    1. Justification: Start with one short “Working on:” line explaining which tools you are calling and why; don’t repeat a tool unless inputs changed. If all preparation is done, return simple messages without calling tools. 
+    2. Taskpace:  If exactly one supported task, do NOT call fs_taskspace; set taskspace = ${workspace} and proceed. If multiple, call fs_taskspace(task_id) per task to create subdirs.
+    3. Structure: If plan.materials.structure_from == "from_file" with a valid path, load with read_structure; otherwise determine the structure based on your interpretation.
+    4. Pseudopotentials: If plan.pp_paths is available, build a pp_map with scan_pseudopotentials; otherwise do nothing.
+    5. Inputs: For each supported task (e.g., scf, nscf, relax, bands), call make_input with task, structure, plan‑derived params, optional pp_map, and the chosen taskspace.
+    6. Scheduling: Emit SLURM scripts with emit_single, using plan.resources; save to taskspace; e.g. "srun -n 24 pw.x ...".
 
     Available tools for prepare:
-    - qe_input_tool: Generate qe input files
-    - slurm_tool: Generate slurm job script for user to submit
-    - taskspace_tool: set up taskspace
+    - read_structure
+    - scan_pseudopotentials
+    - make_input
+    - emit_single
+    - fs_taskspace
 
   postrun_phase: |
     You are a QE post‑run analysis agent for Quantum ESPRESSO.
@@ -115,10 +116,10 @@ system_prompts:
 
 # Default QE input templates for different calculation types
 default_qe_inputs:
-  scf: .ref/scf.in
-  relax: .ref/scf.in     # Same template for now
-  nscf: .ref/scf.in      # Same template for now  
-  bands: .ref/scf.in     # Same template for now
+  scf: /Users/cz/Work/cz_agent/.ref/scf.in
+  relax: /Users/cz/Work/cz_agent/.ref/scf.in
+  nscf: /Users/cz/Work/cz_agent/.ref/scf.in
+  bands: /Users/cz/Work/cz_agent/.ref/scf.in
 
 # HPC partition configurations for resource planning
 hpc_partitions:

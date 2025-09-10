@@ -2,6 +2,7 @@
 Quantum ESPRESSO input generation and output parsing tools.
 """
 import re
+import numpy as np
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Tuple
 from pydantic import BaseModel, Field
@@ -27,10 +28,11 @@ class Structure(BaseModel):
     # Lattice specification
     ibrav: int = Field(default=0, description="Bravais lattice index (0 for general lattice)")
     
-    # For ibrav=0: provide cell_parameters (3x3 matrix of lattice vectors)
-    cell_parameters: Optional[List[List[float]]] = Field(
+    # For ibrav=0: provide cell_parameters (flattened 3x3 matrix of lattice vectors)
+    # Using flat list to avoid nested list schema issues with Gemini
+    cell_parameters: Optional[List[float]] = Field(
         default=None,
-        description="3x3 matrix of lattice vectors in Angstrom (for ibrav=0)"
+        description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values: a1x,a1y,a1z,a2x,a2y,a2z,a3x,a3y,a3z)"
     )
     
     # For ibrav>0: provide lattice parameters
@@ -51,32 +53,51 @@ def read_structure(file_path: str) -> ResultEnvelope:
     Read crystal structure from file using pymatgen.
     
     Args:
-        file_path: Path to structure file
+        file_path: Path to structure file (absolute or relative to workspace)
         
     Returns:
         ResultEnvelope containing Structure model
     """
     try:
         from pymatgen.core import Structure as PymatgenStructure
+        from .core import resolve_path
         
-        # Use built-in from_file - handles all formats automatically
-        pmg_struct = PymatgenStructure.from_file(file_path)
+        # Resolve path
+        resolved_path = resolve_path(file_path)
+        
+        # Check existence
+        if not resolved_path.exists():
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Structure file not found: {file_path} (resolved to: {resolved_path})"],
+                provenance={"tool": "qe.read_structure", "version": "1.0"}
+            )
+        
+        # Read structure
+        pmg_struct = PymatgenStructure.from_file(str(resolved_path))
         
         # Convert to our Structure model with ibrav=0
+        # Flatten cell parameters for Gemini compatibility
+        lattice_matrix = pmg_struct.lattice.matrix
+        flattened_cell = [float(val) for row in lattice_matrix for val in row]
+        
         structure = Structure(
             atoms=[
                 Atom(element=str(site.specie), position=list(site.frac_coords))
                 for site in pmg_struct
             ],
             ibrav=0,
-            cell_parameters=[list(row) for row in pmg_struct.lattice.matrix],
+            cell_parameters=flattened_cell,
             formula=str(pmg_struct.composition.reduced_formula),
             source=file_path
         )
         
         return ResultEnvelope(
             ok=True,
-            data={"structure": structure.model_dump()},
+            data={
+                "structure": structure.model_dump(),
+                "summary": f"Read structure from {Path(file_path).name}"
+            },
             provenance={"tool": "qe.read_structure", "version": "1.0"}
         )
     except Exception as e:
@@ -101,9 +122,11 @@ def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
         Example: {"Mo": "Mo_ONCV_PBE-1.2.upf", "S": "S.pbe-n-rrkjus_psl.1.0.0.UPF"}
     """
     try:
-        pp_path = Path(pp_directory)
+        from .core import resolve_path
+        
+        pp_path = resolve_path(pp_directory)
         if not pp_path.exists():
-            raise FileNotFoundError(f"Directory {pp_directory} does not exist")
+            raise FileNotFoundError(f"Directory {pp_directory} does not exist (resolved to: {pp_path})")
         
         # Find all .upf and .UPF files
         pp_files = list(pp_path.glob("*.upf")) + list(pp_path.glob("*.UPF"))
@@ -122,9 +145,21 @@ def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
                 if element not in pp_map or len(filename) < len(pp_map[element]):
                     pp_map[element] = filename
         
+        # Check if any pseudopotentials were found
+        if not pp_map:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"No pseudopotential files found in directory: {pp_directory}"],
+                warnings=["Ensure directory contains .upf or .UPF files with element prefixes (e.g., Mo.upf, S_ONCV.UPF)"],
+                provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+            )
+        
         return ResultEnvelope(
             ok=True,
-            data={"pp_map": pp_map},
+            data={
+                "pp_map": pp_map,
+                "summary": f"Found {len(pp_map)} pseudopotentials"
+            },
             provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
         )
     except Exception as e:
@@ -206,8 +241,8 @@ class QEOutputParser:
 def make_input(
     task: str,
     structure: Structure,
-    params: Optional[Dict] = None,
-    pp_map: Optional[Dict[str, str]] = None,
+    params: Optional[Union[Dict, str]] = None,
+    pp_map: Optional[Union[Dict[str, str], str]] = None,
     taskspace: str = "./"
 ) -> ResultEnvelope:
     """
@@ -215,14 +250,26 @@ def make_input(
     Priority: user params > template (.ref/scf.in) > defaults.
     """
     try:
-        # Handle dict input from read_structure - convert to Structure object
-        if isinstance(structure, dict):
-            structure = Structure(**structure)
         from pymatgen.io.pwscf import PWInput
         from pymatgen.core import Structure as PymatgenStructure
+        from .core import resolve_path, ensure_dict
         import yaml
         
-        params = params or {}
+        # Handle string representations of dict parameters
+        try:
+            # Handle structure - convert from dict if needed
+            if isinstance(structure, dict):
+                structure = Structure(**structure)
+            
+            # Handle params and pp_map that might be strings
+            params = ensure_dict(params, "params") if params else {}
+            pp_map = ensure_dict(pp_map, "pp_map") if pp_map else None
+        except (ValueError, SyntaxError) as e:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Failed to parse parameters: {str(e)}"],
+                provenance={"tool": "qe.make_input", "version": "2.0"}
+            )
         
         # Load config to get default template path
         config_path = Path("profiles/llm_config.yaml")
@@ -237,8 +284,12 @@ def make_input(
         # Convert our Structure to pymatgen Structure
         if structure.ibrav == 0 and structure.cell_parameters:
             # Use provided cell parameters for ibrav=0
+            # Reshape flattened cell parameters back to 3x3 matrix
+            if len(structure.cell_parameters) != 9:
+                raise ValueError(f"cell_parameters must have exactly 9 values, got {len(structure.cell_parameters)}")
+            lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
             pmg_struct = PymatgenStructure(
-                lattice=structure.cell_parameters,
+                lattice=lattice_matrix,
                 species=[atom.element for atom in structure.atoms],
                 coords=[atom.position for atom in structure.atoms],
                 coords_are_cartesian=False
@@ -249,8 +300,10 @@ def make_input(
             # For now, use cell_parameters if available, otherwise raise error
             if not structure.cell_parameters:
                 raise ValueError(f"No cell_parameters provided for structure")
+            # Reshape flattened cell parameters
+            lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
             pmg_struct = PymatgenStructure(
-                lattice=structure.cell_parameters,
+                lattice=lattice_matrix,
                 species=[atom.element for atom in structure.atoms],
                 coords=[atom.position for atom in structure.atoms],
                 coords_are_cartesian=False
@@ -326,7 +379,8 @@ def make_input(
         # Write file
         prefix = pw_input.sections.get('control', {}).get('prefix', 'qe')
         input_filename = f"{prefix}.in"
-        input_path = Path(taskspace) / input_filename
+        taskspace_path = resolve_path(taskspace)
+        input_path = taskspace_path / input_filename
         
         input_path.parent.mkdir(parents=True, exist_ok=True)
         pw_input.write_file(str(input_path))
@@ -334,8 +388,9 @@ def make_input(
         return ResultEnvelope(
             ok=True,
             data={
-                "input_file": input_filename,
-                "input_path": str(input_path)
+                "file_path": str(input_path),
+                "file_type": "qe_input",
+                "summary": f"Generated {input_path.name}"
             },
             provenance={"tool": "qe.make_input", "version": "2.0"}
         )
@@ -359,15 +414,17 @@ def collect(workdir_or_files: Union[str, List[str]]) -> ResultEnvelope:
         ResultEnvelope with parsed results
     """
     try:
+        from .core import resolve_path
+        
         parser = QEOutputParser()
         results = {}
         
         if isinstance(workdir_or_files, str):
             # Scan directory for output files
-            workdir = Path(workdir_or_files)
+            workdir = resolve_path(workdir_or_files)
             output_files = list(workdir.glob("*.out"))
         else:
-            output_files = [Path(f) for f in workdir_or_files]
+            output_files = [resolve_path(f) for f in workdir_or_files]
         
         for output_file in output_files:
             if output_file.exists():
@@ -377,9 +434,21 @@ def collect(workdir_or_files: Union[str, List[str]]) -> ResultEnvelope:
                 file_results = parser.parse_scf_output(content)
                 results[output_file.name] = file_results
         
+        # Check if any results were collected
+        if not results:
+            return ResultEnvelope(
+                ok=False,
+                errors=["No output files found or parsed successfully"],
+                warnings=[f"Searched for *.out files in: {workdir_or_files}"],
+                provenance={"tool": "qe.collect", "version": "1.0"}
+            )
+        
         return ResultEnvelope(
             ok=True,
-            data=results,
+            data={
+                **results,
+                "summary": f"Collected {len(results)} output files"
+            },
             provenance={"tool": "qe.collect", "version": "1.0"}
         )
         

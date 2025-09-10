@@ -236,9 +236,9 @@ class PlotGenerator:
 
 
 def plot(
-    series: Union[Dict, List[Dict]],
+    series: Union[Dict, List[Dict], str],
     kind: str,
-    style_profile: Optional[Dict[str, Any]] = None,
+    style_profile: Optional[Union[Dict[str, Any], str]] = None,
     save_path: str = "figure.png",
     title: Optional[str] = None,
     **kwargs
@@ -259,7 +259,7 @@ def plot(
     """
     try:
         # Add workspace validation for save_path
-        from .core import validate_workspace_path
+        from .core import validate_workspace_path, ensure_dict
         valid, error = validate_workspace_path(save_path, "save_path")
         if not valid:
             return ResultEnvelope(
@@ -267,6 +267,29 @@ def plot(
                 errors=[error or "Save path validation failed"],
                 provenance={"tool": "viz.plot", "version": "1.0"}
             )
+        
+        # Handle string representations of dict parameters
+        try:
+            # Handle series - could be Dict, List[Dict], or string representation
+            if isinstance(series, str):
+                import ast
+                series = ast.literal_eval(series)
+            elif isinstance(series, list):
+                # Check if any list items are strings and convert them
+                series = [ensure_dict(item, f"series[{i}]") if isinstance(item, str) else item 
+                          for i, item in enumerate(series)]
+            else:
+                series = ensure_dict(series, "series")
+            
+            # Handle style_profile
+            style_profile = ensure_dict(style_profile, "style_profile") if style_profile else None
+        except (ValueError, SyntaxError) as e:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Failed to parse dictionary parameters: {str(e)}"],
+                provenance={"tool": "viz.plot", "version": "1.0"}
+            )
+        
         # Ensure save directory exists
         save_path_obj = Path(save_path)
         save_path_obj.parent.mkdir(parents=True, exist_ok=True)
@@ -280,25 +303,33 @@ def plot(
             series = {"series": [series]}
         
         # Generate plot based on kind
-        plot_info = {}
         if kind == "energy-vs-shift":
-            plot_info = plotter.energy_vs_shift(series, save_path, title)
+            plotter.energy_vs_shift(series, save_path, title)
         elif kind == "convergence":
-            plot_info = plotter.convergence_plot(series, save_path, title)
+            plotter.convergence_plot(series, save_path, title)
         elif kind == "line":
-            plot_info = plotter.line_plot(series, save_path, title)
+            plotter.line_plot(series, save_path, title)
         elif kind == "scatter":
-            plot_info = plotter.scatter_plot(series, save_path, title)
+            plotter.scatter_plot(series, save_path, title)
         else:
             raise ValueError(f"Unknown plot kind: {kind}")
+        
+        # Generate summary based on plot kind
+        kind_map = {
+            "energy-vs-shift": "energy vs shift",
+            "convergence": "convergence",
+            "line": "line",
+            "scatter": "scatter"
+        }
+        plot_type = kind_map.get(kind, kind)
         
         return ResultEnvelope(
             ok=True,
             data={
-                "plot_path": save_path,
+                "file_path": save_path,
+                "file_type": "plot",
                 "plot_kind": kind,
-                "plot_info": plot_info,
-                "title": title
+                "summary": f"Saved {plot_type} plot"
             },
             provenance={"tool": "viz.plot", "version": "1.0"}
         )

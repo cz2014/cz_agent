@@ -2,73 +2,101 @@
 SLURM script generation tool.
 """
 import os
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Union, Literal
+from typing import Dict, List, Optional, Any, Union
 
 from .core import ResultEnvelope
 
 
 def emit_single(
     commands: Union[List[str], str],
-    profile: Dict[str, Any],
-    resources: Optional[Dict[str, Any]] = None,
-    save_path: str = "run_all.sbatch",
-    mode: Literal["plan", "execute"] = "execute"
+    resources: Optional[Union[Dict[str, Any], str, Any]] = None,
+    save_path: str = "run_all.sbatch"
 ) -> ResultEnvelope:
     """
     Emit a single SLURM batch script that runs all QE calculations sequentially.
     
     Args:
-        commands: List of commands or single command string to execute
-        profile: HPC profile with SLURM settings
-        resources: Optional resource overrides
+        commands: List of commands or single command string to execute (include mpi launcher if applicable)
+        resources: Task-specific resource requirements (dict or Resources model)
         save_path: Path where to save the SLURM script
-        mode: 'plan' for preview only, 'execute' for actual script creation
     
     Returns:
-        ResultEnvelope with script information or preview
+        ResultEnvelope with script information
     """
     try:
+        # Load default profile (using same pattern as qe.py)
+        import yaml
+        from pathlib import Path
+        
+        profile_path = Path("profiles/default.yaml")
+        if not profile_path.exists():
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Profile file {profile_path} does not exist"],
+                provenance={"tool": "slurm.emit_single", "version": "1.0"}
+            )
+            
+        with open(profile_path, 'r') as f:
+            profile = yaml.safe_load(f)
+        
         # Add workspace validation for save_path
-        from .core import validate_workspace_path
-        valid, error = validate_workspace_path(save_path, "save_path")
+        from .core import resolve_path, validate_workspace_path, ensure_dict
+        
+        # Resolve the save_path first
+        resolved_save_path = resolve_path(save_path)
+        
+        # Then validate the resolved path
+        valid, error = validate_workspace_path(str(resolved_save_path), "save_path")
         if not valid:
             return ResultEnvelope(
                 ok=False,
                 errors=[error or "Save path validation failed"],
                 provenance={"tool": "slurm.emit_single", "version": "1.0"}
             )
+        
+        # Convert resources if it's a string representation
+        try:
+            resources = ensure_dict(resources, "resources") if resources else None
+        except ValueError as e:
+            return ResultEnvelope(
+                ok=False,
+                errors=[str(e)],
+                provenance={"tool": "slurm.emit_single", "version": "1.0"}
+            )
+        
         # Convert single command to list
         if isinstance(commands, str):
             commands = [commands]
         
-        # Merge profile defaults with resource overrides
-        config = profile.copy()
-        if resources:
-            config.update(resources)
-        
         # Generate SLURM header
         script_lines = ["#!/bin/bash"]
         
-        # Required SLURM directives
+        # Priority layering: hardcoded → profile → resources
+        # Layer 1: Start with hardcoded minimal critical defaults
         slurm_directives = {
-            "job_name": config.get("job_name", "qe_calculation"),
-            "output": config.get("output", "qe_%j.out"),
-            "error": config.get("error", "qe_%j.err"),
-            "nodes": config.get("nodes", 1),
-            "ntasks_per_node": config.get("ntasks_per_node", 48),
-            "cpus_per_task": config.get("cpus_per_task", 1),
-            "partition": config.get("partition", "normal"),
-            "time": config.get("time", "02:00:00"),
+            "nodes": 1,                    # Minimum 1 node
+            "ntasks-per-node": 1,          # Minimum 1 task
+            "time": "01:00:00",            # Default 1 hour
+            "output": "slurm_%j.out",      # For job tracking
+            "error": "slurm_%j.err",       # For error tracking
+            "job-name": "qe_job"           # Basic identification
         }
         
-        # Optional directives
-        if "account" in config:
-            slurm_directives["account"] = config["account"]
-        if "qos" in config:
-            slurm_directives["qos"] = config["qos"]
-        if "memory" in config:
-            slurm_directives["mem"] = config["memory"]
+        # Layer 2: Override with profile's slurm section
+        if "slurm" in profile:
+            slurm_directives.update(profile["slurm"])
+        
+        # Layer 3: Override with task-specific resources (highest priority)
+        if resources:
+            if hasattr(resources, 'model_dump'):
+                # Pydantic model
+                resource_dict = resources.model_dump()
+            else:
+                # Plain dict
+                resource_dict = resources
+            
+            # Resources override everything
+            slurm_directives.update(resource_dict)
         
         # Add SLURM directives to script
         for key, value in slurm_directives.items():
@@ -77,18 +105,21 @@ def emit_single(
         
         script_lines.append("")  # Empty line after SLURM directives
         
-        # Add environment setup
-        if "modules" in config:
-            script_lines.append("# Load required modules")
-            for module in config["modules"]:
-                script_lines.append(f"module load {module}")
-            script_lines.append("")
-        
-        if "environment" in config:
-            script_lines.append("# Set environment variables")
-            for key, value in config["environment"].items():
-                script_lines.append(f"export {key}={value}")
-            script_lines.append("")
+        # Add environment setup from profile
+        if "environment" in profile:
+            env_config = profile["environment"]
+            
+            if "modules" in env_config:
+                script_lines.append("# Load required modules")
+                for module in env_config["modules"]:
+                    script_lines.append(f"module load {module}")
+                script_lines.append("")
+            
+            if "variables" in env_config:
+                script_lines.append("# Set environment variables")
+                for key, value in env_config["variables"].items():
+                    script_lines.append(f"export {key}={value}")
+                script_lines.append("")
         
         # Add taskspace setup
         script_lines.append("# Initialize taskspace")
@@ -96,10 +127,11 @@ def emit_single(
         script_lines.append('echo "Starting QE calculations..."')
         script_lines.append("")
         
-        # Add QE executable and launcher info
-        qe_executable = config.get("qe_executable", "pw.x")
-        launcher = config.get("launcher", "mpirun")
-        nk_pools = config.get("nk_pools", 1)
+        # Add QE executable and launcher info from profile
+        qe_config = profile.get("quantum_espresso", {})
+        qe_executable = qe_config.get("executable", "pw.x")
+        launcher = qe_config.get("launcher", "mpirun")
+        nk_pools = qe_config.get("nk_pools", 1)
         
         script_lines.append("# QE calculation commands")
         
@@ -121,7 +153,8 @@ def emit_single(
             script_lines.append("            echo \"ERROR: $input_file failed\"")
             
             # Check if we should continue on error
-            if config.get("continue_on_error", True):
+            execution_config = profile.get("execution", {})
+            if execution_config.get("continue_on_error", True):
                 script_lines.append("            echo \"Continuing with next calculation...\"")
             else:
                 script_lines.append("            exit 1")
@@ -133,13 +166,14 @@ def emit_single(
             script_lines.append("done")
         else:
             # Use provided commands
+            execution_config = profile.get("execution", {})
             for i, cmd in enumerate(commands):
                 script_lines.append(f"# Command {i+1}")
                 script_lines.append(cmd)
                 script_lines.append("if [ $? -ne 0 ]; then")
                 script_lines.append(f"    echo \"ERROR: Command {i+1} failed\"")
                 
-                if config.get("continue_on_error", True):
+                if execution_config.get("continue_on_error", True):
                     script_lines.append("    echo \"Continuing...\"")
                 else:
                     script_lines.append("    exit 1")
@@ -149,7 +183,7 @@ def emit_single(
         
         # Add cleanup and completion
         script_lines.append("")
-        if config.get("cleanup", True):
+        if execution_config.get("cleanup", True):
             script_lines.append("# Cleanup temporary files")
             script_lines.append("rm -rf *.save *.wfc* *.igk*")
             script_lines.append("")
@@ -160,39 +194,8 @@ def emit_single(
         # Join all lines
         script_content = "\n".join(script_lines)
         
-        # Generate submission instructions
-        script_path = Path(save_path)
-        instructions = [
-            f"SLURM script path: {script_path}",
-            f"To submit: sbatch {script_path}",
-            f"To monitor: squeue -u $USER",
-            f"To cancel: scancel <job_id>",
-        ]
-        
-        # Handle mode-specific behavior
-        if mode == "plan":
-            # Plan mode: return preview without writing files
-            return ResultEnvelope(
-                ok=True,
-                data={
-                    "mode": "plan",
-                    "preview": {
-                        "script_path": str(script_path),
-                        "script_content": script_content,
-                        "instructions": instructions,
-                        "config_used": config,
-                        "resource_summary": {
-                            "nodes": config.get("nodes", 1),
-                            "ntasks_per_node": config.get("ntasks_per_node", 48),
-                            "time": config.get("time", "02:00:00"),
-                            "partition": config.get("partition", "normal")
-                        }
-                    }
-                },
-                provenance={"tool": "slurm.emit_single", "version": "1.0", "mode": mode}
-            )
-        
-        # Execute mode: actually create script
+        # Create script
+        script_path = resolved_save_path
         script_path.parent.mkdir(parents=True, exist_ok=True)
         
         with open(script_path, 'w') as f:
@@ -204,13 +207,11 @@ def emit_single(
         return ResultEnvelope(
             ok=True,
             data={
-                "mode": "execute",
-                "script_path": str(script_path),
-                "script_content": script_content,
-                "instructions": instructions,
-                "config_used": config
+                "file_path": str(script_path),
+                "file_type": "slurm_script",
+                "summary": f"Wrote SLURM script {script_path.name}"
             },
-            provenance={"tool": "slurm.emit_single", "version": "1.0", "mode": mode}
+            provenance={"tool": "slurm.emit_single", "version": "1.0"}
         )
         
     except Exception as e:

@@ -15,6 +15,13 @@ class MetaInfo(BaseModel):
     version: int = Field(default=1, description="Version number")
 
 
+class Resources(BaseModel):
+    """Minimal HPC resource requirements for a task."""
+    nodes: int = Field(default=1, description="Number of compute nodes")
+    ntasks_per_node: int = Field(default=48, description="MPI tasks per node")
+    time: str = Field(default="02:00:00", description="Wall time limit (HH:MM:SS or D-HH:MM:SS)")
+
+
 class Task(BaseModel):
     """Individual calculation task within workflow topology."""
     id: str = Field(description="Unique task identifier (e.g. 'scf-mos2', 'rlx-1', 'bands-hse')")
@@ -23,11 +30,10 @@ class Task(BaseModel):
         default=None, 
         description="List of task IDs that must complete before this task can run"
     )
-    # Resource fields - now per-task
-    nodes: int = Field(default=1, description="Number of compute nodes for this task")
-    ntasks_per_node: int = Field(default=48, description="MPI tasks per node")
-    time: str = Field(default="02:00:00", description="Wall time limit (HH:MM:SS or D-HH:MM:SS)")
-    partition: Optional[str] = Field(default=None, description="HPC partition to use (e.g., 'skx', 'skx-dev')")
+    resources: Resources = Field(
+        default_factory=Resources,
+        description="Computational requirements for this task"
+    )
 
 
 class Topology(BaseModel):

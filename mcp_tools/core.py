@@ -8,6 +8,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 
+def resolve_path(file_path: str) -> Path:
+    """Resolve path relative to AGENT_WORKSPACE if relative, otherwise use as-is."""
+    path = Path(file_path)
+    if not path.is_absolute():
+        workspace = os.environ.get('AGENT_WORKSPACE', '.')
+        path = Path(workspace) / path
+    return path
+
+
 class ResultEnvelope(BaseModel):
     """Standard result envelope using Pydantic for automatic serialization."""
     ok: bool = True
@@ -43,6 +52,31 @@ def validate_workspace_path(path: str, path_type: str = "path") -> Tuple[bool, O
         return False, f"{path_type} '{path}' is outside workspace '{workspace}'"
 
 
+def ensure_dict(value: Any, param_name: str = "parameter") -> Any:
+    """
+    Ensure a value is a dict, converting from string if necessary.
+    
+    Args:
+        value: Value that should be a dict (could be string representation)
+        param_name: Name of parameter for error messages
+        
+    Returns:
+        The value as a dict, or original value if not a string
+        
+    Raises:
+        ValueError: If string cannot be parsed as dict
+    """
+    if isinstance(value, str):
+        import ast
+        try:
+            parsed = ast.literal_eval(value)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{param_name} string evaluated to {type(parsed).__name__}, expected dict")
+            return parsed
+        except (ValueError, SyntaxError) as e:
+            raise ValueError(f"Failed to parse {param_name} as dict: {str(e)}")
+    return value
+
 
 def fs_taskspace(task_id: str) -> ResultEnvelope:
     """
@@ -59,45 +93,33 @@ def fs_taskspace(task_id: str) -> ResultEnvelope:
         # Get workspace from environment
         workspace = os.environ.get('AGENT_WORKSPACE')
         if not workspace:
-            return ResultEnvelope(
-                ok=False,
-                errors=["AGENT_WORKSPACE environment variable not set"],
-                provenance={"tool": "fs_taskspace", "version": "1.0"}
-            )
-        
-        # Create target path
-        workspace_path = Path(workspace).resolve()
-        target_path = workspace_path / task_id
-        
-        # Validate path is within workspace
-        valid, error = validate_workspace_path(str(target_path), "task directory")
-        if not valid:
-            return ResultEnvelope(
-                ok=False,
-                errors=[error or "Path validation failed"],
-                provenance={"tool": "fs_taskspace", "version": "1.0"}
-            )
-        
-        created = []
-        existing = []
-        
-        # Create target directory if it doesn't exist
-        if not target_path.exists():
-            target_path.mkdir(parents=True, exist_ok=True)
-            created.append(str(target_path))
+            error_msg = "AGENT_WORKSPACE environment variable not set"
         else:
-            existing.append(str(target_path))
+            # Create target path
+            workspace_path = Path(workspace).resolve()
+            target_path = workspace_path / task_id
+            
+            # Validate path is within workspace
+            valid, error = validate_workspace_path(str(target_path), "task directory")
+            if not valid:
+                error_msg = error or "Path validation failed"
+            else:
+                # Create target directory
+                target_path.mkdir(parents=True, exist_ok=True)
+                
+                return ResultEnvelope(
+                    ok=True,
+                    data={
+                        "path": str(target_path),
+                        "summary": f"Created taskspace '{task_id}'"
+                    },
+                    provenance={"tool": "fs_taskspace", "version": "1.0"}
+                )
         
-        taskspace_info = {
-            "path": str(target_path),
-            "task_id": task_id,
-            "created": created,
-            "existing": existing
-        }
-        
+        # Single error return for all validation failures
         return ResultEnvelope(
-            ok=True,
-            data=taskspace_info,
+            ok=False,
+            errors=[error_msg],
             provenance={"tool": "fs_taskspace", "version": "1.0"}
         )
         

@@ -16,7 +16,7 @@ slurm:
   
   # Queue/partition settings (customize for your cluster)
   partition: "normal"
-  # account: "your_account"  # Uncomment and set if required
+  account: "cz2014"  # Uncomment and set if required
   # qos: "normal"           # Uncomment and set if required
   
   # Memory settings (uncomment if needed)
