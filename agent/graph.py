@@ -2,7 +2,7 @@
 LangGraph state machine definition for the cz_agent workflow.
 """
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Union
 from pathlib import Path
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
@@ -138,6 +138,17 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
             self.logger.info(f"[CALLBACK] Output: {output}")
         
         self.logger.info("[CALLBACK] === TOOL OUTPUT END ===")
+    
+    def on_tool_error(
+        self,
+        error: Union[Exception, KeyboardInterrupt],
+        **kwargs: Any
+    ) -> None:
+        """Log tool execution errors including validation failures."""
+        self.logger.info("[CALLBACK] === TOOL ERROR ===")
+        self.logger.info(f"[CALLBACK] Error Type: {type(error).__name__}")
+        self.logger.info(f"[CALLBACK] Error Message: {str(error)}")
+        self.logger.info("[CALLBACK] === TOOL ERROR END ===")
 
 
 class AgentGraph:
@@ -337,6 +348,11 @@ class AgentGraph:
         # Setup logging to capture debug stream
         import logging
         from pathlib import Path
+        import os
+        
+        # Ensure AGENT_WORKSPACE is set for this workspace
+        if not os.environ.get('AGENT_WORKSPACE'):
+            os.environ['AGENT_WORKSPACE'] = str(Path(workspace).resolve())
         
         log_path = Path(workspace) / "session.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -384,10 +400,6 @@ class AgentGraph:
                 # Create initial state if no existing state
                 from .state import create_initial_state
                 state = create_initial_state(workspace)
-                
-                # Set workspace environment variable for tool validation
-                import os
-                os.environ['AGENT_WORKSPACE'] = str(Path(workspace).resolve())
             
             # Update state with user input and add proper message
             state["user_input"] = user_input

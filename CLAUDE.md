@@ -54,7 +54,6 @@ project-root/
 │   ├── graph.py     # LangGraph state machine definition and phase-based routing
 │   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
-│   ├── formatters.py # Presentation helpers separated from workflow logic
 │   ├── state.py     # LangGraph state schema with proper reducers
 │   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis)
 ├── cli/             # Streaming natural language interactive loop
@@ -166,14 +165,14 @@ The system implements a **compute/gate pattern** to efficiently handle LangGraph
 - **Simplified architecture**: Single gate instance instead of multiple gate classes
 - **Predictable flow**: Phase transitions are explicit and centralized
 
-### Streamlined Logging System
+## Streamlined Logging System
 
 The system provides comprehensive but efficient logging in `session.log` with clear source identification:
 
 Three types of logging implemented, from different sources of code:
-- **[USER]**: `agent/graph.py:304` - Logs user input when processing begins
-- **[CALLBACK]**: `agent/graph.py:18-67` - SessionFileCallbackHandler class that logs LLM interactions  
-- **[STRUCTURED]**: `agent/nodes.py:160` - BaseNode._invoke_structured_llm method for structured output logging
+- **[USER]**: `agent/graph.py` - Logs user input when processing begins
+- **[CALLBACK]**: `agent/graph.py` - SessionFileCallbackHandler class that logs LLM interactions  
+- **[INVOKING]**: `agent/nodes.py` - BaseNode._invoke_structured_llm and _invoke_tool_llm methods for LLM output logging
 
 ```
 [USER] === INPUT: scf calculation for MoS2 monolayer ===
@@ -183,7 +182,61 @@ Three types of logging implemented, from different sources of code:
 [CALLBACK]   Message 1 [SystemMessage]: [Phase-specific system prompt]
 [CALLBACK]   Message 2 [HumanMessage]: [User request]
 [CALLBACK] === CHAT MODEL INPUT END ===
-[STRUCTURED] === LLM OUTPUT ===
-[STRUCTURED] Tool calls: [Detailed function calls with arguments]
-[STRUCTURED] Parsed: [Parsed structured output ready for workflow processing]
+[INVOKING] === LLM OUTPUT ===
+[INVOKING] Tool calls: [Detailed function calls with arguments]
+[INVOKING] Parsed: [Parsed structured output ready for workflow processing]
 ```
+
+## Tool Function Parameter Type Handling
+
+The system implements a robust two-layer approach for handling tool function parameters that accommodates LLM serialization quirks:
+
+### Parameter Type Categories
+
+1. **Pydantic Models** (e.g., `Structure` in `make_input`):
+   - Have built-in schemas exposed to LLMs
+   - Handled directly without string conversion
+   - Type hints remain as the model type only
+
+2. **Plain Dict Parameters** (e.g., `params`, `pp_map`, `resources`):
+   - Type hints: `Union[Dict, str]` to accept both formats
+   - Runtime conversion using `ensure_dict` utility
+   - Handles LLM tendency to serialize dicts as strings
+
+3. **List of Dicts** (e.g., `series` in `viz.plot`):
+   - Can be string representation of entire list
+   - Can contain individual string items
+   - Recursive conversion handling
+
+### Two-Layer Validation
+
+1. **LangChain Layer** (compile-time):
+   - Validates against function type hints
+   - Must accept `Union[Dict, str]` for dict parameters
+   - Prevents validation errors before runtime
+
+2. **Runtime Layer** (execution-time):
+   - Converts string representations to actual dicts
+   - Uses `ast.literal_eval` for safe parsing
+   - Provides clear error messages on failure
+
+### Implementation Pattern
+
+```python
+# Type hint accepts both dict and string
+def tool_function(
+    data: Union[Dict, str],
+    config: Optional[Union[Dict[str, Any], str]] = None
+) -> ResultEnvelope:
+    # Runtime conversion
+    data = ensure_dict(data, "data") if data else {}
+    config = ensure_dict(config, "config") if config else None
+```
+
+### Examples
+
+- **qe.make_input**: Structure stays as Pydantic model, params/pp_map accept strings
+- **viz.plot**: Series can be string, list of dicts, or list with string items
+- **slurm.emit_single**: Resources parameter accepts dict or string representation
+
+This defensive approach ensures compatibility with various LLM providers while maintaining type safety and clear error handling.

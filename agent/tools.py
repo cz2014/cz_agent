@@ -26,10 +26,10 @@ viz_tool = tool(plot)
 
 # Phase-specific tool groups for workflow nodes
 TOOLS_BY_PHASE = {
-    "PLAN": [],  # No tools needed for planning phase
-    "PREPARE": [qe_input_tool, qe_structure_tool, pp_scan_tool, slurm_tool, taskspace_tool],  # PP scanning moved to PREPARE
-    "POSTRUN": [qe_collect_tool, viz_tool],
-    "ARCHIVE": [taskspace_tool],
+    "plan": [],  # No tools needed for planning phase
+    "prepare": [qe_input_tool, qe_structure_tool, pp_scan_tool, slurm_tool, taskspace_tool],  # PP scanning moved to PREPARE
+    "postrun": [qe_collect_tool, viz_tool],
+    "archive": [taskspace_tool],
 }
 
 
@@ -38,12 +38,12 @@ def get_tools_for_phase(phase: str) -> List:
     Get tools for a specific workflow phase.
     
     Args:
-        phase: Workflow phase ("PLAN", "PREPARE", "POSTRUN", "ARCHIVE")
+        phase: Workflow phase ("plan", "prepare", "postrun", "archive")
         
     Returns:
         List of LangChain tools for the specified phase
     """
-    return TOOLS_BY_PHASE.get(phase.upper(), [])
+    return TOOLS_BY_PHASE.get(phase.lower(), [])
 
 
 def get_all_tools() -> List:
@@ -54,12 +54,5 @@ def get_all_tools() -> List:
 # For backward compatibility during transition
 def get_tools_for_node(node_name: str) -> List:
     """Alias for get_tools_for_phase to maintain compatibility."""
-    # Map node names to phases
-    node_to_phase = {
-        "plan": "PLAN",
-        "prepare": "PREPARE", 
-        "postrun": "POSTRUN",
-        "archive": "ARCHIVE",
-    }
-    phase = node_to_phase.get(node_name.lower(), node_name.upper())
-    return get_tools_for_phase(phase)
+    # Node names are already lowercase and match phase names
+    return get_tools_for_phase(node_name)

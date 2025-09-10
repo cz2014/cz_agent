@@ -61,10 +61,9 @@ system_prompts:
     Follow the provided PlanAnalysis schema exactly (the model sees it as a function). Do not add fields that the schema does not define.
 
     Analyze the user's request and extract:
-    1. Intent summary (PlanAnalysis.analysis): Briefly summarize the user’s scientific goal and key constraints.
-    2. Tasks and topology (PlanAnalysis.plan.topology): Decompose the work into calculation tasks, assign unique task ids and clear kinds (e.g., scf, nscf, bands, relax), and define dependencies where needed. Ensure dependencies are valid, non‑cyclic, and use an empty list when there are none.
+    1. Intent summary (PlanAnalysis.analysis): Briefly summarize the user's scientific goal and key constraints.
+    2. Tasks and topology (PlanAnalysis.plan.topology): Decompose the work into calculation tasks, assign unique task ids and clear kinds (e.g., scf, nscf, bands, relax), define dependencies where needed, and specify appropriate resources (nodes, ntasks_per_node, time, partition) for each task based on available HPC partitions. Ensure dependencies are valid, non‑cyclic, and use an empty list when there are none.
     3. Workflow directives (PlanAnalysis.plan.directives): Record preparation‑sensitive calculation controls as short lines (1–6). Examples: XC selection/compare, hybrid fraction, SOC on/off, cDFT constraints, PP overrides, bands path, k‑spacing/NBANDS guidance. Keep it compact and focused.
-    4. Resources (PlanAnalysis.plan.resources): Propose a minimal, realistic HPC resource set appropriate for the requested workflow.
 
     Output rules:
     If critical details are unclear, include up to three brief clarifying questions (PlanAnalysis.questions) and set a calibrated confidence (PlanAnalysis.confidence).
@@ -121,29 +120,26 @@ default_qe_inputs:
   nscf: .ref/scf.in      # Same template for now  
   bands: .ref/scf.in     # Same template for now
 
-# Tool-specific configuration (currently unused - tools use their own defaults)
-# tools:
-#   qe_make_input:
-#     default_mode: plan  # Always start in plan mode
-#     supported_tasks:
-#       - scf
-#       - relax
-#       - nscf
-#       - bands
-#     default_params:
-#       ecutwfc: 60.0
-#       k_grid: [12, 12, 1]
-#       xc_functional: pbe
-#       
-#   slurm_emit_single:
-#     default_mode: plan  # Always start in plan mode
-#     default_profile:
-#       job_name: qe_calculation
-#       partition: normal
-#       time: "02:00:00"
-#       nodes: 1
-#       ntasks_per_node: 48
-#       modules:
-#         - quantum-espresso/7.0
-#       qe_executable: pw.x
-#       launcher: mpirun
+# HPC partition configurations for resource planning
+hpc_partitions:
+  skx:
+    min_nodes: 1
+    max_nodes: 256
+    max_walltime: "2-00:00:00"
+    cpus_per_node: 384
+    description: "Standard SKX partition for production runs"
+  
+  skx-dev:
+    min_nodes: 1
+    max_nodes: 16
+    max_walltime: "02:00:00"
+    cpus_per_node: 16
+    description: "Development partition for quick tests and debugging"
+  
+  spr:
+    min_nodes: 1
+    max_nodes: 32
+    max_walltime: "2-00:00:00"
+    cpus_per_node: 180
+    description: "Sapphire Rapids partition with newer CPUs"
+

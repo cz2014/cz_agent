@@ -23,18 +23,16 @@ class Task(BaseModel):
         default=None, 
         description="List of task IDs that must complete before this task can run"
     )
+    # Resource fields - now per-task
+    nodes: int = Field(default=1, description="Number of compute nodes for this task")
+    ntasks_per_node: int = Field(default=48, description="MPI tasks per node")
+    time: str = Field(default="02:00:00", description="Wall time limit (HH:MM:SS or D-HH:MM:SS)")
+    partition: Optional[str] = Field(default=None, description="HPC partition to use (e.g., 'skx', 'skx-dev')")
 
 
 class Topology(BaseModel):
     """Workflow topology defining task dependencies and execution order."""
     tasks: List[Task] = Field(description="List of calculation tasks with unique IDs (e.g., tasks: [{id: 'rlx', engine: 'pw.x', depends_on: null}, {id: 'scf', engine: 'pw.x', depends_on: ['rlx']}, {id: 'nscf', engine: 'pw.x', depends_on: ['scf']}")
-
-
-class Resources(BaseModel):
-    """HPC resource requirements and configuration."""
-    nodes: int = Field(default=1, description="Number of compute nodes per task")
-    ntasks_per_node: int = Field(default=48, description="Tasks per node")
-    time: str = Field(default="02:00:00", description="Wall time limit")
 
 
 class Materials(BaseModel):
@@ -68,17 +66,13 @@ class WorkflowPlan(BaseModel):
     meta: MetaInfo = Field(description="Workflow metadata and identification")
     objectives: List[str] = Field(description="Crisp objectives that reflect the user's end goals; seperated by ';'")
     topology: Topology = Field(description="Tasks topology for user's end goals")
-    resources: Resources = Field(
-        default_factory=Resources,
-        description="HPC resource requirements"
-    )
     materials: Materials = Field(description="Material and structure specifications")
     pp_paths: Optional[List[PPPath]] = Field(
         default=None,
         description="List of pseudopotential directories with descriptions"
     )
     directives: str = Field(
-        description="Compact Free-text instructions for calculations (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
+        description="Free-text instructions for calculations with minimal tokens (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
     )
 
 

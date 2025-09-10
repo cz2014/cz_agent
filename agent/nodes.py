@@ -200,7 +200,7 @@ class BaseNode:
                     tool_calls = getattr(response, 'tool_calls', [])
                     total_tool_calls += len(tool_calls)
                     
-                    # Execute tools using ToolNode (fail-fast if error)
+                    # Execute tools using ToolNode
                     tool_state = {"messages": [response]}
                     tool_result = self.tool_node.invoke(tool_state)
                     
@@ -219,48 +219,46 @@ class BaseNode:
             return all_artifacts, total_tool_calls
             
         except Exception as e:
-            phase_header = f"[{self.node_name.upper()} PHASE]"
+            phase_header = f"[{self.phase_name.upper()} PHASE]"
             raise RuntimeError(f"{phase_header} Tool loop execution failed: {str(e)}") from e
     
     def _extract_artifacts_from_messages(self, messages, patterns=None):
         """
-        Extract artifacts from tool messages, searching only 2 levels:
-        1. Root workspace directory
-        2. Direct subdirectories under root
-        
-        This simple approach avoids complex path parsing.
+        Extract artifact tuples (file_path, file_type) from tool output messages.
+        Only extracts explicit paths from tool outputs - no filesystem scanning.
         """
-        import os
-        from pathlib import Path
-        
-        # Get workspace from environment
-        workspace = os.environ.get('AGENT_WORKSPACE')
-        if not workspace:
-            return []
-        
-        workspace_path = Path(workspace)
-        if patterns is None:
-            patterns = self._get_artifact_patterns()
+        import re
+        import ast
         
         artifacts = []
         
-        # Search for files matching our patterns
-        for extension, description in patterns.items():
-            try:
-                # Level 1: Files in workspace root
-                root_files = list(workspace_path.glob(f"*{extension}"))
-                for file_path in root_files:
-                    artifacts.append(str(file_path))
-                
-                # Level 2: Files in immediate subdirectories
-                subdir_files = list(workspace_path.glob(f"*/*{extension}"))
-                for file_path in subdir_files:
-                    artifacts.append(str(file_path))
-                    
-            except (OSError, PermissionError):
-                # Skip if can't access directory
+        for msg in messages:
+            if not hasattr(msg, 'content'):
                 continue
+                
+            content = msg.content
+            data = None
+            
+            # Extract data dict from ToolMessage content
+            if isinstance(content, dict):
+                data = content.get('data', {})
+            elif isinstance(content, str):
+                # Parse ResultEnvelope repr format: "ok=True data={...}"
+                if 'data=' in content:
+                    match = re.search(r"data=({.*?})", content)
+                    if match:
+                        try:
+                            data = ast.literal_eval(match.group(1))
+                        except:
+                            continue
+            
+            # Extract file_path and file_type
+            if data and 'file_path' in data:
+                file_path = data['file_path']
+                file_type = data.get('file_type', 'file')  # Default to generic 'file'
+                artifacts.append((file_path, file_type))
         
+        # No fallback scanning - only return what tools explicitly created
         return list(set(artifacts))  # Remove duplicates
     
     def _get_artifact_patterns(self):
@@ -398,12 +396,13 @@ class PlanNode(BaseNode):
         # Format UI response with questions if any
         ui_response = self._format_plan_with_questions(plan_analysis)
         
-        # Create summary for tracking
-        plan_summary = f"Generated workflow plan with {len(plan.get('topology', {}).get('tasks', []))} tasks"
+        # Create short summary for tracking
+        num_tasks = len(plan.get('topology', {}).get('tasks', []))
+        plan_summary = f"Generated workflow plan with {num_tasks} task(s)"
         
         # Create AI's response message for potential refinement
-        # Build comprehensive assistant message content
-        assistant_content = f"{plan_summary}. Analysis: {plan_analysis.analysis}"
+        # Build comprehensive assistant message content with full plan details
+        assistant_content = f"Generated workflow plan: {json.dumps(plan)}. Analysis: {plan_analysis.analysis}"
         
         # Add questions if present
         if plan_analysis.questions:
@@ -416,7 +415,7 @@ class PlanNode(BaseNode):
         # Return state update with pending data for gate
         return {
             "plan": plan,
-            "artifacts": [str(plan_path)],
+            "artifacts": [(str(plan_path), 'plan')],
             "ui_response": ui_response,
             "pending_global_message": plan_summary,
             "pending_assistant_msg": pending_assistant_msg
@@ -431,7 +430,16 @@ class PlanNode(BaseNode):
             
             # Build system prompt
             system_prompt = self._get_system_prompt()
-            conversation = [SystemMessage(content=system_prompt)] + messages
+            
+            # Add HPC resource constraints as context (using json.dumps!)
+            hpc_partitions = self.config.get("hpc_partitions", {})
+            if hpc_partitions:
+                resource_msg = SystemMessage(
+                    content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
+                )
+                conversation = [SystemMessage(content=system_prompt), resource_msg] + messages
+            else:
+                conversation = [SystemMessage(content=system_prompt)] + messages
             
             # Use helper for structured output with error handling
             plan_analysis = self._invoke_structured_llm(
@@ -498,34 +506,36 @@ class PrepareNode(BaseNode):
         # Create conversation for tools
         system_msg = SystemMessage(content=self._get_system_prompt())
         plan_msg = HumanMessage(
-            content=f"Execute this plan: {plan.get('description', 'Generate QE inputs and SLURM script')}"
+            content=f"Execute this plan: {json.dumps(plan)}"
         )
         
         conversation_starter = [system_msg, plan_msg]
         if global_msgs:
-            conversation_starter.extend(global_msgs[-3:])  # Add last 3 messages for context
+            conversation_starter.extend(global_msgs)
         
         # Execute tools
         if self.llm_with_tools is not None and self.tool_node is not None:
             all_artifacts, _ = self._execute_tool_loop(conversation_starter)
             
-            # Find script path for HPC submission info
-            script_path = None
-            for artifact in all_artifacts:
-                if 'sbatch' in artifact or 'script' in artifact.lower():
-                    script_path = artifact
-                    break
-            
-            if not script_path:
-                script_path = f"{state['workspace']}/run_all.sbatch"
+            # Extract script files using file_type
+            script_files = [path for path, ftype in all_artifacts if ftype == 'slurm_script']
             
             # Create summary
             prepare_summary = f"Generated {len(all_artifacts)} files for QE calculations"
             
+            # Build appropriate UI message
+            if len(script_files) == 1:
+                ui_response = f"{prepare_summary}. Submit job with: sbatch {script_files[0]}"
+            elif len(script_files) > 1:
+                scripts_list = '\n'.join(f"  - sbatch {s}" for s in script_files)
+                ui_response = f"{prepare_summary}. Submit jobs with:\n{scripts_list}"
+            else:
+                ui_response = prepare_summary
+            
             # Return state update with pending data for gate
             return {
-                "artifacts": all_artifacts,
-                "ui_response": f"{prepare_summary}. Submit jobs with: sbatch {script_path}",
+                "artifacts": all_artifacts,  # Keep full tuples (path, type)
+                "ui_response": ui_response,
                 "pending_global_message": prepare_summary,
                 "pending_assistant_msg": AIMessage(content=prepare_summary)
             }
@@ -583,7 +593,7 @@ class PostrunNode(BaseNode):
             
             # Return state update with pending data for gate
             return {
-                "artifacts": all_artifacts,
+                "artifacts": all_artifacts,  # Keep full tuples (path, type)
                 "ui_response": "Analysis complete!",
                 "pending_global_message": postrun_summary,
                 "pending_assistant_msg": AIMessage(content=postrun_summary)
@@ -631,7 +641,7 @@ class ArchiveNode(BaseNode):
             
             # Return state update with pending data for gate
             return {
-                "artifacts": all_artifacts,
+                "artifacts": all_artifacts,  # Keep full tuples (path, type)
                 "ui_response": "Session archived with comprehensive report!",
                 "pending_global_message": archive_summary,
                 "pending_assistant_msg": None  # No refinement needed for archive
