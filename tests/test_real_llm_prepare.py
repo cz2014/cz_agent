@@ -74,12 +74,51 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     workflow_completed = False
     llm_error = None
     
-    # Mock user interactions properly
-    with patch('rich.prompt.Prompt.ask', side_effect=[
-        "",           # PLAN->PREPARE transition (Enter)
-        "q",          # PREPARE phase: type 'q' for more options
-        "q"           # In submenu: type 'q' again to really quit (do not enter POSTRUN)
-    ]):
+    # Create dynamic mock function to handle variable tool batches
+    quit_counter = {"count": 0}  # Track quit sequence
+    
+    def mock_prompt_ask(prompt_text):
+        """Dynamically respond based on prompt content."""
+        # Convert Rich markup to plain text for detection
+        prompt_str = str(prompt_text)
+        
+        # Debug: show what prompt we're seeing (with clearer output)
+        print(f"    [Mock] Received prompt: '{prompt_str}'")
+        
+        # Tool approval interrupt - exact match for "Your choice"
+        if prompt_str == "Your choice":
+            # This is the tool approval prompt from _handle_tool_approval_interrupt
+            print(f"  → Approving tool execution")
+            return ""
+        
+        # Phase transition prompts use format "[bold blue]{phase}[/bold blue]"
+        # PLAN phase completion - exact match
+        elif prompt_str == "[bold blue]PLAN[/bold blue]":
+            print(f"  → Approving PLAN→PREPARE transition")
+            return ""
+        
+        # PREPARE phase completion - exact match
+        elif prompt_str == "[bold blue]PREPARE[/bold blue]":
+            quit_counter["count"] += 1
+            if quit_counter["count"] == 1:
+                print(f"  → Requesting quit options at PREPARE→POSTRUN")
+                return "q"  # Show options menu
+            else:
+                print(f"  → Confirming quit")
+                return "q"  # Really quit
+        
+        # Choose option prompt (in submenu) - exact match
+        elif prompt_str == "[bold]Choose option[/bold]":
+            print(f"  → Quitting from submenu")
+            return "q"
+        
+        # Default: approve rather than quit (safer for unexpected prompts)
+        else:
+            print(f"  → Unexpected prompt, defaulting to approve (empty string)")
+            return ""  # Approve by default instead of quitting
+    
+    # Apply the dynamic mock
+    with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
         # Create CLI app and process the workflow
         app = CLIApp(workspace, session_id)
         print("✓ CLI app created with improved logging system")
