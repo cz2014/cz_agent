@@ -265,6 +265,83 @@ class BaseNode:
         """Get phase-specific patterns - to be overridden by subclasses."""
         # Default/fallback patterns
         return {}
+    
+    def _build_conversation_with_context(self, state, global_msgs, local_msgs, local_buffer=None):
+        """Build conversation with all context - shared by PLAN and PREPARE."""
+        conversation = []
+        
+        # System prompt
+        conversation.append(SystemMessage(content=self._get_system_prompt()))
+        
+        # Phase-specific context
+        if self.phase_name == "plan":
+            # For PLAN: Add HPC resource constraints if available
+            hpc_partitions = self.config.get("hpc_partitions", {})
+            if hpc_partitions:
+                conversation.append(SystemMessage(
+                    content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
+                ))
+        elif self.phase_name == "prepare":
+            # For PREPARE: Add plan
+            if state.get("plan"):
+                conversation.append(HumanMessage(
+                    content=f"Execute plan: {json.dumps(state['plan'])}"
+                ))
+        
+        # Recent global messages (last 3)
+        if global_msgs:
+            conversation.extend(global_msgs[-3:])
+        
+        # User feedback from Gate (refine scenarios)
+        if local_msgs:
+            conversation.extend(local_msgs)
+        
+        # Previous results (from interrupts)
+        if state.get("pending_assistant_msg"):
+            conversation.append(state["pending_assistant_msg"])
+        
+        # Current local buffer (PREPARE only - full ToolMessages)
+        if local_buffer:
+            conversation.extend(local_buffer)
+        
+        return conversation
+    
+    def _is_result_ok(self, msg):
+        """Check if tool execution succeeded - shared helper."""
+        if not hasattr(msg, 'content'):
+            return False
+        
+        content = msg.content
+        if isinstance(content, dict):
+            return content.get('ok', False)
+        elif isinstance(content, str):
+            return 'ok=True' in content
+        return False
+    
+    def _format_tool_calls_for_display(self, tool_calls, existing_artifacts=None):
+        """Format tool calls for user display - shared by phases that propose tools."""
+        lines = []
+        
+        if existing_artifacts:
+            lines.append(f"✅ Already generated: {len(existing_artifacts)} file(s)\n")
+        
+        lines.append("📋 Proposed tools to execute:\n")
+        for i, tc in enumerate(tool_calls, 1):
+            name = tc.get("name", "unknown")
+            args = tc.get("args", {})
+            
+            # Convert args to string representation, truncate if too long
+            args_str = str(args)
+            if len(args_str) > 80:  # Limit to roughly one line
+                args_str = args_str[:77] + "..."
+            
+            lines.append(f"{i}. **{name}**: {args_str}")
+        
+        return "\n".join(lines)
+    
+    def _has_calls(self, response):
+        """Check if response has tool calls."""
+        return hasattr(response, 'tool_calls') and bool(response.tool_calls)
 
 
 class GateNode:
@@ -282,94 +359,156 @@ class GateNode:
         # NO llm, config, or tools!
     
     def execute(self, state: AgentState) -> dict:
-        """Handle interrupt and routing - no computation."""
-        # Determine current phase and next phase from state
+        """Handle interrupt and routing - unified for all phases."""
         current_phase = state.get("phase", "PLAN")
-        next_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
         
-        # Extract pending data left by compute node
+        # Check for PREPARE tool approval interrupt
+        if current_phase == "PREPARE":
+            prepare_step = state.get("prepare_step")
+            
+            if prepare_step == "await_approval":
+                # Tool approval interrupt - but use same interrupt structure
+                interrupt_type = "tool_approval"
+                next_phase = "PREPARE"  # Stay in PREPARE
+            elif prepare_step == "finalize":
+                # Normal phase transition
+                interrupt_type = "phase_transition"
+                next_phase = self.PHASE_TRANSITIONS.get(current_phase)
+            else:
+                # Everything else (None, etc.) - loop back to compute
+                return {"phase": "PREPARE"}
+        else:
+            # Normal phase transition for other phases
+            interrupt_type = "phase_transition"
+            next_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
+        
+        # Extract pending data
         ui_response = state.get("ui_response", "")
         pending_global_message = state.get("pending_global_message", "")
         pending_assistant_msg = state.get("pending_assistant_msg")
         
-        # Create interrupt (pure data construction)
+        # For tool approval, adjust summary if needed
+        if interrupt_type == "tool_approval":
+            proposed_calls = state.get('prepare_proposed_calls', [])
+            num_calls = len(proposed_calls) if proposed_calls else 0
+            summary = pending_global_message or f"Proposed {num_calls} tool(s) for execution"
+        else:
+            summary = pending_global_message
+        
+        # Create unified interrupt structure
         user_response = interrupt({
-            "type": "phase_transition",
+            "type": interrupt_type,
             "current_phase": current_phase,
-            "next_phase": next_phase,
-            "summary": pending_global_message,
+            "next_phase": next_phase or "END",  # Ensure next_phase is never None
+            "summary": summary,
             "ui_response": ui_response,
-            "options": self._get_options(current_phase, next_phase)
+            "options": self._get_options(interrupt_type, current_phase, next_phase or "END")
         })
         
-        # Transform user response into state delta (pure function)
-        return self._route(user_response, pending_global_message, pending_assistant_msg, state, current_phase, next_phase)
+        # Check if it's the interrupt Command or user response
+        if not isinstance(user_response, dict):
+            return user_response
+        
+        # Use unified _route for all routing
+        return self._route(user_response, state, interrupt_type, current_phase, next_phase or "END")
     
-    def _get_options(self, current_phase: str, next_phase: str) -> dict:
-        """Get phase-specific options."""
-        # Special case for ARCHIVE phase - simpler options
-        if current_phase == "ARCHIVE":
+    def _get_options(self, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
+        """Get interrupt-specific options."""
+        if interrupt_type == "tool_approval":
+            return {
+                "enter": "Approve and execute",
+                "text": "Provide feedback to refine",
+                "q": "More options"  # Consistent with other phases
+            }
+        elif current_phase == "ARCHIVE":
             return {
                 "enter": "Complete archiving and exit",
-                "esc": "Cancel"
+                "q": "Cancel"  # Use 'q' instead of 'esc'
             }
-        # Standard options for other phases
-        return {
-            "enter": f"Proceed to {next_phase}",
-            "text": f"Provide feedback and refine in {current_phase}",
-            "esc": "More options"
-        }
+        else:
+            # Standard phase transition options
+            return {
+                "enter": f"Proceed to {next_phase}",
+                "text": f"Provide feedback and refine in {current_phase}",
+                "q": "More options"  # Consistent 'q' for more options
+            }
     
-    def _route(self, user_response: dict, summary: Optional[str], assistant_msg, state: AgentState, current_phase: str, next_phase: str) -> dict:
-        """Pure routing logic - no side effects."""
+    def _route(self, user_response: dict, state: AgentState, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
+        """Unified routing for all interrupts."""
         action = user_response.get("action", "proceed")
         
         if action == "proceed":
-            return {
-                "phase": next_phase,
-                "global_messages": [AIMessage(content=f"{summary or 'Phase complete'}. Proceeding to {next_phase}.")],
-                "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)],
-                "pending_global_message": None,
-                "pending_assistant_msg": None
-            }
+            if interrupt_type == "tool_approval":
+                # For tool approval: just clear prepare_step
+                return {
+                    "prepare_step": None,  # Clear step, keep proposals intact
+                    "phase": "PREPARE"  # Stay in PREPARE
+                }
+            else:
+                # For phase transition: move to next phase
+                pending_msg = state.get("pending_global_message")
+                summary = pending_msg if pending_msg else "Phase complete"
+                return {
+                    "phase": next_phase,
+                    "global_messages": [AIMessage(content=f"{summary}. Proceeding to {next_phase}.")],
+                    "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)],
+                    "pending_global_message": None,
+                    "pending_assistant_msg": None,
+                    "prepare_step": None,
+                    "prepare_proposed_calls": None,
+                    "user_input": None
+                }
+        
         elif action == "refine":
             feedback = user_response.get("feedback", "")
-            messages = []
             
-            # Include original user input if available
-            original_input = state.get("user_input", "")
-            if original_input:
-                messages.append(HumanMessage(content=original_input))
-            
-            # Add assistant's previous response
-            if assistant_msg:
-                messages.append(assistant_msg)
-            
-            # Add user's refinement feedback
-            messages.append(HumanMessage(content=feedback))
-            
-            return {
-                "phase": current_phase,  # Stay in current phase
-                "local_messages": messages,
-                "pending_global_message": None,
-                "pending_assistant_msg": None
-            }
+            if interrupt_type == "tool_approval":
+                # For tool approval: clear proposals, add feedback
+                return {
+                    "prepare_step": None,
+                    "prepare_proposed_calls": None,  # Clear to trigger re-proposal
+                    "local_messages": [HumanMessage(content=feedback)],
+                    "phase": "PREPARE"
+                }
+            else:
+                # For phase transition: standard refinement
+                messages = []
+                if state.get("user_input"):
+                    messages.append(HumanMessage(content=state["user_input"]))
+                if state.get("pending_assistant_msg"):
+                    messages.append(state["pending_assistant_msg"])
+                messages.append(HumanMessage(content=feedback))
+                
+                return {
+                    "phase": current_phase,
+                    "local_messages": messages,
+                    "pending_global_message": None,
+                    "pending_assistant_msg": None
+                }
+        
         elif action == "return_to_plan":
             return {
                 "phase": "PLAN",
                 "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)],
                 "pending_global_message": None,
-                "pending_assistant_msg": None
+                "pending_assistant_msg": None,
+                "prepare_step": None,
+                "prepare_proposed_calls": None,
+                "user_input": None
             }
+        
         elif action == "quit":
             return {
                 "phase": "END",
                 "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)],
                 "pending_global_message": None,
-                "pending_assistant_msg": None
+                "pending_assistant_msg": None,
+                "user_input": None
             }
         
         return {}  # No change
+    
+    # _handle_tool_approval method removed - functionality merged into unified _route
 
 
 class PlanNode(BaseNode):
@@ -380,8 +519,16 @@ class PlanNode(BaseNode):
     
     def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
         """Compute plan generation or refinement."""
-        # Generate or refine plan with combined messages
-        plan_analysis = self._generate_or_refine_plan(global_msgs + local_msgs)
+        # Build conversation using shared helper
+        conversation = self._build_conversation_with_context(
+            state, global_msgs, local_msgs
+        )
+        
+        # Note: user_input is already in local_msgs from process_user_input
+        # No need to add it again here
+        
+        # Generate or refine plan with conversation
+        plan_analysis = self._generate_or_refine_plan(conversation)
         
         # Extract plan dict and add metadata
         plan = plan_analysis.plan.model_dump()
@@ -421,27 +568,15 @@ class PlanNode(BaseNode):
             "pending_assistant_msg": pending_assistant_msg
         }
     
-    def _generate_or_refine_plan(self, messages: List) -> PlanAnalysis:
-        """Generate initial plan or refine existing plan based on messages.
+    def _generate_or_refine_plan(self, conversation: List) -> PlanAnalysis:
+        """Generate initial plan or refine existing plan based on conversation.
         Returns full PlanAnalysis object to preserve questions."""
         try:
             if self.llm is None:
                 raise RuntimeError("LLM not available for plan generation")
             
-            # Build system prompt
-            system_prompt = self._get_system_prompt()
-            
-            # Add HPC resource constraints as context (using json.dumps!)
-            hpc_partitions = self.config.get("hpc_partitions", {})
-            if hpc_partitions:
-                resource_msg = SystemMessage(
-                    content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
-                )
-                conversation = [SystemMessage(content=system_prompt), resource_msg] + messages
-            else:
-                conversation = [SystemMessage(content=system_prompt)] + messages
-            
             # Use helper for structured output with error handling
+            # Note: conversation already includes system prompt and HPC resources from _build_conversation_with_context
             plan_analysis = self._invoke_structured_llm(
                 PlanAnalysis, 
                 conversation,
@@ -491,9 +626,47 @@ class PrepareNode(BaseNode):
             '.sbatch': 'SLURM script',
         }
     
+    def _decide_prepare_action(self, state: AgentState, local_msgs: List) -> str:
+        """Decide the next PREPARE action based on context.
+        
+        Returns:
+            'propose' - Need to propose tools for approval
+            'run' - Ready to execute approved tools
+            'finalize' - Ready to finalize the phase
+        """
+        # Check if we're finalizing
+        prepare_step = state.get("prepare_step")
+        if prepare_step == "finalize":
+            return "finalize"
+        
+        # Derive flags
+        pending_assistant_msg = state.get("pending_assistant_msg")
+        prepare_proposed_calls = state.get("prepare_proposed_calls")
+        
+        first_time = (pending_assistant_msg is None) and (prepare_proposed_calls is None)
+        has_calls = (prepare_proposed_calls is not None) and len(prepare_proposed_calls) > 0
+        has_feedback = len(local_msgs) > 0
+        
+        # Context-driven detection of "approved to run"
+        approved_to_run = (
+            has_calls and 
+            pending_assistant_msg is not None and 
+            not has_feedback
+        )
+        
+        # Decide action
+        if first_time or has_calls:
+            if approved_to_run:
+                return "run"
+            else:
+                return "propose"
+        else:
+            return "finalize"
+    
     def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Compute preparation - generate QE inputs and scripts."""
-        # Check if we have an approved plan
+        """Main PREPARE logic with helper-based dispatch."""
+        
+        # Precondition: Check plan exists
         plan = state.get("plan")
         if not plan:
             return {
@@ -503,45 +676,146 @@ class PrepareNode(BaseNode):
                 "pending_assistant_msg": None
             }
         
-        # Create conversation for tools
-        system_msg = SystemMessage(content=self._get_system_prompt())
-        plan_msg = HumanMessage(
-            content=f"Execute this plan: {json.dumps(plan)}"
-        )
+        # Get action from helper
+        action = self._decide_prepare_action(state, local_msgs)
         
-        conversation_starter = [system_msg, plan_msg]
-        if global_msgs:
-            conversation_starter.extend(global_msgs)
+        # Dispatch based on action
+        if action == "finalize":
+            return self._finalize_prepare(state)
         
-        # Execute tools
-        if self.llm_with_tools is not None and self.tool_node is not None:
-            all_artifacts, _ = self._execute_tool_loop(conversation_starter)
-            
-            # Extract script files using file_type
-            script_files = [path for path, ftype in all_artifacts if ftype == 'slurm_script']
-            
-            # Create summary
-            prepare_summary = f"Generated {len(all_artifacts)} files for QE calculations"
-            
-            # Build appropriate UI message
-            if len(script_files) == 1:
-                ui_response = f"{prepare_summary}. Submit job with: sbatch {script_files[0]}"
-            elif len(script_files) > 1:
-                scripts_list = '\n'.join(f"  - sbatch {s}" for s in script_files)
-                ui_response = f"{prepare_summary}. Submit jobs with:\n{scripts_list}"
+        elif action == "propose":
+            # PROPOSAL PATH
+            # Include feedback if present
+            if len(local_msgs) > 0:  # has_feedback
+                conversation = self._build_conversation_with_context(
+                    state, global_msgs, local_msgs, []
+                )
             else:
-                ui_response = prepare_summary
+                conversation = self._build_conversation_with_context(
+                    state, global_msgs, [], []  # No local messages for first/continue
+                )
             
-            # Return state update with pending data for gate
-            return {
-                "artifacts": all_artifacts,  # Keep full tuples (path, type)
-                "ui_response": ui_response,
-                "pending_global_message": prepare_summary,
-                "pending_assistant_msg": AIMessage(content=prepare_summary)
-            }
+            response = self._invoke_tool_llm(conversation)
+            
+            if self._has_calls(response):
+                # Propose tools for approval
+                ui_response = self._format_tool_calls_for_display(
+                    response.tool_calls, state.get("artifacts", [])
+                )
+                return {
+                    "prepare_step": "await_approval",
+                    "prepare_proposed_calls": response.tool_calls,
+                    "pending_assistant_msg": response,
+                    "ui_response": ui_response
+                }
+            else:
+                # No tools needed
+                return {"prepare_step": "finalize"}
+        
+        else:  # action == "run"
+            # EXECUTION PATH with bounded retries
+            MAX_RETRIES = self.config.get("request", {}).get("max_retries", 3)
+            pending_assistant_msg = state.get("pending_assistant_msg")
+            all_artifacts = list(state.get("artifacts", []))
+            conversation = self._build_conversation_with_context(
+                state, global_msgs, [], []
+            )
+            
+            # Execute with retries
+            all_succeeded = False
+            for attempt in range(MAX_RETRIES):
+                # Execute tools
+                tool_result = self.tool_node.invoke({"messages": [pending_assistant_msg]})
+                tool_messages = tool_result.get("messages", [])
+                
+                # Check results
+                has_failures = False
+                success_messages = []
+                for msg in tool_messages:
+                    if self._is_result_ok(msg):
+                        success_messages.append(msg)
+                        artifacts = self._extract_artifacts_from_messages([msg])
+                        all_artifacts.extend(artifacts)
+                    else:
+                        has_failures = True
+                
+                if not has_failures:
+                    all_succeeded = True
+                    conversation.extend(success_messages)  # Add success messages for next proposal
+                    break
+                
+                # Has failures - let LLM propose fix
+                conversation.extend(tool_messages)
+                retry_response = self._invoke_tool_llm(conversation)
+                
+                if self._has_calls(retry_response):
+                    pending_assistant_msg = retry_response
+                    conversation.append(retry_response)  # Add to conversation for next iteration
+                    # Continue to next attempt
+                else:
+                    break  # No more fixes available
+            
+            if not all_succeeded:
+                # Failed after retries - propose alternative
+                new_response = self._invoke_tool_llm(conversation)
+                
+                if self._has_calls(new_response):
+                    ui_response = f"Failed after {MAX_RETRIES-1} attempts. Proposing alternative approach:\n\n"
+                    ui_response += self._format_tool_calls_for_display(
+                        new_response.tool_calls, all_artifacts
+                    )
+                    return {
+                        "prepare_step": "await_approval",
+                        "prepare_proposed_calls": new_response.tool_calls,
+                        "pending_assistant_msg": new_response,
+                        "ui_response": ui_response,
+                        "artifacts": all_artifacts
+                    }
+                else:
+                    return {"prepare_step": "finalize", "artifacts": all_artifacts}
+            
+            else:  # All succeeded
+                # Propose next steps
+                next_response = self._invoke_tool_llm(conversation)
+                
+                if self._has_calls(next_response):
+                    ui_response = self._format_tool_calls_for_display(
+                        next_response.tool_calls, all_artifacts
+                    )
+                    return {
+                        "prepare_step": "await_approval",
+                        "prepare_proposed_calls": next_response.tool_calls,
+                        "pending_assistant_msg": next_response,
+                        "ui_response": ui_response,
+                        "artifacts": all_artifacts
+                    }
+                else:
+                    return {"prepare_step": "finalize", "artifacts": all_artifacts}
+    
+    # _propose_tools and _execute_and_continue methods removed - logic merged into _compute
+    
+    def _finalize_prepare(self, state):
+        """Finalize with existing summary behavior."""
+        all_artifacts = state.get("artifacts", [])
+        script_files = [path for path, ftype in all_artifacts if ftype == 'slurm_script']
+        
+        prepare_summary = f"Generated {len(all_artifacts)} files for QE calculations"
+        
+        if len(script_files) == 1:
+            ui_response = f"{prepare_summary}. Submit job with: sbatch {script_files[0]}"
+        elif len(script_files) > 1:
+            scripts_list = '\n'.join(f"  - sbatch {s}" for s in script_files)
+            ui_response = f"{prepare_summary}. Submit jobs with:\n{scripts_list}"
         else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for PrepareNode execution")
+            ui_response = prepare_summary
+        
+        return {
+            "ui_response": ui_response,
+            "pending_global_message": prepare_summary,
+            "pending_assistant_msg": AIMessage(content=prepare_summary),
+            "prepare_step": None,  # Clear for next phase
+            "prepare_proposed_calls": None
+        }
 
 
     

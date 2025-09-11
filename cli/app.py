@@ -146,7 +146,15 @@ Type your request or command below.
         from rich.prompt import Prompt
         from rich.panel import Panel
         
-        # Get phase information
+        # Check interrupt type and dispatch accordingly
+        interrupt_type = payload.get("type", "phase_transition")
+        
+        if interrupt_type == "tool_approval":
+            # Handle tool approval interrupts
+            await self._handle_tool_approval_interrupt(payload)
+            return
+        
+        # Normal phase transition handling
         current_phase = payload.get("current_phase", "")
         next_phase = payload.get("next_phase", "")
         summary = payload.get("summary", "")
@@ -199,6 +207,58 @@ Type your request or command below.
                 # Recursively call the handler to show the menu again
                 await self._handle_phase_transition_interrupt(payload)
         else:  # Text entered - feedback for refinement
+            await self._resume_with_data({
+                "action": "refine",
+                "feedback": user_input
+            })
+    
+    async def _handle_tool_approval_interrupt(self, payload: dict) -> None:
+        """Handle tool approval interrupts."""
+        from rich.prompt import Prompt
+        from rich.panel import Panel
+        
+        # Get approval details
+        ui_response = payload.get("ui_response", "")
+        summary = payload.get("summary", "")
+        
+        # Display proposed tools
+        self.console.print(Panel(
+            ui_response,
+            title=f"🔧 {summary}",
+            border_style="yellow"
+        ))
+        
+        # Show options
+        self.console.print("\n[green]Enter[/green] - Approve and execute")
+        self.console.print("[yellow]Text[/yellow] - Provide feedback to refine")
+        self.console.print("[cyan]q[/cyan] - More options\n")
+        
+        # Use sync Prompt.ask (not ask_async) for compatibility
+        user_input = Prompt.ask("Your choice")
+        
+        if not user_input or user_input == "":
+            # Approve
+            await self._resume_with_data({"action": "proceed"})
+        elif user_input.lower() == "q":
+            # Show more options submenu
+            self.console.print("\n[bold]More Options:[/bold]")
+            self.console.print("• Type [red]'q'[/red] to quit the application")
+            self.console.print("• Type [cyan]'r'[/cyan] to return to PLAN phase")
+            self.console.print("• Press [green]Enter[/green] to go back")
+            
+            option = Prompt.ask("[bold]Choose option[/bold]")
+            
+            if option.lower() == "q":  # Really quit
+                await self._resume_with_data({"action": "quit"})
+            elif option.lower() == "r":  # Return to PLAN
+                await self._resume_with_data({"action": "return_to_plan"})
+            else:  # Enter or any other input - go back to previous menu
+                # Re-display the tool approval menu
+                self.console.print(f"\n[dim]Returning to tool approval options...[/dim]")
+                # Recursively call the handler to show the menu again
+                await self._handle_tool_approval_interrupt(payload)
+        else:
+            # Feedback for refinement
             await self._resume_with_data({
                 "action": "refine",
                 "feedback": user_input

@@ -1,7 +1,7 @@
 """
 LangGraph state definition for the agent system.
 """
-from typing import Dict, List, Optional, Any, Literal, Sequence, Annotated
+from typing import Dict, List, Optional, Any, Literal, Sequence, Annotated, Union
 from typing_extensions import TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -62,6 +62,10 @@ class AgentState(TypedDict):
     # Pending data for gate nodes to pass between compute and interrupt
     pending_global_message: Optional[str]
     pending_assistant_msg: Optional[BaseMessage]
+    
+    # PREPARE sub-flow control
+    prepare_step: Union[Literal['await_approval', 'finalize'], None]
+    prepare_proposed_calls: Optional[List[dict]]  # Store raw tool_calls from LLM
 
 
 
@@ -80,7 +84,9 @@ def create_initial_state(
         user_input=None,
         ui_response=None,
         pending_global_message=None,
-        pending_assistant_msg=None
+        pending_assistant_msg=None,
+        prepare_step=None,
+        prepare_proposed_calls=None
     )
 
 
