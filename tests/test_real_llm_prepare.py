@@ -76,9 +76,18 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     
     # Create dynamic mock function to handle variable tool batches
     quit_counter = {"count": 0}  # Track quit sequence
+    tool_approval_count = {"count": 0}  # Track tool batch approvals
+    max_user_activity = {"count": 0}  # Safety limit to prevent infinite loops
+    expected_tool_batches = 2  # PREPARE typically needs 2 batches: structure/PP, then input/script
     
     def mock_prompt_ask(prompt_text):
         """Dynamically respond based on prompt content."""
+        # Safety check to prevent infinite loops
+        max_user_activity["count"] += 1
+        if max_user_activity["count"] > 15:  # Increased limit for multiple tool batches
+            print(f"  → Safety limit reached ({max_user_activity['count']} prompts), forcing quit")
+            return "q"  # Force quit to prevent infinite loop
+        
         # Convert Rich markup to plain text for detection
         prompt_str = str(prompt_text)
         
@@ -88,8 +97,9 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         # Tool approval interrupt - exact match for "Your choice"
         if prompt_str == "Your choice":
             # This is the tool approval prompt from _handle_tool_approval_interrupt
-            print(f"  → Approving tool execution")
-            return ""
+            tool_approval_count["count"] += 1
+            print(f"  → Approving tool execution (batch {tool_approval_count['count']} of {expected_tool_batches})")
+            return ""  # Always approve tool executions
         
         # Phase transition prompts use format "[bold blue]{phase}[/bold blue]"
         # PLAN phase completion - exact match
@@ -99,13 +109,20 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         
         # PREPARE phase completion - exact match
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            quit_counter["count"] += 1
-            if quit_counter["count"] == 1:
-                print(f"  → Requesting quit options at PREPARE→POSTRUN")
-                return "q"  # Show options menu
+            # This is the phase transition after all tools have been executed
+            # Only quit if we've processed expected number of tool batches
+            if tool_approval_count["count"] >= expected_tool_batches:
+                quit_counter["count"] += 1
+                if quit_counter["count"] == 1:
+                    print(f"  → Requesting quit options at PREPARE→POSTRUN (after {tool_approval_count['count']} tool batches)")
+                    return "q"  # Show options menu
+                else:
+                    print(f"  → Confirming quit")
+                    return "q"  # Really quit
             else:
-                print(f"  → Confirming quit")
-                return "q"  # Really quit
+                # Not all tool batches executed yet, approve to continue
+                print(f"  → Approving PREPARE continuation (only {tool_approval_count['count']} batches so far)")
+                return ""
         
         # Choose option prompt (in submenu) - exact match
         elif prompt_str == "[bold]Choose option[/bold]":

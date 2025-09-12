@@ -54,7 +54,7 @@ project-root/
 │   ├── graph.py     # LangGraph state machine definition and phase-based routing
 │   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
-│   ├── state.py     # LangGraph state schema with proper reducers
+│   ├── state.py     # LangGraph state schema with reducers and artifact encoding
 │   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis)
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
@@ -100,7 +100,7 @@ The system supports multiple LLM providers with automatic tool calling capabilit
 - **Preserved functionality**: ResultEnvelope objects pass through unchanged
 - **Workspace-aware execution**: All tools automatically operate within AGENT_WORKSPACE
 - **Path validation**: Built-in security to prevent file operations outside workspace
-- **Simplified artifact tracking**: 2-level file search using glob patterns
+- **Simplified artifact tracking**: String-encoded artifacts ("type|path") for hashability
 
 API keys are managed via environment variables:
 ```bash
@@ -240,3 +240,33 @@ def tool_function(
 - **slurm.emit_single**: Resources parameter accepts dict or string representation
 
 This defensive approach ensures compatibility with various LLM providers while maintaining type safety and clear error handling.
+
+## Artifact Handling and Hashable Type Solution
+
+The system uses a **string encoding strategy** for artifacts to avoid unhashable type errors that occur during LangGraph checkpoint/resume cycles.
+
+### The Problem
+- Pydantic models and dicts are unhashable types that fail when used with `set()` operations
+- After checkpoint/resume, Pydantic objects deserialize as plain dicts
+- Code expecting object attributes (`.path`, `.type`) breaks with `AttributeError`
+- Complex type unions (`List[Union[Tuple, Dict, Artifact]]`) create maintenance nightmares
+
+### The Solution: String Encoding
+Artifacts are encoded as simple strings in the format `"type|path"`:
+- **Example**: `"slurm_script|workspace/job.sbatch"`
+- **Encoding**: `encode_artifact(type, path)` escapes pipes and validates types
+- **Decoding**: `decode_artifact(artifact)` returns `(type, path)` tuple
+- **Reducer**: Uses built-in `add_unique` which handles strings perfectly
+
+### Benefits
+- **Serialization-proof**: Strings survive all checkpoint/resume cycles unchanged
+- **Hashable**: Strings work with `set()` operations for deduplication
+- **Simple**: No Pydantic models, no complex type handling, just strings
+- **Efficient**: No validation overhead, smaller memory footprint
+- **Debuggable**: Human-readable format in logs and state
+
+### Implementation Details
+- **State definition**: `artifacts: Annotated[List[str], add_unique]`
+- **Valid types**: `"qe_input"`, `"slurm_script"`, `"plot"`, `"plan"`, `"file"`
+- **Pipe escaping**: `"|"` in paths becomes `"||"` (rare but handled)
+- **Location**: `agent/state.py` contains `encode_artifact()` and `decode_artifact()`

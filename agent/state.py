@@ -1,17 +1,61 @@
 """
 LangGraph state definition for the agent system.
 """
-from typing import Dict, List, Optional, Any, Literal, Sequence, Annotated, Union
+from typing import Dict, List, Optional, Any, Literal, Sequence, Annotated, Union, Tuple
 from typing_extensions import TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
 
+# Artifact Encoding Strategy:
+# We encode artifacts as "type|path" strings instead of using objects/dicts
+# to avoid unhashable type errors during checkpoint/resume cycles.
+# Strings are primitive types that survive all serialization formats
+# and work perfectly with the add_unique reducer for deduplication.
+def encode_artifact(type: str, path: str) -> str:
+    """Encode artifact as type|path string.
+    
+    Args:
+        type: Artifact type (qe_input, slurm_script, plot, plan, file)
+        path: File path
+        
+    Returns:
+        Encoded string in format 'type|path'
+    """
+    # Escape pipes in path if present
+    if "|" in path:
+        path = path.replace("|", "||")
+    # Validate type
+    if type not in ["qe_input", "slurm_script", "plot", "plan", "file"]:
+        type = "file"
+    return f"{type}|{path}"
+
+
+def decode_artifact(artifact: str) -> Tuple[str, str]:
+    """Decode artifact string to (type, path) tuple.
+    
+    Args:
+        artifact: Encoded artifact string
+        
+    Returns:
+        Tuple of (type, path)
+    """
+    if "|" not in artifact:
+        # Fallback for plain path
+        return ("file", artifact)
+    parts = artifact.split("|", 1)  # Split on first | only
+    if len(parts) != 2:
+        return ("file", artifact)
+    type_, path = parts[0], parts[1]
+    # Unescape double pipes
+    path = path.replace("||", "|")
+    return (type_, path)
+
+
 def add_unique(existing: list, new: list) -> list:
     """Add items avoiding duplicates while preserving order.
     
-    This reducer is essential for scientific computing where duplicate
-    artifact paths or error messages would clutter the workflow state.
+    Simple reducer for error messages and other string lists.
     """
     if not existing:
         return new if new else []
@@ -38,7 +82,7 @@ class AgentState(TypedDict):
     # Message history for LLM context (with built-in reducer)
     global_messages: Annotated[Sequence[BaseMessage], add_messages]
     
-    # Generated artifacts with deduplication (custom reducer)
+    # Generated artifacts with deduplication (simple strings: "type|path")
     artifacts: Annotated[List[str], add_unique]
     
     # Accumulated errors with deduplication (custom reducer)  

@@ -10,9 +10,8 @@ from rich.console import Console
 from rich.prompt import Prompt
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.text import Text
-
 from agent.graph import create_agent_graph
+from agent.state import decode_artifact
 
 
 class CLIApp:
@@ -38,65 +37,6 @@ class CLIApp:
             self.console.print(f"[red]Error setting up agent: {e}[/red]")
             self.agent_graph = None
     
-    def print_banner(self) -> None:
-        """Print application banner."""
-        banner = Text("cz_agent", style="bold blue")
-        banner.append("\nSingle-agent CLI for Quantum ESPRESSO calculations", style="dim")
-        
-        panel = Panel(banner, title="Welcome", border_style="blue")
-        self.console.print(panel)
-        self.console.print()
-    
-    def print_status(self) -> None:
-        """Print current status."""
-        status_text = Text()
-        
-        # Session info
-        status_text.append(f"Session: {self.session_id}\n", style="bold")
-        status_text.append(f"Workspace: {self.workspace}\n")
-        status_text.append(f"Log File: {self.workspace}/session.log\n", style="dim")
-        
-        # Agent status
-        if self.agent_graph:
-            status_text.append("Agent: Ready ✓", style="green")
-        else:
-            status_text.append("Agent: Not available ✗", style="red")
-        
-        panel = Panel(status_text, title="Status", border_style="dim")
-        self.console.print(panel)
-        self.console.print()
-    
-    def print_help(self) -> None:
-        """Print help information."""
-        help_text = """
-**Available Commands:**
-
-• `status` - Show current status
-• `help` - Show this help
-• `quit` / `exit` - Exit the application
-• `clear` - Clear the screen
-
-**Natural Language Interface:**
-
-You can describe your calculation needs in plain English:
-
-• "SCF calculation for MoS2 monolayer"
-• "Relax the structure with PBE functional"
-• "Generate inputs for bilayer scan"
-• "Parse the results and create plots"
-
-**Workflow Phases:**
-
-• **PLAN** - Define calculation requirements and get approval
-• **PREPARE** - Generate QE inputs and SLURM scripts
-• **POSTRUN** - Parse results and create visualizations
-• **ARCHIVE** - Clean up and summarize session
-
-Type your request or command below.
-        """
-        
-        self.console.print(Markdown(help_text))
-        self.console.print()
     
     async def process_user_input(self, user_input: str) -> None:
         """Process user input through the agent."""
@@ -115,9 +55,20 @@ Type your request or command below.
             
             # Check for interrupts first
             if result.get("__interrupt__"):
-                interrupt_payload = result["__interrupt__"][0].value
-                await self._handle_phase_transition_interrupt(interrupt_payload)
-                return
+                interrupt_data = result["__interrupt__"]
+                interrupt_payload = None
+                
+                if isinstance(interrupt_data, list) and len(interrupt_data) > 0:
+                    # Check if it's an interrupt object with .value or direct dict
+                    first_item = interrupt_data[0]
+                    interrupt_payload = first_item.value if hasattr(first_item, 'value') else first_item
+                elif isinstance(interrupt_data, dict):
+                    # Direct dict payload
+                    interrupt_payload = interrupt_data
+                
+                if interrupt_payload:
+                    await self._handle_interrupt(interrupt_payload)
+                    return
             
             # Display response
             if result.get("response"):
@@ -131,60 +82,67 @@ Type your request or command below.
             
             # Show artifacts if any
             if result.get("artifacts"):
-                artifacts_text = Text("Generated files:\n", style="bold")
+                self.console.print("[bold]Generated files:[/bold]")
                 for artifact in result["artifacts"]:
-                    artifacts_text.append(f"  • {artifact}\n", style="dim")
-                self.console.print(artifacts_text)
+                    type_, path = decode_artifact(artifact)
+                    self.console.print(f"  • {path}", style="dim")
             
             self.console.print()
             
         except Exception as e:
             self.console.print(f"[red]Processing error: {e}[/red]")
     
-    async def _handle_phase_transition_interrupt(self, payload: dict) -> None:
-        """Handle unified phase transition interrupt."""
-        from rich.prompt import Prompt
-        from rich.panel import Panel
-        
-        # Check interrupt type and dispatch accordingly
+    async def _handle_interrupt(self, payload: dict) -> None:
+        """Handle both phase transition and tool approval interrupts."""
+        # Check interrupt type and set display parameters
         interrupt_type = payload.get("type", "phase_transition")
         
         if interrupt_type == "tool_approval":
-            # Handle tool approval interrupts
-            await self._handle_tool_approval_interrupt(payload)
-            return
+            # Tool approval parameters
+            ui_response = payload.get("ui_response", "")
+            summary = payload.get("summary", "")
+            title = f"🔧 {summary}"
+            border_style = "yellow"
+            prompt_label = "Your choice"
+            options_header = "\n[green]Enter[/green] - Approve and execute\n[yellow]Text[/yellow] - Provide feedback to refine\n[cyan]q[/cyan] - More options\n"
+        else:
+            # Phase transition parameters
+            current_phase = payload.get("current_phase", "")
+            next_phase = payload.get("next_phase", "")
+            summary = payload.get("summary", "")
+            ui_response = payload.get("ui_response", "")
+            prompt_label = f"[bold blue]{current_phase}[/bold blue]"
+            
+            # Display the full plan/output first if available
+            if ui_response:
+                response_md = Markdown(ui_response)
+                self.console.print(Panel(response_md, title=f"Agent ({current_phase})", border_style="green"))
+                self.console.print()  # Add spacing
+            
+            # Setup phase transition specific display
+            title = f"Phase Complete: {current_phase}"
+            border_style = "cyan"
+            options_text = (
+                f"[bold]Phase: {current_phase}[/bold]\n\n"
+                f"{summary}\n\n"
+                f"[bold]Options:[/bold]\n"
+                f"• Press [green]Enter[/green] to proceed to {next_phase}\n"
+                f"• Enter text to provide feedback and stay in {current_phase}\n"
+                f"• Type [yellow]'q'[/yellow] for more options"
+            )
+            ui_response = options_text  # Override for consistent display
+            options_header = ""  # Options already in panel for phase transitions
         
-        # Normal phase transition handling
-        current_phase = payload.get("current_phase", "")
-        next_phase = payload.get("next_phase", "")
-        summary = payload.get("summary", "")
-        ui_response = payload.get("ui_response", "")
+        # Display main panel (tool approval or phase transition options)
+        if interrupt_type == "tool_approval" or not payload.get("ui_response"):
+            self.console.print(Panel(ui_response, title=title, border_style=border_style))
         
-        # Display the full plan/output first if available
-        if ui_response:
-            # Show the complete plan with questions
-            response_md = Markdown(ui_response)
-            self.console.print(Panel(response_md, title=f"Agent ({current_phase})", border_style="green"))
-            self.console.print()  # Add spacing
-        
-        # Display phase summary and options
-        options_text = (
-            f"[bold]Phase: {current_phase}[/bold]\n\n"
-            f"{summary}\n\n"
-            f"[bold]Options:[/bold]\n"
-            f"• Press [green]Enter[/green] to proceed to {next_phase}\n"
-            f"• Enter text to provide feedback and stay in {current_phase}\n"
-            f"• Type [yellow]'q'[/yellow] for more options"
-        )
-        
-        self.console.print(Panel(
-            options_text,
-            title=f"Phase Complete: {current_phase}",
-            border_style="cyan"
-        ))
+        # Show options for tool approval
+        if options_header:
+            self.console.print(options_header)
         
         # Get user input
-        user_input = Prompt.ask(f"[bold blue]{current_phase}[/bold blue]")
+        user_input = Prompt.ask(prompt_label)
         
         if user_input == "":  # Enter pressed
             await self._resume_with_data({"action": "proceed"})
@@ -202,63 +160,12 @@ Type your request or command below.
             elif option.lower() == "r":  # Return to PLAN
                 await self._resume_with_data({"action": "return_to_plan"})
             else:  # Enter or any other input - go back to previous menu
-                # Re-display the original phase transition menu
-                self.console.print(f"\n[dim]Returning to {current_phase} phase options...[/dim]")
+                # Re-display the original menu
+                context_name = "tool approval" if interrupt_type == "tool_approval" else f"{payload.get('current_phase', 'phase')} phase"
+                self.console.print(f"\n[dim]Returning to {context_name} options...[/dim]")
                 # Recursively call the handler to show the menu again
-                await self._handle_phase_transition_interrupt(payload)
+                await self._handle_interrupt(payload)
         else:  # Text entered - feedback for refinement
-            await self._resume_with_data({
-                "action": "refine",
-                "feedback": user_input
-            })
-    
-    async def _handle_tool_approval_interrupt(self, payload: dict) -> None:
-        """Handle tool approval interrupts."""
-        from rich.prompt import Prompt
-        from rich.panel import Panel
-        
-        # Get approval details
-        ui_response = payload.get("ui_response", "")
-        summary = payload.get("summary", "")
-        
-        # Display proposed tools
-        self.console.print(Panel(
-            ui_response,
-            title=f"🔧 {summary}",
-            border_style="yellow"
-        ))
-        
-        # Show options
-        self.console.print("\n[green]Enter[/green] - Approve and execute")
-        self.console.print("[yellow]Text[/yellow] - Provide feedback to refine")
-        self.console.print("[cyan]q[/cyan] - More options\n")
-        
-        # Use sync Prompt.ask (not ask_async) for compatibility
-        user_input = Prompt.ask("Your choice")
-        
-        if not user_input or user_input == "":
-            # Approve
-            await self._resume_with_data({"action": "proceed"})
-        elif user_input.lower() == "q":
-            # Show more options submenu
-            self.console.print("\n[bold]More Options:[/bold]")
-            self.console.print("• Type [red]'q'[/red] to quit the application")
-            self.console.print("• Type [cyan]'r'[/cyan] to return to PLAN phase")
-            self.console.print("• Press [green]Enter[/green] to go back")
-            
-            option = Prompt.ask("[bold]Choose option[/bold]")
-            
-            if option.lower() == "q":  # Really quit
-                await self._resume_with_data({"action": "quit"})
-            elif option.lower() == "r":  # Return to PLAN
-                await self._resume_with_data({"action": "return_to_plan"})
-            else:  # Enter or any other input - go back to previous menu
-                # Re-display the tool approval menu
-                self.console.print(f"\n[dim]Returning to tool approval options...[/dim]")
-                # Recursively call the handler to show the menu again
-                await self._handle_tool_approval_interrupt(payload)
-        else:
-            # Feedback for refinement
             await self._resume_with_data({
                 "action": "refine",
                 "feedback": user_input
@@ -279,8 +186,19 @@ Type your request or command below.
             
             # Handle the resume result (might contain another interrupt)
             if result.get("__interrupt__"):
-                interrupt_payload = result["__interrupt__"][0].value
-                await self._handle_phase_transition_interrupt(interrupt_payload)
+                interrupt_data = result["__interrupt__"]
+                interrupt_payload = None
+                
+                if isinstance(interrupt_data, list) and len(interrupt_data) > 0:
+                    # Check if it's an interrupt object with .value or direct dict
+                    first_item = interrupt_data[0]
+                    interrupt_payload = first_item.value if hasattr(first_item, 'value') else first_item
+                elif isinstance(interrupt_data, dict):
+                    # Direct dict payload
+                    interrupt_payload = interrupt_data
+                
+                if interrupt_payload:
+                    await self._handle_interrupt(interrupt_payload)
             else:
                 # Display final response
                 if result.get("response"):
@@ -289,55 +207,32 @@ Type your request or command below.
                 
                 # Show artifacts
                 if result.get("artifacts"):
-                    artifacts_text = Text("Generated files:\n", style="bold")
+                    self.console.print("[bold]Generated files:[/bold]")
                     for artifact in result["artifacts"]:
-                        artifacts_text.append(f"  • {artifact}\n", style="dim")
-                    self.console.print(artifacts_text)
+                        type_, path = decode_artifact(artifact)
+                        self.console.print(f"  • {path}", style="dim")
                 
                 self.console.print()
                 
         except Exception as e:
             self.console.print(f"[red]Resume error: {e}[/red]")
     
-    def handle_command(self, user_input: str) -> bool:
-        """Handle special commands. Returns True if command was handled."""
-        command = user_input.strip().lower()
-        
-        if command in ["quit", "exit", "q"]:
-            self.console.print("[dim]Goodbye![/dim]")
-            return True
-        elif command == "status":
-            self.print_status()
-            return True
-        elif command == "help":
-            self.print_help()
-            return True
-        elif command == "clear":
-            self.console.clear()
-            self.print_banner()
-            return True
-        
-        return False
     
     async def run(self) -> None:
         """Run interactive CLI loop."""
-        self.console.clear()
-        self.print_banner()
-        self.print_help()
-        
         while True:
             try:
                 user_input = Prompt.ask("[bold blue]cz_agent[/bold blue]")
                 
-                if self.handle_command(user_input):
-                    if user_input.strip().lower() in ["quit", "exit", "q"]:
-                        break
-                    continue
+                # Simple exit check
+                if user_input.strip().lower() in ["quit", "exit", "q"]:
+                    self.console.print("[dim]Goodbye![/dim]")
+                    break
                 
                 await self.process_user_input(user_input)
                 
             except KeyboardInterrupt:
-                self.console.print("\n[dim]Use 'quit' to exit.[/dim]")
+                self.console.print("\n[dim]Use 'quit' to exit or Ctrl+C again.[/dim]")
             except EOFError:
                 break
 
