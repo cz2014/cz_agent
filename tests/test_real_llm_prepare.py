@@ -73,13 +73,13 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     # Track execution status
     workflow_completed = False
     llm_error = None
-    
+
     # Create dynamic mock function to handle variable tool batches
     quit_counter = {"count": 0}  # Track quit sequence
-    tool_approval_count = {"count": 0}  # Track tool batch approvals
+    total_tools_called = {"count": 0}  # Track total tools called
+    tool_approval_count = {"count": 0}  # Track how many times we've approved tool calls
     max_user_activity = {"count": 0}  # Safety limit to prevent infinite loops
-    expected_tool_batches = 2  # PREPARE typically needs 2 batches: structure/PP, then input/script
-    
+
     def mock_prompt_ask(prompt_text):
         """Dynamically respond based on prompt content."""
         # Safety check to prevent infinite loops
@@ -87,52 +87,65 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         if max_user_activity["count"] > 15:  # Increased limit for multiple tool batches
             print(f"  → Safety limit reached ({max_user_activity['count']} prompts), forcing quit")
             return "q"  # Force quit to prevent infinite loop
-        
+
         # Convert Rich markup to plain text for detection
         prompt_str = str(prompt_text)
-        
+
         # Debug: show what prompt we're seeing (with clearer output)
         print(f"    [Mock] Received prompt: '{prompt_str}'")
-        
+
+        # Parse tool count from "Proposed N tool(s)" prompts
+        if "Proposed" in prompt_str and "tool(s)" in prompt_str:
+            # Extract tool count from the prompt
+            import re
+            match = re.search(r"Proposed (\d+) tool\(s\)", prompt_str)
+            if match:
+                tools_in_batch = int(match.group(1))
+                total_tools_called["count"] += tools_in_batch
+                print(f"  → Found {tools_in_batch} tool(s) in this batch, total: {total_tools_called['count']}")
+
         # Tool approval interrupt - exact match for "Your choice"
         if prompt_str == "Your choice":
             # This is the tool approval prompt from _handle_tool_approval_interrupt
             tool_approval_count["count"] += 1
-            print(f"  → Approving tool execution (batch {tool_approval_count['count']} of {expected_tool_batches})")
-            return ""  # Always approve tool executions
-        
+            print(f"  → Tool approval #{tool_approval_count['count']} (total tools so far: {total_tools_called['count']})")
+
+            # Check if we should quit due to too many approvals
+            if tool_approval_count["count"] > 6:
+                print(f"  → Quitting after {tool_approval_count['count']} tool approvals (exceeded limit of 6)")
+                return "q"
+            else:
+                print(f"  → Approving tool execution")
+                return ""  # Approve tool execution
+
         # Phase transition prompts use format "[bold blue]{phase}[/bold blue]"
         # PLAN phase completion - exact match
         elif prompt_str == "[bold blue]PLAN[/bold blue]":
             print(f"  → Approving PLAN→PREPARE transition")
             return ""
-        
+
         # PREPARE phase completion - exact match
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            # This is the phase transition after all tools have been executed
-            # Only quit if we've processed expected number of tool batches
-            if tool_approval_count["count"] >= expected_tool_batches:
+            # This is the phase transition after PREPARE phase completes
+            # KEY LOGIC: Check if no tools were executed
+            if total_tools_called["count"] == 0:
+                print(f"  → No tools executed; quitting before POSTRUN")
                 quit_counter["count"] += 1
-                if quit_counter["count"] == 1:
-                    print(f"  → Requesting quit options at PREPARE→POSTRUN (after {tool_approval_count['count']} tool batches)")
-                    return "q"  # Show options menu
-                else:
-                    print(f"  → Confirming quit")
-                    return "q"  # Really quit
+                return "q"  # Enter submenu
             else:
-                # Not all tool batches executed yet, approve to continue
-                print(f"  → Approving PREPARE continuation (only {tool_approval_count['count']} batches so far)")
+                # Let it continue to POSTRUN if tools were executed
+                print(f"  → Approving PREPARE→POSTRUN ({total_tools_called['count']} tools executed)")
                 return ""
-        
+
         # Choose option prompt (in submenu) - exact match
         elif prompt_str == "[bold]Choose option[/bold]":
-            print(f"  → Quitting from submenu")
+            print(f"  → Confirming quit from submenu")
             return "q"
-        
-        # Default: approve rather than quit (safer for unexpected prompts)
+
+        # Default: approve unexpected prompts
         else:
             print(f"  → Unexpected prompt, defaulting to approve (empty string)")
-            return ""  # Approve by default instead of quitting
+            return ""  # Approve by default
     
     # Apply the dynamic mock
     with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):

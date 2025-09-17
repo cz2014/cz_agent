@@ -217,15 +217,16 @@ class BaseNode:
         # Return simple list - let reducer handle deduplication
         return artifacts
     
-    def _execute_tools_with_retry(self, conversation_starter, current_artifacts=None):
+    def _execute_tools_with_retry(self, conversation_starter, current_artifacts=None, seeded_response=None):
         """Execute tools in a loop with retry on failures.
-        
+
         Works for all nodes; handles both single and multiple tool iterations.
-        
+
         Args:
             conversation_starter: List of messages to start the conversation
             current_artifacts: Existing artifacts list to extend
-            
+            seeded_response: Optional pre-approved tool proposal to start with
+
         Returns:
             tuple: (all_succeeded: bool, artifacts: list, final_response: AIMessage or None, tool_messages: list)
         """
@@ -234,16 +235,26 @@ class BaseNode:
         all_artifacts = current_artifacts if current_artifacts else []
         conversation = list(conversation_starter)
         messages_to_add = []  # Track messages for state
-        
+
+        # Add seeded response if provided
+        if seeded_response:
+            # Don't add to conversation - already there from _build_conversation_with_context
+            # Only track in messages_to_add for state updates
+            messages_to_add.append(seeded_response)
+
         all_succeeded = True
         final_response = None
-        
+
         # Main loop - keep getting and executing tools until LLM stops proposing them
         for iteration in range(MAX_ITERATIONS):
-            # Get LLM response (might have tool calls)
-            response = self._invoke_tool_llm(conversation)
-            conversation.append(response)
-            messages_to_add.append(response)  # Track for state
+            # For first iteration with seeded response, skip LLM call
+            if iteration == 0 and seeded_response and self._has_calls(seeded_response):
+                response = seeded_response
+            else:
+                # Get LLM response (might have tool calls)
+                response = self._invoke_tool_llm(conversation)
+                conversation.append(response)
+                messages_to_add.append(response)  # Track for state
             
             # Check if LLM wants to call tools
             if not self._has_calls(response):
@@ -307,13 +318,13 @@ class BaseNode:
         # Default/fallback patterns
         return {}
     
-    def _build_conversation_with_context(self, state, global_msgs, local_msgs, local_buffer=None):
+    def _build_conversation_with_context(self, state, global_msgs, local_msgs):
         """Build conversation with all context - shared by PLAN and PREPARE."""
         conversation = []
-        
+
         # System prompt
         conversation.append(SystemMessage(content=self._get_system_prompt()))
-        
+
         # Phase-specific context
         if self.phase_name == "plan":
             # For PLAN: Add HPC resource constraints if available
@@ -328,23 +339,22 @@ class BaseNode:
                 conversation.append(HumanMessage(
                     content=f"Execute plan: {json.dumps(state['plan'])}"
                 ))
-        
+
         # Recent global messages (last 3)
         if global_msgs:
             conversation.extend(global_msgs[-3:])
-        
-        # User feedback from Gate (refine scenarios)
+
+        # User feedback from Gate (refine scenarios) with token management
         if local_msgs:
+            max_local = self.config.get("request", {}).get("max_local_messages", 50)
+            if len(local_msgs) > max_local:
+                local_msgs = local_msgs[-max_local:]  # Keep last N messages
             conversation.extend(local_msgs)
-        
+
         # Previous results (from interrupts)
         if state.get("pending_assistant_msg"):
             conversation.append(state["pending_assistant_msg"])
-        
-        # Current local buffer (PREPARE only - full ToolMessages)
-        if local_buffer:
-            conversation.extend(local_buffer)
-        
+
         return conversation
     
     def _is_result_ok(self, msg):
@@ -504,8 +514,8 @@ class GateNode:
                 # Only set what we need - preserve pending_assistant_msg and prepare_proposed_calls
                 return {
                     "phase": "PREPARE",
-                    "prepare_step": None,
-                    "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
+                    "prepare_step": None
+                    # Don't clear local_messages - preserve full transcript
                 }
             elif action == "refine":
                 feedback = user_response.get("feedback", "")
@@ -672,40 +682,42 @@ class PrepareNode(BaseNode):
     
     def _decide_prepare_action(self, state: AgentState, local_msgs: List) -> str:
         """Decide the next PREPARE action based on context.
-        
+
         Returns:
             'propose' - Need to propose tools for approval
             'run' - Ready to execute approved tools
             'finalize' - Ready to finalize the phase
         """
-        # Check if we're finalizing
         prepare_step = state.get("prepare_step")
+
+        # Check explicit states first
         if prepare_step == "finalize":
             return "finalize"
-        
-        # Derive flags
+        elif prepare_step == "await_approval":
+            return "propose"  # Still waiting, shouldn't happen but be safe
+
+        # Check if we have approved tools to run
         pending_assistant_msg = state.get("pending_assistant_msg")
         prepare_proposed_calls = state.get("prepare_proposed_calls")
-        
-        first_time = (pending_assistant_msg is None) and (prepare_proposed_calls is None)
-        has_calls = (prepare_proposed_calls is not None) and len(prepare_proposed_calls) > 0
-        has_feedback = len(local_msgs) > 0
-        
-        # Context-driven detection of "approved to run"
-        approved_to_run = (
-            has_calls and 
-            pending_assistant_msg is not None and 
-            not has_feedback
+
+        # If we have proposals and assistant message but no prepare_step, we're approved to run
+        if prepare_proposed_calls and pending_assistant_msg and not prepare_step:
+            return "run"
+
+        # Check for user feedback (refinement request) - must be last message and HumanMessage
+        has_user_feedback = (
+            len(local_msgs) > 0 and
+            isinstance(local_msgs[-1], HumanMessage)
         )
-        
-        # Decide action
-        if first_time or has_calls:
-            if approved_to_run:
-                return "run"
-            else:
-                return "propose"
-        else:
-            return "finalize"
+
+        if has_user_feedback:
+            return "propose"  # Re-propose with feedback
+
+        # First time or need new proposal
+        if not pending_assistant_msg:
+            return "propose"
+
+        return "finalize"  # Nothing left to do
     
     def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
         """Main PREPARE logic with helper-based dispatch."""
@@ -731,7 +743,7 @@ class PrepareNode(BaseNode):
             # PROPOSAL PATH
             # Build conversation (local_msgs already empty list if no feedback)
             conversation = self._build_conversation_with_context(
-                state, global_msgs, local_msgs, []
+                state, global_msgs, local_msgs
             )
             
             response = self._invoke_tool_llm(conversation)
@@ -746,106 +758,47 @@ class PrepareNode(BaseNode):
                     "prepare_proposed_calls": response.tool_calls,
                     "pending_assistant_msg": response,
                     "ui_response": ui_response
+                    # Don't add to local_messages - run path will handle it
                 }
             else:
                 # No tools needed
                 return {"prepare_step": "finalize"}
         
         else:  # action == "run"
-            # EXECUTION PATH - execute approved tools first, then handle continuation
-            pending_assistant_msg = state.get("pending_assistant_msg")
-            all_artifacts = state.get("artifacts", [])
-            
-            # Step 1: Execute the APPROVED tools directly (don't re-ask LLM)
-            tool_result = self.tool_node.invoke({"messages": [pending_assistant_msg]})
-            tool_messages = tool_result.get("messages", [])
-            
-            # Step 2: Process results and extract artifacts
-            has_failures = False
-            success_messages = []
-            for msg in tool_messages:
-                if self._is_result_ok(msg):
-                    success_messages.append(msg)
-                    artifacts = self._extract_artifacts_from_messages([msg])
-                    all_artifacts.extend(artifacts)
-                else:
-                    has_failures = True
-            
-            # Step 3: Build conversation with results for next steps
-            conversation = self._build_conversation_with_context(
-                state, global_msgs, [], []  # No local messages for execution
+            # EXECUTION PATH - use unified retry mechanism
+            # Build conversation with full local history
+            conversation_starter = self._build_conversation_with_context(
+                state, global_msgs, state.get("local_messages", [])
             )
-            # Note: pending_assistant_msg already in conversation from _build_conversation_with_context
-            conversation.extend(tool_messages)  # Add ALL tool results
+
+            # Execute with seeded response (the approved proposal)
+            all_succeeded, all_artifacts, final_response, messages_to_add = self._execute_tools_with_retry(
+                conversation_starter,
+                current_artifacts=state.get("artifacts", []),
+                seeded_response=state.get("pending_assistant_msg")
+            )
             
-            # Step 4: Handle failures or check for next steps
-            if has_failures:
-                # Try to fix failures
-                MAX_RETRIES = self.config.get("request", {}).get("max_retries", 3)
-                
-                for attempt in range(MAX_RETRIES - 1):  # -1 because we already tried once
-                    # Ask LLM to fix the failures
-                    retry_response = self._invoke_tool_llm(conversation)
-                    
-                    if self._has_calls(retry_response):
-                        # Execute retry
-                        retry_result = self.tool_node.invoke({"messages": [retry_response]})
-                        retry_messages = retry_result.get("messages", [])
-                        
-                        # Check if fixed
-                        all_ok = True
-                        for msg in retry_messages:
-                            if self._is_result_ok(msg):
-                                artifacts = self._extract_artifacts_from_messages([msg])
-                                all_artifacts.extend(artifacts)
-                            else:
-                                all_ok = False
-                        
-                        conversation.append(retry_response)
-                        conversation.extend(retry_messages)
-                        
-                        if all_ok:
-                            has_failures = False
-                            break
-                    else:
-                        break  # No fix available
-                
-                if has_failures:
-                    # Still have failures - propose alternative
-                    alt_response = self._invoke_tool_llm(conversation)
-                    if self._has_calls(alt_response):
-                        ui_response = f"Failed after retries. Proposing alternative approach:\n\n"
-                        ui_response += self._format_tool_calls_for_display(
-                            alt_response.tool_calls, all_artifacts
-                        )
-                        return {
-                            "prepare_step": "await_approval",
-                            "prepare_proposed_calls": alt_response.tool_calls,
-                            "pending_assistant_msg": alt_response,
-                            "ui_response": ui_response,
-                            "artifacts": all_artifacts,
-                            "local_messages": tool_messages
-                        }
-            
-            # Step 5: Check if more tools needed (continuation)
-            next_response = self._invoke_tool_llm(conversation)
-            
-            if self._has_calls(next_response):
+            # Decide next action based on final response
+            if self._has_calls(final_response):
                 # More tools needed
                 ui_response = self._format_tool_calls_for_display(
-                    next_response.tool_calls, all_artifacts
+                    final_response.tool_calls, all_artifacts
                 )
                 return {
                     "prepare_step": "await_approval",
-                    "prepare_proposed_calls": next_response.tool_calls,
-                    "pending_assistant_msg": next_response,
+                    "prepare_proposed_calls": final_response.tool_calls,
+                    "pending_assistant_msg": final_response,
                     "ui_response": ui_response,
                     "artifacts": all_artifacts,
-                    "local_messages": tool_messages
+                    "local_messages": messages_to_add  # Full transcript
                 }
             else:
                 # No more tools needed, finalize
-                return {"prepare_step": "finalize", "artifacts": all_artifacts, "local_messages": tool_messages}
+                return {
+                    "prepare_step": "finalize",
+                    "artifacts": all_artifacts,
+                    "local_messages": messages_to_add  # Full transcript
+                }
     
     def _finalize_prepare(self, state):
         """Finalize with existing summary behavior."""

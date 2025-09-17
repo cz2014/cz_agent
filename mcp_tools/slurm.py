@@ -10,7 +10,7 @@ from .core import ResultEnvelope
 def emit_single(
     commands: Union[List[str], str],
     resources: Optional[Union[Dict[str, Any], str, Any]] = None,
-    save_path: str = "run_all.sbatch"
+    save_path: str = "submit.sh"
 ) -> ResultEnvelope:
     """
     Emit a single SLURM batch script that runs all QE calculations sequentially.
@@ -18,7 +18,7 @@ def emit_single(
     Args:
         commands: List of commands or single command string to execute (include mpi launcher if applicable)
         resources: Task-specific resource requirements (dict or Resources model)
-        save_path: Path where to save the SLURM script
+        save_path: Path where to save the SLURM script (default: 'submit.sh')
     
     Returns:
         ResultEnvelope with script information

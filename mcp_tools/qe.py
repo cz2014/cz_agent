@@ -17,22 +17,15 @@ class Atom(BaseModel):
     
 
 class Structure(BaseModel):
-    """Crystal structure for QE calculations.
-    
-    Supports both ibrav>0 (standard lattices) and ibrav=0 (general lattice).
-    For ibrav=0, cell_parameters must be provided. 
-    For some ibrav, lattice parameters except A are optional. Please provide minimal lattice parameters.
-    """
+    """Crystal structure for QE calculations using general lattice (ibrav=0)."""
     atoms: List[Atom] = Field(description="List of atoms in the structure")
-    
+
     # Lattice specification
     ibrav: int = Field(default=0, description="Bravais lattice index (0 for general lattice)")
-    
-    # For ibrav=0: provide cell_parameters (flattened 3x3 matrix of lattice vectors)
-    # Using flat list to avoid nested list schema issues with Gemini
-    cell_parameters: Optional[List[float]] = Field(
-        default=None,
-        description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values: a1x,a1y,a1z,a2x,a2y,a2z,a3x,a3y,a3z)"
+
+    # Mandatory cell parameters - flattened 3x3 matrix to avoid nested list schema issues
+    cell_parameters: List[float] = Field(
+        description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values)"
     )
     
     # For ibrav>0: provide lattice parameters
@@ -243,11 +236,24 @@ def make_input(
     structure: Structure,
     params: Optional[Union[Dict, str]] = None,
     pp_map: Optional[Union[Dict[str, str], str]] = None,
-    taskspace: str = "./"
+    taskspace: str = "./",
+    filename: str = "scf.in"
 ) -> ResultEnvelope:
     """
     Generate QE input file for given task and structure.
-    Priority: user params > template (.ref/scf.in) > defaults.
+    Priority: input params > template file > hardcoded defaults.
+    Mandatory params: prefix (use formula), pseudo_dir (select one from pp_paths), ecutwfc, nat (number of atoms), ntyp (number of species)
+
+    Args:
+        task: Calculation type ('scf', 'bands', 'relax', etc.)
+        structure: Crystal structure for the calculation
+        params: Override default parameters (optional)
+        pp_map: Pseudopotential mapping element->filename (optional)
+        taskspace: Output directory (default: current dir)
+        filename: Output filename (default: 'scf.in')
+
+    Returns:
+        ResultEnvelope with file path and metadata
     """
     try:
         from pymatgen.io.pwscf import PWInput
@@ -282,32 +288,17 @@ def make_input(
         template_path = default_inputs.get(task, ".ref/scf.in")
         
         # Convert our Structure to pymatgen Structure
-        if structure.ibrav == 0 and structure.cell_parameters:
-            # Use provided cell parameters for ibrav=0
-            # Reshape flattened cell parameters back to 3x3 matrix
-            if len(structure.cell_parameters) != 9:
-                raise ValueError(f"cell_parameters must have exactly 9 values, got {len(structure.cell_parameters)}")
-            lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
-            pmg_struct = PymatgenStructure(
-                lattice=lattice_matrix,
-                species=[atom.element for atom in structure.atoms],
-                coords=[atom.position for atom in structure.atoms],
-                coords_are_cartesian=False
-            )
-        else:
-            # For ibrav>0 or missing cell_parameters, we need lattice parameters
-            # This is a limitation - pymatgen requires lattice matrix
-            # For now, use cell_parameters if available, otherwise raise error
-            if not structure.cell_parameters:
-                raise ValueError(f"No cell_parameters provided for structure")
-            # Reshape flattened cell parameters
-            lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
-            pmg_struct = PymatgenStructure(
-                lattice=lattice_matrix,
-                species=[atom.element for atom in structure.atoms],
-                coords=[atom.position for atom in structure.atoms],
-                coords_are_cartesian=False
-            )
+        # Validate and reshape flattened cell parameters to 3x3 matrix
+        if len(structure.cell_parameters) != 9:
+            raise ValueError(f"cell_parameters must have exactly 9 values, got {len(structure.cell_parameters)}")
+
+        lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
+        pmg_struct = PymatgenStructure(
+            lattice=lattice_matrix,
+            species=[atom.element for atom in structure.atoms],
+            coords=[atom.position for atom in structure.atoms],
+            coords_are_cartesian=False
+        )
         
         # Add pseudopotential properties to structure sites
         for site in pmg_struct:
@@ -318,41 +309,43 @@ def make_input(
             else:
                 site.properties["pseudo"] = f"{element}.UPF"  # Default
         
-        # Try to read default template file (priority 2: default file params)
+        # Step 1: ALWAYS start with hardcoded defaults (lowest priority)
+        prefix = structure.formula or 'qe'
+        pw_input = PWInput(
+            structure=pmg_struct,
+            control={
+                'calculation': task,
+                'prefix': prefix,
+                'pseudo_dir': './',
+                'outdir': './',
+                'verbosity': 'low'
+            },
+            system={
+                'ecutwfc': 60.0,
+                'occupations': 'smearing',
+                'smearing': 'Gaussian',
+                'degauss': 0.01
+            },
+            kpoints_grid=(12, 12, 1)
+        )
+
+        # Step 2: Merge template parameters if template exists (medium priority)
         if Path(template_path).exists():
             try:
-                # Load template as base
-                pw_input = PWInput.from_file(template_path)
-                # Update structure from user input
-                pw_input.structure = pmg_struct
-                
-                # Update calculation type based on task
+                template_input = PWInput.from_file(template_path)
+                # Merge each section from template (template overrides hardcoded)
+                for section in ['control', 'system', 'electrons', 'ions', 'cell']:
+                    if section in template_input.sections and template_input.sections[section]:
+                        pw_input.sections[section].update(template_input.sections[section])
+                # Update k-points if template has them
+                if hasattr(template_input, 'kpoints_grid') and template_input.kpoints_grid:
+                    pw_input.kpoints_grid = template_input.kpoints_grid
+                # Restore task and structure after merge (these should come from function args, not template)
                 pw_input.sections['control']['calculation'] = task
-                
-                # Use chemical formula as default prefix
-                prefix = structure.formula or 'qe'
-                pw_input.sections['control']['prefix'] = prefix
+                pw_input.structure = pmg_struct
             except Exception:
-                # Template parsing failed (e.g., ibrav>0 templates), create from scratch
-                pw_input = None
-        else:
-            pw_input = None
-            
-        if pw_input is None:
-            # No template - use hardcoded defaults (priority 1: hardcoded params)
-            prefix = structure.formula or 'qe'
-            control = {'calculation': task, 'prefix': prefix}
-            system = {'ecutwfc': 60.0}
-            electrons = {}
-            k_grid = (12, 12, 1)
-            
-            pw_input = PWInput(
-                structure=pmg_struct,
-                control=control,
-                system=system,
-                electrons=electrons,
-                kpoints_grid=k_grid
-            )
+                # If template fails to load, keep hardcoded defaults
+                pass
         
         # Apply user parameters (priority 3: user params - highest priority)
         if params:
@@ -377,10 +370,8 @@ def make_input(
                 pw_input.sections['control']['prefix'] = params['prefix']
         
         # Write file
-        prefix = pw_input.sections.get('control', {}).get('prefix', 'qe')
-        input_filename = f"{prefix}.in"
         taskspace_path = resolve_path(taskspace)
-        input_path = taskspace_path / input_filename
+        input_path = taskspace_path / filename
         
         input_path.parent.mkdir(parents=True, exist_ok=True)
         pw_input.write_file(str(input_path))
