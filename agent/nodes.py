@@ -653,7 +653,7 @@ class PlanNode(BaseNode):
         # Show plan highlights
         plan = plan_analysis.plan
         lines.append(f"**Workflow:** {', '.join([t.id for t in plan.topology.tasks])}")
-        lines.append(f"**Material:** {plan.materials.name}")
+        lines.append(f"**Materials:** {', '.join([m.name for m in plan.materials])}")
         lines.append(f"**Confidence:** {plan_analysis.confidence:.0%}\n")
         
         # Show questions if any

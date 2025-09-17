@@ -55,10 +55,6 @@ class Materials(BaseModel):
         default=None,
         description="Materials Project ID when structure_from='materials_project' (e.g., 'mp-1018809')"
     )
-    structure_name: Optional[str] = Field(
-        default=None,
-        description="Builtin structure name when structure_from='fallback' (e.g., 'mos2_monolayer')"
-    )
 
 
 class PPPath(BaseModel):
@@ -72,7 +68,7 @@ class WorkflowPlan(BaseModel):
     meta: MetaInfo = Field(description="Workflow metadata and identification")
     objectives: List[str] = Field(description="Crisp objectives that reflect the user's end goals; seperated by ';'")
     topology: Topology = Field(description="Tasks topology for user's end goals")
-    materials: Materials = Field(description="Material and structure specifications")
+    materials: List[Materials] = Field(description="List of material and structure specifications")
     pp_paths: Optional[List[PPPath]] = Field(
         default=None,
         description="List of pseudopotential directories with descriptions"

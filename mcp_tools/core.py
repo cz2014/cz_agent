@@ -55,33 +55,52 @@ def validate_workspace_path(path: str, path_type: str = "path") -> Tuple[bool, O
 def ensure_dict(value: Any, param_name: str = "parameter") -> Any:
     """
     Ensure a value is a dict, converting from string if necessary.
-    
+    Handles both dict literals and keyword argument format.
+
     Args:
         value: Value that should be a dict (could be string representation)
         param_name: Name of parameter for error messages
-        
+
     Returns:
-        The value as a dict, or original value if not a string
-        
-    Raises:
-        ValueError: If string cannot be parsed as dict
+        The value as a dict, or None if cannot parse, or original value if not a string
     """
-    if isinstance(value, str):
-        import ast
-        try:
-            parsed = ast.literal_eval(value)
-            if not isinstance(parsed, dict):
-                raise ValueError(f"{param_name} string evaluated to {type(parsed).__name__}, expected dict")
+    if not isinstance(value, str):
+        return value
+
+    import ast
+    stripped = value.strip()
+
+    # Handle empty or None-like strings
+    if not stripped or stripped.lower() in ('none', 'null'):
+        return None
+
+    # Try as Python dict literal first
+    try:
+        parsed = ast.literal_eval(stripped)
+        if isinstance(parsed, dict):
             return parsed
-        except (ValueError, SyntaxError) as e:
-            raise ValueError(f"Failed to parse {param_name} as dict: {str(e)}")
-    return value
+        # If it parsed but isn't a dict (e.g., a list), return None
+        return None
+    except (ValueError, SyntaxError):
+        pass
+
+    # Try as keyword arguments to dict() constructor
+    # Example: "prefix='MoS2', ecutwfc=60" -> dict(prefix='MoS2', ecutwfc=60)
+    try:
+        # Use exec with dict available in namespace
+        namespace = {"__builtins__": {"dict": dict}}
+        exec(f"result = dict({stripped})", namespace)
+        return namespace.get('result')
+    except:
+        # If all parsing fails, return None for graceful fallback
+        return None
 
 
 def fs_taskspace(task_id: str) -> ResultEnvelope:
     """
     Creates a subdirectory for organizing task-specific files.
     Always creates subdirectory under AGENT_WORKSPACE.
+    If exactly one supported task, do NOT call this function!
     
     Args:
         task_id: Required subdirectory name for task organization

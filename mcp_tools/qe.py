@@ -1,7 +1,9 @@
 """
 Quantum ESPRESSO input generation and output parsing tools.
 """
+import os
 import re
+import yaml
 import numpy as np
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Tuple
@@ -27,18 +29,28 @@ class Structure(BaseModel):
     cell_parameters: List[float] = Field(
         description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values)"
     )
-    
+
     # For ibrav>0: provide lattice parameters
     A: Optional[float] = Field(default=None, description="Lattice parameter A in Angstrom")
-    B: Optional[float] = Field(default=None, description="Lattice parameter B in Angstrom") 
+    B: Optional[float] = Field(default=None, description="Lattice parameter B in Angstrom")
     C: Optional[float] = Field(default=None, description="Lattice parameter C in Angstrom")
     cosAB: Optional[float] = Field(default=None, description="Cosine of angle between A and B")
     cosAC: Optional[float] = Field(default=None, description="Cosine of angle between A and C")
     cosBC: Optional[float] = Field(default=None, description="Cosine of angle between B and C")
-    
+
     # Optional metadata
     formula: Optional[str] = Field(default=None, description="Chemical formula (e.g., 'MoS2')")
     source: Optional[str] = Field(default=None, description="Source of structure (file path or database ID)")
+
+
+class MaterialQuery(BaseModel):
+    """Query parameters for Materials Project search."""
+    formula: Optional[str] = Field(None, description="Chemical formula e.g. 'MoS2'")
+    material_id: Optional[str] = Field(None, description="MP ID e.g. 'mp-1234', can be found in WorkflowPlan.materials.material_id")
+    band_gap: Optional[Tuple[float, float]] = Field(None, description="Band gap range (min, max) in eV")
+    energy_above_hull: Optional[Tuple[float, float]] = Field(None, description="Energy above hull range in eV/atom")
+    spacegroup_number: Optional[int] = Field(None, description="Space group number")
+    crystal_system: Optional[str] = Field(None, description="Crystal system: Triclinic, Monoclinic, Orthorhombic, Tetragonal, Trigonal, Hexagonal, Cubic")
 
 
 def read_structure(file_path: str) -> ResultEnvelope:
@@ -448,4 +460,136 @@ def collect(workdir_or_files: Union[str, List[str]]) -> ResultEnvelope:
             ok=False,
             errors=[f"Failed to collect QE outputs: {str(e)}"],
             provenance={"tool": "qe.collect", "version": "1.0"}
+        )
+
+
+def search_materials_project(
+    query: Union[Dict[str, Any], str],
+    output_path: str
+) -> ResultEnvelope:
+    """
+    Search Materials Project and download the most stable structure.
+
+    Args:
+        query: Search parameters - Dict or string representation with these fields:
+            - material_id: Direct MP ID lookup (e.g., 'mp-1234', 'mvc-5678')
+            - formula: Chemical formula (e.g., 'MoS2', 'Fe2O3')
+            - band_gap: Band gap range in eV, tuple (min, max)
+            - energy_above_hull: Energy range in eV/atom, tuple (min, max)
+            - spacegroup_number: Space group number (1-230)
+            - crystal_system: Triclinic, Monoclinic, Orthorhombic, Tetragonal,
+                             Trigonal, Hexagonal, or Cubic
+        output_path: Where to save CIF structure file
+
+    Examples:
+        query={'material_id': 'mp-1023924'}
+        query="{'formula': 'MoS2', 'band_gap': (1.0, 2.0)}"
+
+    Returns:
+        ResultEnvelope with structure metadata and file path
+    """
+    from mp_api.client import MPRester
+    from pymatgen.core import Structure as PymatgenStructure
+    from .core import resolve_path, ensure_dict
+
+    try:
+        # Handle string representations of dict parameters
+        query = ensure_dict(query, "query")
+        if query is None:
+            return ResultEnvelope(
+                ok=False,
+                errors=["Invalid query format. Expected dict with MaterialQuery fields."],
+                provenance={"tool": "qe.search_materials_project", "version": "1.0"}
+            )
+
+        # Convert dict to MaterialQuery
+        query = MaterialQuery(**query)
+
+        # Load configuration
+        config_path = Path(__file__).parent.parent / "profiles" / "llm_config.yaml"
+        with open(config_path) as f:
+            config = yaml.safe_load(f)
+
+        # Get API key
+        mp_config = config.get('materials_project', {})
+        api_key_str = mp_config.get('api_key')
+        max_results = mp_config.get('max_results', 5)
+
+        # Resolve environment variable
+        if api_key_str and api_key_str.startswith('${') and api_key_str.endswith('}'):
+            env_var = api_key_str[2:-1]
+            api_key = os.environ.get(env_var)
+        else:
+            api_key = api_key_str
+
+        # Build search parameters
+        search_params = {}
+
+        # Handle direct material_id lookup
+        if query.material_id:
+            search_params['material_ids'] = [query.material_id]
+        else:
+            # Build search criteria
+            if query.formula:
+                search_params['formula'] = query.formula
+            if query.band_gap:
+                search_params['band_gap'] = query.band_gap
+            if query.energy_above_hull:
+                search_params['energy_above_hull'] = query.energy_above_hull
+            if query.spacegroup_number:
+                search_params['spacegroup_number'] = query.spacegroup_number
+            if query.crystal_system:
+                search_params['crystal_system'] = query.crystal_system
+
+        # Limit results
+        search_params['num_chunks'] = 1
+        search_params['chunk_size'] = max_results
+
+        # Execute search
+        with MPRester(api_key) as mpr:
+            materials = mpr.materials.summary.search(**search_params)
+
+        if not materials:
+            return ResultEnvelope(
+                ok=False,
+                errors=["No structures found matching the search criteria"],
+                provenance={"tool": "qe.search_materials_project", "version": "1.0"}
+            )
+
+        # Select most stable structure (lowest energy_above_hull)
+        if len(materials) > 1:
+            materials.sort(key=lambda m: m.energy_above_hull if m.energy_above_hull is not None else float('inf'))
+
+        selected = materials[0]
+        structure = selected.structure
+
+        # Resolve output path using common pattern
+        full_path = resolve_path(output_path)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Save as CIF
+        structure.to(filename=str(full_path), fmt="cif")
+
+        # Return success with metadata (following pattern from other MCP tools)
+        return ResultEnvelope(
+            ok=True,
+            data={
+                "material_id": str(selected.material_id),
+                "formula": selected.formula_pretty,
+                "band_gap": selected.band_gap,
+                "energy_above_hull": selected.energy_above_hull,
+                "is_stable": selected.is_stable,
+                "num_sites": selected.nsites,
+                "file_path": str(output_path),
+                "file_type": "structure",
+                "summary": f"Downloaded {selected.formula_pretty} structure (mp-id: {selected.material_id})"
+            },
+            provenance={"tool": "qe.search_materials_project", "version": "1.0"}
+        )
+
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"API request failed: {str(e)}"],
+            provenance={"tool": "qe.search_materials_project", "version": "1.0"}
         )

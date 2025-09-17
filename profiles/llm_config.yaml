@@ -46,6 +46,11 @@ rate_limit:
   requests_per_minute: 60
   tokens_per_minute: 50000
 
+# Materials Project API configuration
+materials_project:
+  api_key: ${MATERIALS_PROJECT_API_KEY}
+  max_results: 20  # Maximum results to fetch from Materials Project
+
 # Context and streaming settings
 context:
   max_messages: 20             # Maximum messages to keep in context

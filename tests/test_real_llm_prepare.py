@@ -60,7 +60,7 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     print("\n📋 STEP 2: Mock User Interactions")
     print("-" * 40)
     
-    user_message = "I want to carry out a scf calculation for MoS2 monolayer (the structure file is './MoS2.cif', use PPs in ./)"
+    user_message = "I want to carry out a scf calculation for MoS2 monolayer (download the structure file from materials project, using 'mp-1023924', use PPs in ./)"
     print(f"Simulating user input: '{user_message}'")
     print("Mocking phase transitions and quit after PREPARE")
     
