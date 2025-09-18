@@ -79,15 +79,13 @@ class BaseNode:
         # Extract messages
         global_messages = list(state.get("global_messages", []))
         local_messages = list(state.get("local_messages", []))
-        
+
         # Do the computation (subclass implements)
         result = self._compute(state, global_messages, local_messages)
-        
-        # Only clear local_messages if node didn't explicitly set them
-        # This allows nodes like PrepareNode to preserve tool execution messages
-        if "local_messages" not in result:
-            result["local_messages"] = [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
-        
+
+        # Don't automatically clear local_messages - let each node decide
+        # This preserves messages during quit-restart scenarios
+
         return result
     
     def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
@@ -419,14 +417,13 @@ class GateNode:
             "user_input": None
         }
     
-    def _build_refinement_messages(self, state, feedback):
-        """Build messages for refinement scenarios."""
+    def _build_local_messages(self, state, feedback=None):
+        """Add messages (except user's input) to the local messages."""
         messages = []
-        if state.get("user_input"):
-            messages.append(HumanMessage(content=state["user_input"]))
         if state.get("pending_assistant_msg"):
             messages.append(state["pending_assistant_msg"])
-        messages.append(HumanMessage(content=feedback))
+        if feedback:
+            messages.append(HumanMessage(content=feedback))
         return messages
     
     def execute(self, state: AgentState) -> dict:
@@ -542,7 +539,7 @@ class GateNode:
         elif action == "refine":
             # Phase transition refinement
             feedback = user_response.get("feedback", "")
-            messages = self._build_refinement_messages(state, feedback)
+            messages = self._build_local_messages(state, feedback)
             update.update({
                 "phase": current_phase,
                 "local_messages": messages
@@ -555,9 +552,9 @@ class GateNode:
             })
         
         elif action == "quit":
+            messages = self._build_local_messages(state)
             update.update({
-                "phase": "END",
-                "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
+                "phase": "END"
             })
         
         return update if action != "unknown" else {}  # Return empty dict for unknown actions
@@ -577,9 +574,6 @@ class PlanNode(BaseNode):
         conversation = self._build_conversation_with_context(
             state, global_msgs, local_msgs
         )
-        
-        # Note: user_input is already in local_msgs from process_user_input
-        # No need to add it again here
         
         # Generate or refine plan with conversation
         plan_analysis = self._generate_or_refine_plan(conversation)

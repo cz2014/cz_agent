@@ -28,7 +28,13 @@ def temp_workspace():
     
     # Create workspace directory directly
     workspace.mkdir(exist_ok=True)
-    
+
+    # Clean existing session.log for fresh test
+    session_log = workspace / "session.log"
+    if session_log.exists():
+        session_log.unlink()
+        print(f"✓ Cleaned existing session.log")
+
     print(f"\n📁 Test workspace created at: {workspace.absolute()}")
     
     yield workspace
@@ -60,7 +66,8 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     print("\n📋 STEP 2: Mock User Interactions")
     print("-" * 40)
     
-    user_message = "I want to carry out a scf calculation for MoS2 monolayer (download the structure file from materials project, using 'mp-1023924', use PPs in ./)"
+    # user_message = "I want to carry out a scf calculation for MoS2 monolayer (download the structure file from materials project, using 'mp-1023924', use PPs in ./)"
+    user_message = "I want to carry out a scf calculation for MoS2 monolayer (use the structure file './MoS2.cif', use PPs in ./)"
     print(f"Simulating user input: '{user_message}'")
     print("Mocking phase transitions and quit after PREPARE")
     

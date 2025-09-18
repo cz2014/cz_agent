@@ -28,7 +28,13 @@ def temp_workspace():
     
     # Create workspace directory directly
     workspace.mkdir(exist_ok=True)
-    
+
+    # Clean existing session.log for fresh test
+    session_log = workspace / "session.log"
+    if session_log.exists():
+        session_log.unlink()
+        print(f"✓ Cleaned existing session.log")
+
     print(f"\n📁 Test workspace created at: {workspace.absolute()}")
     
     yield workspace
@@ -80,9 +86,9 @@ async def test_cli_plan_phase_only(temp_workspace):
         "the structure file is './MoS2.cif'",  # Provide feedback when prompted
         "q",                                     # Then quit
     ]):
-        # Create CLI app and process the workflow
-        app = CLIApp(workspace, session_id)
-        print("✓ CLI app created with improved logging system")
+        # Create CLI app with in-memory database (no persistence)
+        app = CLIApp(workspace, session_id, db_path="in_memory")
+        print("✓ CLI app created with in-memory checkpointer")
         
         if not app.agent_graph:
             print("❌ Agent graph failed to initialize")
@@ -130,11 +136,15 @@ async def test_cli_plan_phase_only(temp_workspace):
                 print(f"  ⚠️ Plan version not incremented (version: {version})")
             
             # Check if structure_path was updated with the feedback
-            structure_path = saved_plan.get("materials", {}).get("structure_path")
-            if structure_path:
-                print(f"  ✓ Structure path in plan: {structure_path}")
+            materials = saved_plan.get("materials", [])
+            if materials and isinstance(materials, list) and len(materials) > 0:
+                structure_path = materials[0].get("structure_path")
+                if structure_path:
+                    print(f"  ✓ Structure path in plan: {structure_path}")
+                else:
+                    print(f"  ⚠️ Structure path not set in plan")
             else:
-                print(f"  ⚠️ Structure path not set in plan")
+                print(f"  ⚠️ No materials found in plan")
     else:
         print("❌ No plan manifest found")
     

@@ -17,22 +17,24 @@ from agent.state import decode_artifact
 class CLIApp:
     """Minimal CLI application - pure UI layer."""
     
-    def __init__(self, workspace: str = "./workspace", session_id: Optional[str] = None):
+    def __init__(self, workspace: str = "./workspace", session_id: Optional[str] = None,
+                 db_path: str = "./agent_state.db"):
         # Direct attributes - no context object
         self.workspace = Path(workspace).resolve()
         self.session_id = session_id or f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self.console = Console()
-        
+        self.db_path = db_path
+
         # Setup workspace directory (flat structure - LLM decides organization via tools)
         self.workspace.mkdir(parents=True, exist_ok=True)
-        
+
         # Set workspace environment variable for tool validation
         import os
         os.environ['AGENT_WORKSPACE'] = str(self.workspace)
-        
-        # Create agent graph
+
+        # Create agent graph with database path
         try:
-            self.agent_graph = create_agent_graph()
+            self.agent_graph = create_agent_graph(db_path=db_path)
         except Exception as e:
             self.console.print(f"[red]Error setting up agent: {e}[/red]")
             self.agent_graph = None
@@ -220,34 +222,42 @@ class CLIApp:
     
     async def run(self) -> None:
         """Run interactive CLI loop."""
-        while True:
-            try:
-                user_input = Prompt.ask("[bold blue]cz_agent[/bold blue]")
-                
-                # Simple exit check
-                if user_input.strip().lower() in ["quit", "exit", "q"]:
-                    self.console.print("[dim]Goodbye![/dim]")
+        try:
+            while True:
+                try:
+                    user_input = Prompt.ask("[bold blue]cz_agent[/bold blue]")
+
+                    # Simple exit check
+                    if user_input.strip().lower() in ["quit", "exit", "q"]:
+                        self.console.print("[dim]Goodbye![/dim]")
+                        break
+
+                    await self.process_user_input(user_input)
+
+                except KeyboardInterrupt:
+                    self.console.print("\n[dim]Use 'quit' to exit or Ctrl+C again.[/dim]")
+                except EOFError:
                     break
-                
-                await self.process_user_input(user_input)
-                
-            except KeyboardInterrupt:
-                self.console.print("\n[dim]Use 'quit' to exit or Ctrl+C again.[/dim]")
-            except EOFError:
-                break
+        finally:
+            # Clean shutdown of async resources
+            if self.agent_graph:
+                await self.agent_graph.aclose()
 
 
 @click.command()
 @click.option("--workspace", "-w", default="./workspace", help="Workspace directory")
 @click.option("--session-id", "-s", default=None, help="Session ID")
+@click.option("--db-path", "-d", default="./agent_state.db",
+              help="Database path for checkpoints (use 'in_memory' for RAM-only)")
 def main(
     workspace: str = "./workspace",
-    session_id: Optional[str] = None
+    session_id: Optional[str] = None,
+    db_path: str = "./agent_state.db"
 ) -> None:
     """cz_agent: Single-agent CLI for Quantum ESPRESSO calculations."""
-    
+
     # Direct instantiation - no context
-    app = CLIApp(workspace, session_id)
+    app = CLIApp(workspace, session_id, db_path)
     
     try:
         asyncio.run(app.run())

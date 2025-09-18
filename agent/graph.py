@@ -154,7 +154,8 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
 class AgentGraph:
     """Main LangGraph state machine for the agent workflow."""
     
-    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None, llm=None):
+    def __init__(self, llm_provider: str = "gemini", config_path: Optional[str] = None, llm=None,
+                 db_path: str = "./agent_state.db"):
         """Initialize graph with dependency injection support.
         
         Args:
@@ -188,17 +189,31 @@ class AgentGraph:
         
         # Build the graph
         self.graph = self._build_graph()
-        
-        # Add persistent memory for checkpointing
-        try:
-            from langgraph.checkpoint.sqlite import SqliteSaver
-            self.checkpointer = SqliteSaver.from_conn_string("agent_state.db")
-        except ImportError:
-            # Fallback to in-memory checkpointer
-            print("Warning: SQLite checkpointer not available, using memory")
+
+        # Setup checkpointer based on db_path
+        from contextlib import AsyncExitStack
+        self._checkpoint_stack = AsyncExitStack()
+        self.compiled_graph = None
+
+        if db_path == "in_memory":
+            # User explicitly wants memory-only
+            from langgraph.checkpoint.memory import MemorySaver
             self.checkpointer = MemorySaver()
-        
-        self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
+            self._checkpointer_ctx = None
+            self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
+        else:
+            # Try to use AsyncSqliteSaver
+            try:
+                from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+                self._checkpointer_ctx = AsyncSqliteSaver.from_conn_string(db_path)
+                self.checkpointer = None  # Will be set when context entered
+            except ImportError:
+                # Fallback to MemorySaver if sqlite not available
+                from langgraph.checkpoint.memory import MemorySaver
+                self.checkpointer = MemorySaver()
+                self._checkpointer_ctx = None
+                self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
+                print(f"Warning: SQLite checkpointer not available, using in-memory")
     
     def _build_graph(self) -> StateGraph:
         """Build the LangGraph state machine."""
@@ -326,8 +341,29 @@ class AgentGraph:
         else:
             # phase == "ARCHIVE" means refine (rare)
             return "archive_compute"
-    
-    
+
+    async def _ensure_compiled(self):
+        """Lazily compile graph with async checkpointer if needed."""
+        if self.compiled_graph:
+            return
+
+        if self._checkpointer_ctx:
+            # Enter async context and get the actual checkpointer
+            self.checkpointer = await self._checkpoint_stack.enter_async_context(
+                self._checkpointer_ctx
+            )
+        elif self.checkpointer is None:
+            # Should not happen, but safety fallback
+            from langgraph.checkpoint.memory import MemorySaver
+            self.checkpointer = MemorySaver()
+
+        self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
+
+    async def aclose(self):
+        """Close async resources cleanly."""
+        await self._checkpoint_stack.aclose()
+
+
     async def process_user_input(
         self,
         user_input: str,
@@ -336,15 +372,18 @@ class AgentGraph:
     ) -> Dict[str, Any]:
         """
         Process user input through the graph workflow.
-        
+
         Args:
             user_input: User message/command
             session_id: Session ID for checkpointing
             workspace: Workspace directory
-            
+
         Returns:
             Response from the workflow
         """
+        # Ensure graph is compiled with async checkpointer
+        await self._ensure_compiled()
+
         # Setup logging to capture debug stream
         import logging
         from pathlib import Path
@@ -359,9 +398,8 @@ class AgentGraph:
         
         # Setup session callback handler for LLM I/O logging if not already set
         if self.session_callback_handler is None:
-            # Clear existing log file for new session
-            if log_path.exists():
-                log_path.write_text("")  # Truncate the file
+            # Always append to existing log (never truncate)
+            # Tests and users can manually delete if they want a fresh log
             self.session_callback_handler = SessionFileCallbackHandler(log_path)
         
         # Configure logging to always include file handler for other events
@@ -446,6 +484,9 @@ class AgentGraph:
     
     async def resume_from_interrupt(self, resume_data: dict, session_id: str = "default") -> Dict[str, Any]:
         """Resume graph execution from an interrupt with provided data."""
+        # Ensure graph is compiled with async checkpointer
+        await self._ensure_compiled()
+
         try:
             config = {"configurable": {"thread_id": session_id}}
             # Add callbacks if we have a callback handler
@@ -479,16 +520,18 @@ class AgentGraph:
 def create_agent_graph(
     llm_provider: str = "gemini",
     config_path: Optional[str] = None,
-    llm=None
+    llm=None,
+    db_path: str = "./agent_state.db"
 ) -> AgentGraph:
     """Create and configure the agent graph with dependency injection support.
-    
+
     Args:
         llm_provider: Provider name (gemini, deepseek, local)
         config_path: Path to config file
         llm: Optional pre-built LLM for testing
-        
+        db_path: Database path for checkpoints (use 'in_memory' for RAM-only)
+
     Returns:
         Configured AgentGraph instance
     """
-    return AgentGraph(llm_provider, config_path, llm)
+    return AgentGraph(llm_provider, config_path, llm, db_path)
