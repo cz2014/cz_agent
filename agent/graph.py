@@ -446,7 +446,7 @@ class AgentGraph:
 
                 # Get or create state
                 from .state import create_initial_state
-                current_state = self.compiled_graph.get_state(config)
+                current_state = await self.compiled_graph.aget_state(config)
                 state = current_state.values if current_state.values else create_initial_state(workspace)
 
                 # Update with user input
@@ -476,11 +476,11 @@ class AgentGraph:
             }
 
 
-    def get_state(self, session_id: str = "default") -> Optional[AgentState]:
+    async def get_state(self, session_id: str = "default") -> Optional[AgentState]:
         """Get current state for a session."""
         try:
             config = {"configurable": {"thread_id": session_id}}
-            current_state = self.compiled_graph.get_state(config)
+            current_state = await self.compiled_graph.aget_state(config)
             return current_state.values if current_state.values else None
         except Exception:
             return None
