@@ -184,7 +184,7 @@ async def test_original_problem_fixed(temp_workspace):
                     # Attempt to process user input (will fail due to mock, but that's OK)
                     if app.agent_graph:
                         try:
-                            await app.process_user_input(user_message)
+                            await app.process_turn(user_input=user_message)
                         except Exception:
                             pass  # Expected to fail in test environment
                     

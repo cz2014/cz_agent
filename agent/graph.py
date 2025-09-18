@@ -364,53 +364,34 @@ class AgentGraph:
         await self._checkpoint_stack.aclose()
 
 
-    async def process_user_input(
-        self,
-        user_input: str,
-        session_id: str = "default",
-        workspace: str = "./workspace"
-    ) -> Dict[str, Any]:
-        """
-        Process user input through the graph workflow.
-
-        Args:
-            user_input: User message/command
-            session_id: Session ID for checkpointing
-            workspace: Workspace directory
-
-        Returns:
-            Response from the workflow
-        """
-        # Ensure graph is compiled with async checkpointer
-        await self._ensure_compiled()
-
-        # Setup logging to capture debug stream
+    def _setup_environment(self, workspace: str) -> None:
+        """Setup workspace and logging - used by both initial and resume paths."""
+        import os
         import logging
         from pathlib import Path
-        import os
-        
+
         # Ensure AGENT_WORKSPACE is set for this workspace
         if not os.environ.get('AGENT_WORKSPACE'):
             os.environ['AGENT_WORKSPACE'] = str(Path(workspace).resolve())
-        
+
         log_path = Path(workspace) / "session.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        
+
         # Setup session callback handler for LLM I/O logging if not already set
         if self.session_callback_handler is None:
             # Always append to existing log (never truncate)
             # Tests and users can manually delete if they want a fresh log
             self.session_callback_handler = SessionFileCallbackHandler(log_path)
-        
+
         # Configure logging to always include file handler for other events
         # Check if our specific file handler already exists to avoid duplicates
         root_logger = logging.getLogger()
         file_handler_exists = any(
-            isinstance(handler, logging.FileHandler) and 
+            isinstance(handler, logging.FileHandler) and
             getattr(handler, 'baseFilename', None) == str(log_path.resolve())
             for handler in root_logger.handlers
         )
-        
+
         if not file_handler_exists:
             # Add file handler to existing logging setup
             file_handler = logging.FileHandler(log_path, mode='a')
@@ -418,61 +399,98 @@ class AgentGraph:
             file_handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
             root_logger.addHandler(file_handler)
             root_logger.setLevel(min(root_logger.level, logging.INFO))
-        
+
+    async def process_turn(
+        self,
+        session_id: str = "default",
+        workspace: str = "./workspace",
+        user_input: str = None,
+        resume_data: dict = None
+    ) -> Dict[str, Any]:
+        """Process a turn of conversation - either initial input or resume.
+
+        Args:
+            session_id: Session ID for checkpointing
+            workspace: Workspace directory
+            user_input: Initial user input (if starting fresh)
+            resume_data: Resume data (if resuming from interrupt)
+
+        Returns:
+            Response dictionary with phase, artifacts, errors, etc.
+        """
+        # Validate exactly one input type is provided
+        if (user_input is None) == (resume_data is None):
+            raise ValueError("Exactly one of user_input or resume_data must be provided")
+
+        # Ensure graph is compiled with async checkpointer
+        await self._ensure_compiled()
+
+        # Setup workspace and logging for both paths
+        self._setup_environment(workspace)
+        # Build config with callbacks
+        config = {"configurable": {"thread_id": session_id}}
+        if self.session_callback_handler is not None:
+            config["callbacks"] = [self.session_callback_handler]
+
+        import logging
         logger = logging.getLogger("cz_agent.session")
-        logger.info(f"[USER] === INPUT: {user_input} ===")
-        
+
         try:
-            # Get current state or create initial state
-            base_config = {"configurable": {"thread_id": session_id}}
-            
-            try:
-                current_state = self.compiled_graph.get_state(base_config)
-                if current_state.values:
-                    state = current_state.values
+
+            if resume_data:
+                # Resume path
+                action = resume_data.get('action', 'unknown')
+                if action == 'refine' and resume_data.get('feedback'):
+                    logger.info(f"[USER] === REFINE: {resume_data['feedback']} ===")
                 else:
-                    # Create initial state
+                    logger.info(f"[USER] === RESUME: {action} ===")
+                from langgraph.types import Command
+                result = await self.compiled_graph.ainvoke(
+                    Command(resume=resume_data), config
+                )
+            else:
+                # Initial input path
+                logger.info(f"[USER] === INPUT: {user_input} ===")
+
+                # Get or create state
+                try:
+                    current_state = self.compiled_graph.get_state(config)
+                    if current_state.values:
+                        state = current_state.values
+                    else:
+                        from .state import create_initial_state
+                        state = create_initial_state(workspace)
+                except Exception:
                     from .state import create_initial_state
                     state = create_initial_state(workspace)
-            except Exception:
-                # Create initial state if no existing state
-                from .state import create_initial_state
-                state = create_initial_state(workspace)
-            
-            # Update state with user input and add proper message
-            state["user_input"] = user_input
-            
-            # Use reducer-friendly state update for local_messages
-            updated_state = {
-                **state,
-                "local_messages": [HumanMessage(content=user_input)]  # Initial input goes to local
-            }
-            
-            # Create execution config with callbacks if we have a callback handler
-            config = base_config.copy()
-            if self.session_callback_handler is not None:
-                config["callbacks"] = [self.session_callback_handler]
-            
-            # Execute graph workflow
-            result = await self.compiled_graph.ainvoke(updated_state, config)
-            
+
+                # Update with user input
+                state["user_input"] = user_input
+                updated_state = {
+                    **state,
+                    "local_messages": [HumanMessage(content=user_input)]
+                }
+
+                result = await self.compiled_graph.ainvoke(updated_state, config)
+            # Return result as-is (already properly formatted)
             return {
                 "response": result.get("ui_response", "Processing..."),
                 "phase": result.get("phase"),
                 "artifacts": result.get("artifacts", []),
                 "errors": result.get("errors", []),
-                "__interrupt__": result.get("__interrupt__", None)  # Include interrupts
+                "__interrupt__": result.get("__interrupt__", None)
             }
-            
+
         except Exception as e:
             return {
-                "response": f"Error processing request: {str(e)}",
-                "phase": state.get("phase", "UNKNOWN"),
+                "response": f"Error: {str(e)}",
+                "phase": "UNKNOWN",
                 "artifacts": [],
                 "errors": [str(e)],
                 "__interrupt__": None
             }
-    
+
+
     def get_state(self, session_id: str = "default") -> Optional[AgentState]:
         """Get current state for a session."""
         try:
@@ -481,38 +499,6 @@ class AgentGraph:
             return current_state.values if current_state.values else None
         except Exception:
             return None
-    
-    async def resume_from_interrupt(self, resume_data: dict, session_id: str = "default") -> Dict[str, Any]:
-        """Resume graph execution from an interrupt with provided data."""
-        # Ensure graph is compiled with async checkpointer
-        await self._ensure_compiled()
-
-        try:
-            config = {"configurable": {"thread_id": session_id}}
-            # Add callbacks if we have a callback handler
-            if self.session_callback_handler is not None:
-                config["callbacks"] = [self.session_callback_handler]
-            from langgraph.types import Command
-            
-            # Resume with the provided data
-            result = await self.compiled_graph.ainvoke(Command(resume=resume_data), config)
-            
-            return {
-                "response": result.get("ui_response", "Resumed processing..."),
-                "phase": result.get("phase"),
-                "artifacts": result.get("artifacts", []),
-                "errors": result.get("errors", []),
-                "__interrupt__": result.get("__interrupt__", None)
-            }
-            
-        except Exception as e:
-            return {
-                "response": f"Error resuming from interrupt: {str(e)}",
-                "phase": "UNKNOWN",
-                "artifacts": [],
-                "errors": [str(e)],
-                "__interrupt__": None
-            }
     
 
 

@@ -94,7 +94,7 @@ async def test_cli_plan_phase_with_restart(temp_workspace):
         else:
             try:
                 # Process initial input
-                await app1.process_user_input(user_message)
+                await app1.process_turn(user_input=user_message)
                 print("✓ Phase 1 workflow executed (agent asked for structure path)")
                 workflow_phase1_completed = True
             except Exception as e:
@@ -158,7 +158,7 @@ async def test_cli_plan_phase_with_restart(temp_workspace):
             try:
                 # Send follow-up message (or even empty to continue)
                 # Agent should remember it was waiting for structure file path
-                await app2.process_user_input("the structure file is './MoS2.cif'")
+                await app2.process_turn(user_input="the structure file is './MoS2.cif'")
                 print("✓ Phase 2 workflow executed (plan completed)")
                 workflow_phase2_completed = True
             except Exception as e:

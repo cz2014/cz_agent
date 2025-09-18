@@ -166,7 +166,7 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         else:
             try:
                 # Process user input through CLI
-                await app.process_user_input(user_message)
+                await app.process_turn(user_input=user_message)
                 print("✓ CLI workflow executed")
                 workflow_completed = True
             except Exception as e:
