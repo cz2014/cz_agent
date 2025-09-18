@@ -39,7 +39,7 @@ request:
   timeout: 60                   # Request timeout in seconds
   max_retries: 5               # Maximum retry attempts
   retry_delay: 1               # Delay between retries (seconds)
-  max_local_messages: 50       # Maximum local messages to keep in conversation
+  max_local_messages: 90       # Maximum local messages to keep in conversation
   
 # Rate limiting (if needed)
 rate_limit:

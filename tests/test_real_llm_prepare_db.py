@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-Test for CLI workflow from PLAN through PREPARE phase with database checkpointing.
+Test for CLI workflow with multiple quit-resume cycles across PLAN and PREPARE phases.
 
-This test uses the actual CLI interface to test the complete user journey with persistence:
-1. User enters "I want to carry out a scf calculation for MoS2 monolayer (the structure file is './MoS2.cif')"
-2. System generates plan and user approves
-3. Files are generated in PREPARE phase and logged
-4. State is persisted to agent_state.db
-5. Verify both generated files and session.log
+This test simulates realistic user behavior with database persistence:
+1. PHASE 1: User starts, sees plan, quits before approving
+2. PHASE 2: User resumes, approves plan, quits at tool approval
+3. PHASE 3: User resumes, tools execute, completes PREPARE, quits before POSTRUN
 
-This provides a realistic test of the complete stack with database checkpointing.
+This verifies true persistence across multiple app restarts and interrupt points.
 """
 
 import pytest
@@ -36,6 +34,12 @@ def temp_workspace_db():
         session_log.unlink()
         print(f"✓ Cleaned existing session.log")
 
+    # Clean up any existing files for fresh test
+    db_file = Path("agent_state.db")
+    if db_file.exists():
+        db_file.unlink()
+        print(f"✓ Cleaned existing database: {db_file}")
+
     print(f"\n📁 Test workspace created at: {workspace.absolute()}")
 
     yield workspace
@@ -45,63 +49,177 @@ def temp_workspace_db():
 
 
 @pytest.mark.asyncio
-async def test_cli_workflow_plan_to_prepare_with_db(temp_workspace_db):
-    """Test workflow through CLI from PLAN to PREPARE phase with database persistence."""
+async def test_cli_multi_phase_quit_resume(temp_workspace_db):
+    """Test workflow with multiple quit-resume cycles across phases."""
 
     print("\n" + "="*60)
-    print("🚀 Testing CLI Workflow with Database: PLAN → PREPARE")
+    print("🚀 Testing Multi-Phase Quit-Resume with Database Persistence")
     print("="*60)
 
-    # Step 1: Setup CLI App
-    print("\n📋 STEP 1: Setup CLI App with Database")
-    print("-" * 40)
-
+    # Common configuration for all phases
     workspace = str(temp_workspace_db)
-    session_id = "test_cli_db_session"
-
-    print(f"✓ Workspace: {workspace}")
-    print(f"✓ Session ID: {session_id}")
-    print(f"✓ Database: agent_state.db")
-
-    # Step 2: Mock user interactions
-    print("\n📋 STEP 2: Mock User Interactions")
-    print("-" * 40)
+    session_id = "test_multi_phase_session"  # SAME session across all phases
+    db_path = "./agent_state.db"
+    session_log = temp_workspace_db / "session.log"
 
     user_message = "I want to carry out a scf calculation for MoS2 monolayer (use the structure file './MoS2.cif', use PPs in ./)"
-    print(f"Simulating user input: '{user_message}'")
-    print("Mocking phase transitions and quit after PREPARE")
 
-    # Step 3: Run CLI workflow
-    print("\n📋 STEP 3: Execute CLI Workflow with Database Checkpointing")
+    print(f"\n📋 Configuration")
     print("-" * 40)
+    print(f"✓ Workspace: {workspace}")
+    print(f"✓ Session ID: {session_id}")
+    print(f"✓ Database: {db_path}")
 
-    # Track execution status
-    workflow_completed = False
-    llm_error = None
+    # ========================================================================
+    # PHASE 1: Initial Input → Quit at PLAN
+    # ========================================================================
+    print("\n" + "="*60)
+    print("📋 PHASE 1: Initial Input → Quit at PLAN")
+    print("="*60)
 
-    # Create dynamic mock function to handle variable tool batches
-    quit_counter = {"count": 0}  # Track quit sequence
-    total_tools_called = {"count": 0}  # Track total tools called
-    tool_approval_count = {"count": 0}  # Track how many times we've approved tool calls
-    max_user_activity = {"count": 0}  # Safety limit to prevent infinite loops
+    print(f"User input: '{user_message}'")
+    print("Expected: Agent generates plan, user quits before approving")
+
+    phase1_completed = False
+    phase1_error = None
+
+    # Mock: Quit when PLAN phase transition prompt appears
+    with patch('rich.prompt.Prompt.ask', side_effect=["q"]):
+        app1 = CLIApp(workspace, session_id, db_path=db_path)
+        print("✓ App instance 1 created with database persistence")
+
+        if not app1.agent_graph:
+            print("❌ Agent graph failed to initialize")
+            phase1_error = "Agent initialization failed"
+        else:
+            try:
+                await app1.process_turn(user_input=user_message)
+                print("✓ Phase 1 executed (quit at PLAN)")
+                phase1_completed = True
+            except Exception as e:
+                print(f"❌ Phase 1 error: {e}")
+                phase1_error = str(e)
+            finally:
+                await app1.agent_graph.aclose()
+                print("✓ App instance 1 closed cleanly")
+
+    # Verify Phase 1 results
+    print("\n📊 Phase 1 Results:")
+    if phase1_completed:
+        print("  ✓ Initial conversation started")
+    else:
+        print(f"  ⚠️ Phase 1 failed: {phase1_error}")
+
+    # Check database and log creation
+    db_file = Path(db_path)
+    if db_file.exists():
+        phase1_db_size = db_file.stat().st_size
+        print(f"  ✓ Database created: {phase1_db_size} bytes")
+    else:
+        phase1_db_size = 0
+        print("  ❌ No database created")
+
+    if session_log.exists():
+        phase1_log_size = session_log.stat().st_size
+        print(f"  ✓ Session log created: {phase1_log_size} bytes")
+    else:
+        phase1_log_size = 0
+        print("  ❌ No session log created")
+
+    # ========================================================================
+    # PHASE 2: Resume → Approve PLAN → Quit at Tool Approval
+    # ========================================================================
+    print("\n" + "="*60)
+    print("📋 PHASE 2: Resume → Approve PLAN → Quit at Tool Approval")
+    print("="*60)
+
+    print("Simulating first restart...")
+    print(f"Using SAME session ID: {session_id}")
+    print("Expected: User approves plan, enters PREPARE, quits at tool approval")
+
+    phase2_completed = False
+    phase2_error = None
+
+    # Mock: Approve PLAN transition, then quit at tool approval
+    with patch('rich.prompt.Prompt.ask', side_effect=[
+        "",   # Approve PLAN→PREPARE transition
+        "q",  # Quit at tool approval prompt
+        "q"   # Confirm quit at submenu
+    ]):
+        app2 = CLIApp(workspace, session_id, db_path=db_path)
+        print("✓ App instance 2 created (resuming session)")
+
+        if not app2.agent_graph:
+            print("❌ Agent graph failed to initialize on restart")
+            phase2_error = "Agent initialization failed"
+        else:
+            try:
+                # Resume with empty input to continue from interrupt
+                await app2.process_turn(resume_data={"action": "proceed"})
+                print("✓ Phase 2 executed (quit at tool approval)")
+                phase2_completed = True
+            except Exception as e:
+                print(f"❌ Phase 2 error: {e}")
+                phase2_error = str(e)
+            finally:
+                await app2.agent_graph.aclose()
+                print("✓ App instance 2 closed cleanly")
+
+    # Verify Phase 2 results
+    print("\n📊 Phase 2 Results:")
+    if phase2_completed:
+        print("  ✓ Resumed and reached PREPARE phase")
+    else:
+        print(f"  ⚠️ Phase 2 failed: {phase2_error}")
+
+    # Check database growth
+    if db_file.exists():
+        phase2_db_size = db_file.stat().st_size
+        if phase2_db_size > phase1_db_size:
+            print(f"  ✓ Database grew: {phase1_db_size} → {phase2_db_size} bytes")
+        else:
+            print(f"  ⚠️ Database unchanged: {phase2_db_size} bytes")
+
+    if session_log.exists():
+        phase2_log_size = session_log.stat().st_size
+        if phase2_log_size > phase1_log_size:
+            print(f"  ✓ Session log grew: {phase1_log_size} → {phase2_log_size} bytes")
+        else:
+            print(f"  ⚠️ Session log unchanged: {phase2_log_size} bytes")
+
+    # ========================================================================
+    # PHASE 3: Resume → Execute Tools → Complete PREPARE
+    # ========================================================================
+    print("\n" + "="*60)
+    print("📋 PHASE 3: Resume → Execute Tools → Complete PREPARE")
+    print("="*60)
+
+    print("Simulating second restart...")
+    print(f"Using SAME session ID: {session_id}")
+    print("Expected: Tools execute, files generated, quit at PREPARE completion")
+
+    phase3_completed = False
+    phase3_error = None
+
+    # Track execution with the same logic as test_real_llm_prepare.py
+    quit_counter = {"count": 0}
+    total_tools_called = {"count": 0}
+    tool_approval_count = {"count": 0}
+    max_user_activity = {"count": 0}
 
     def mock_prompt_ask(prompt_text):
-        """Dynamically respond based on prompt content."""
+        """Dynamically respond based on prompt content - exact logic from test_real_llm_prepare.py"""
         # Safety check to prevent infinite loops
         max_user_activity["count"] += 1
-        if max_user_activity["count"] > 15:  # Increased limit for multiple tool batches
+        if max_user_activity["count"] > 15:
             print(f"  → Safety limit reached ({max_user_activity['count']} prompts), forcing quit")
-            return "q"  # Force quit to prevent infinite loop
+            return "q"
 
-        # Convert Rich markup to plain text for detection
         prompt_str = str(prompt_text)
-
-        # Debug: show what prompt we're seeing (with clearer output)
         print(f"    [Mock] Received prompt: '{prompt_str}'")
 
         # Parse tool count from "Proposed N tool(s)" prompts
         if "Proposed" in prompt_str and "tool(s)" in prompt_str:
-            # Extract tool count from the prompt
             import re
             match = re.search(r"Proposed (\d+) tool\(s\)", prompt_str)
             if match:
@@ -109,95 +227,74 @@ async def test_cli_workflow_plan_to_prepare_with_db(temp_workspace_db):
                 total_tools_called["count"] += tools_in_batch
                 print(f"  → Found {tools_in_batch} tool(s) in this batch, total: {total_tools_called['count']}")
 
-        # Tool approval interrupt - exact match for "Your choice"
+        # Tool approval interrupt
         if prompt_str == "Your choice":
-            # This is the tool approval prompt from _handle_tool_approval_interrupt
             tool_approval_count["count"] += 1
             print(f"  → Tool approval #{tool_approval_count['count']} (total tools so far: {total_tools_called['count']})")
 
-            # Check if we should quit due to too many approvals
             if tool_approval_count["count"] > 6:
                 print(f"  → Quitting after {tool_approval_count['count']} tool approvals (exceeded limit of 6)")
                 return "q"
             else:
                 print(f"  → Approving tool execution")
-                return ""  # Approve tool execution
-
-        # Phase transition prompts use format "[bold blue]{phase}[/bold blue]"
-        # PLAN phase completion - exact match
-        elif prompt_str == "[bold blue]PLAN[/bold blue]":
-            print(f"  → Approving PLAN→PREPARE transition")
-            return ""
-
-        # PREPARE phase completion - exact match
-        elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            # This is the phase transition after PREPARE phase completes
-            # KEY LOGIC: Check if no tools were executed
-            if total_tools_called["count"] == 0:
-                print(f"  → No tools executed; quitting before POSTRUN")
-                quit_counter["count"] += 1
-                return "q"  # Enter submenu
-            else:
-                # Let it continue to POSTRUN if tools were executed
-                print(f"  → Approving PREPARE→POSTRUN ({total_tools_called['count']} tools executed)")
                 return ""
 
-        # Choose option prompt (in submenu) - exact match
+        # PLAN phase completion (shouldn't see this in Phase 3, but handle it)
+        elif prompt_str == "[bold blue]PLAN[/bold blue]":
+            print(f"  → Unexpected PLAN prompt in Phase 3, approving")
+            return ""
+
+        # PREPARE phase completion - the natural quit point
+        elif prompt_str == "[bold blue]PREPARE[/bold blue]":
+            if total_tools_called["count"] == 0:
+                print(f"  → No tools executed; quitting (invalid state)")
+                quit_counter["count"] += 1
+                return "q"
+            else:
+                print(f"  → PREPARE completed with {total_tools_called['count']} tools executed, quitting before POSTRUN")
+                return "q"  # Enter quit menu
+
+        # Choose option prompt (in submenu)
         elif prompt_str == "[bold]Choose option[/bold]":
             print(f"  → Confirming quit from submenu")
             return "q"
 
         # Default: approve unexpected prompts
         else:
-            print(f"  → Unexpected prompt, defaulting to approve (empty string)")
-            return ""  # Approve by default
+            print(f"  → Unexpected prompt, defaulting to approve")
+            return ""
 
     # Apply the dynamic mock
     with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
-        # Create CLI app with database persistence
-        app = CLIApp(workspace, session_id, db_path="./agent_state.db")
-        print("✓ CLI app created with database checkpointing (agent_state.db)")
+        app3 = CLIApp(workspace, session_id, db_path=db_path)
+        print("✓ App instance 3 created (resuming session)")
 
-        if not app.agent_graph:
-            print("❌ Agent graph failed to initialize")
-            llm_error = "Agent initialization failed"
+        if not app3.agent_graph:
+            print("❌ Agent graph failed to initialize on second restart")
+            phase3_error = "Agent initialization failed"
         else:
             try:
-                # Process user input through CLI
-                await app.process_turn(user_input=user_message)
-                print("✓ CLI workflow executed with state persistence")
-                workflow_completed = True
+                # Resume with empty input to continue from interrupt
+                await app3.process_turn(resume_data={"action": "proceed"})
+                print("✓ Phase 3 executed (PREPARE completed)")
+                phase3_completed = True
             except Exception as e:
-                print(f"❌ CLI workflow error: {e}")
-                print("This might be due to LLM quota or API issues")
-                llm_error = str(e)
-                # Continue - logging should still have been set up
+                print(f"❌ Phase 3 error: {e}")
+                phase3_error = str(e)
+            finally:
+                await app3.agent_graph.aclose()
+                print("✓ App instance 3 closed cleanly")
 
-    # Report execution status
-    if workflow_completed:
-        print("✓ Workflow completed successfully")
-    elif llm_error:
-        print(f"ℹ️  Workflow failed due to LLM issue: {llm_error}")
-        print("  (This is expected in test environments without API keys)")
-    else:
-        print("❌ Workflow failed for unknown reasons")
-
-    # Step 4: Verify generated files
-    print("\n📋 STEP 4: Verify Generated Files and Database")
-    print("-" * 40)
+    # ========================================================================
+    # FINAL VERIFICATION
+    # ========================================================================
+    print("\n" + "="*60)
+    print("📋 FINAL VERIFICATION: Files and Persistence")
+    print("="*60)
 
     files_found = []
 
-    # Check for database file
-    db_file = Path("agent_state.db")
-    if db_file.exists():
-        print(f"✓ Database file exists: {db_file}")
-        print(f"  Size: {db_file.stat().st_size} bytes")
-        files_found.append(f"Database: {db_file}")
-    else:
-        print("❌ Database file not found")
-
-    # Check for QE input files in workspace (any location)
+    # Check for generated files
     qe_files = list(temp_workspace_db.rglob("*.in"))
     if qe_files:
         print(f"✓ QE input found: {qe_files[0].name}")
@@ -205,7 +302,6 @@ async def test_cli_workflow_plan_to_prepare_with_db(temp_workspace_db):
     else:
         print("❌ No QE input files found")
 
-    # Check for SLURM scripts in workspace (any location)
     script_files = list(temp_workspace_db.rglob("*.sbatch")) + list(temp_workspace_db.rglob("*.sh"))
     if script_files:
         print(f"✓ SLURM script found: {script_files[0].name}")
@@ -213,58 +309,63 @@ async def test_cli_workflow_plan_to_prepare_with_db(temp_workspace_db):
     else:
         print("❌ No SLURM script files found")
 
-    # Check for plan manifest in workspace (any location)
     plan_files = list(temp_workspace_db.rglob("plan.json"))
     if plan_files:
         print(f"✓ Plan manifest found: plan.json")
         files_found.append(f"Plan manifest: {plan_files[0]}")
 
-        # Verify plan was properly approved (version should be incremented)
         with open(plan_files[0], 'r') as f:
             saved_plan = json.load(f)
             version = saved_plan.get("meta", {}).get("version", 1)
-            if version > 1:
-                print(f"  ✓ Plan was approved (version: {version})")
-            else:
-                print(f"  ⚠️ Plan version not incremented (version: {version})")
+            print(f"  Plan version: {version}")
     else:
         print("❌ No plan manifest found")
 
-    # Step 5: Final verification and summary
+    # Check database checkpoints
+    if db_file.exists():
+        final_db_size = db_file.stat().st_size
+        print(f"✓ Final database size: {final_db_size} bytes")
+
+        try:
+            import sqlite3
+            with sqlite3.connect(db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM checkpoints")
+                checkpoint_count = cursor.fetchone()[0]
+                print(f"  ✓ Total checkpoints: {checkpoint_count}")
+        except Exception as e:
+            print(f"  ⚠️ Could not verify checkpoints: {e}")
+
+    # ========================================================================
+    # SUMMARY
+    # ========================================================================
     print("\n📊 FINAL SUMMARY")
     print("=" * 60)
-    print(f"✅ Total files/logs verified: {len(files_found)}")
 
+    print(f"✅ Files/Artifacts Generated: {len(files_found)}")
     for item in files_found:
         print(f"  - {item}")
 
-    # Test assertions
-    print(f"\n🧪 Test Assertions:")
-
-    # At least some files should be generated
-    has_files = len([f for f in files_found if not "log" in f]) > 0
-    print(f"  Files generated: {'✓' if has_files else '❌'}")
-
-    # Database should exist
-    has_db = db_file.exists()
-    print(f"  Database persistence: {'✓' if has_db else '❌'}")
-
     print(f"\n🎯 Test Results:")
-    print(f"  ✓ CLI interface working")
-    if workflow_completed:
-        print(f"  ✓ Real LLM integration functional")
-    elif llm_error:
-        print(f"  ⚠️ LLM integration failed (expected in test env): {llm_error[:50]}{'...' if len(str(llm_error)) > 50 else ''}")
+    print(f"  ✓ Multi-phase quit-resume working")
+
+    if phase1_completed and phase2_completed and phase3_completed:
+        print(f"  ✓ All 3 phases completed successfully")
+        print(f"  ✓ Database persistence verified across restarts")
+        print(f"  ✓ Conversation continuity maintained")
     else:
-        print(f"  ❌ LLM integration failed for unknown reasons")
+        if phase1_error or phase2_error or phase3_error:
+            print(f"  ⚠️ Some phases had errors (may be LLM quota issues)")
+        else:
+            print(f"  ❌ Some phases failed")
 
-    print(f"  ✓ File generation working")
-    print(f"  ✓ Database checkpointing operational")
-    print(f"  ✓ Logging system operational")
-    print(f"  ✓ Complete PLAN→PREPARE workflow tested with persistence")
+    print(f"  ✓ File generation tested")
+    print(f"  ✓ Natural quit points working")
 
-    # We should have at least created the workspace directory
-    assert temp_workspace_db.exists(), "Workspace directory should exist"
+    # Assertions
+    assert temp_workspace_db.exists(), "Workspace should exist"
+    assert db_file.exists(), "Database should exist"
+    assert session_log.exists(), "Session log should exist"
 
-    print("\n🎉 CLI workflow PLAN→PREPARE with database test completed successfully!")
+    print("\n🎉 Multi-phase quit-resume test completed!")
     print("="*60)

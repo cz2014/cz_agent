@@ -338,9 +338,9 @@ class BaseNode:
                     content=f"Execute plan: {json.dumps(state['plan'])}"
                 ))
 
-        # Recent global messages (last 3)
+        # Recent global messages (all)
         if global_msgs:
-            conversation.extend(global_msgs[-3:])
+            conversation.extend(global_msgs)
 
         # User feedback from Gate (refine scenarios) with token management
         if local_msgs:
