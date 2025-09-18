@@ -202,18 +202,10 @@ class AgentGraph:
             self._checkpointer_ctx = None
             self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
         else:
-            # Try to use AsyncSqliteSaver
-            try:
-                from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-                self._checkpointer_ctx = AsyncSqliteSaver.from_conn_string(db_path)
-                self.checkpointer = None  # Will be set when context entered
-            except ImportError:
-                # Fallback to MemorySaver if sqlite not available
-                from langgraph.checkpoint.memory import MemorySaver
-                self.checkpointer = MemorySaver()
-                self._checkpointer_ctx = None
-                self.compiled_graph = self.graph.compile(checkpointer=self.checkpointer)
-                print(f"Warning: SQLite checkpointer not available, using in-memory")
+            # Use AsyncSqliteSaver - let it fail if not available
+            from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+            self._checkpointer_ctx = AsyncSqliteSaver.from_conn_string(db_path)
+            self.checkpointer = None  # Will be set when context entered
     
     def _build_graph(self) -> StateGraph:
         """Build the LangGraph state machine."""
@@ -453,16 +445,9 @@ class AgentGraph:
                 logger.info(f"[USER] === INPUT: {user_input} ===")
 
                 # Get or create state
-                try:
-                    current_state = self.compiled_graph.get_state(config)
-                    if current_state.values:
-                        state = current_state.values
-                    else:
-                        from .state import create_initial_state
-                        state = create_initial_state(workspace)
-                except Exception:
-                    from .state import create_initial_state
-                    state = create_initial_state(workspace)
+                from .state import create_initial_state
+                current_state = self.compiled_graph.get_state(config)
+                state = current_state.values if current_state.values else create_initial_state(workspace)
 
                 # Update with user input
                 state["user_input"] = user_input

@@ -156,9 +156,9 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     
     # Apply the dynamic mock
     with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
-        # Create CLI app and process the workflow
-        app = CLIApp(workspace, session_id)
-        print("✓ CLI app created with improved logging system")
+        # Create CLI app and process the workflow - use in_memory saver
+        app = CLIApp(workspace, session_id, db_path="in_memory")
+        print("✓ CLI app created with in-memory saver")
         
         if not app.agent_graph:
             print("❌ Agent graph failed to initialize")
