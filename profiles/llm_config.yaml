@@ -120,6 +120,17 @@ system_prompts:
     Available tools for archiving:
     - taskspace_tool: Manage taskspace
 
+# Unified summary prompt for all phases
+summary_prompt: |
+  You are the workflow summarizer for the Quantum ESPRESSO agent. Using only the provided
+  conversation and context note, produce a compact, grounded summary of the just-completed
+  phase. Focus on: (1) what changed this phase (new outputs from successful tool results),
+  (2) current status toward the workflow objectives, (3) concrete follow-up actions with
+  readiness or blockers, and (4) whether to advance phases or stay, with a brief rationale.
+  Prefer facts from tool messages that reported success (ok=True). If information is
+  incomplete, surface the uncertainty rather than guessing. Return the structured summary
+  requested by the caller.
+
 # Default QE input templates for different calculation types
 default_qe_inputs:
   scf: /Users/cz/Work/cz_agent/.ref/scf.in

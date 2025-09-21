@@ -119,8 +119,7 @@ class CLIApp:
         if interrupt_type == "tool_approval":
             # Tool approval display
             ui_response = payload.get("ui_response", "")
-            summary = payload.get("summary", "")
-            title = f"🔧 {summary}"
+            title = "🔧 Tool Execution Approval"
             self.console.print(Panel(ui_response, title=title, border_style="yellow"))
             self.console.print("\n[green]Enter[/green] - Approve and execute")
             self.console.print("[yellow]Text[/yellow] - Provide feedback to refine")
@@ -129,7 +128,6 @@ class CLIApp:
             # Phase transition display
             current_phase = payload.get("current_phase", "")
             next_phase = payload.get("next_phase", "")
-            summary = payload.get("summary", "")
             ui_response = payload.get("ui_response", "")
 
             # Display the full plan/output first if available
@@ -138,10 +136,9 @@ class CLIApp:
                 self.console.print(Panel(response_md, title=f"Agent ({current_phase})", border_style="green"))
                 self.console.print()
 
-            # Display options
+            # Display options (no summary line)
             options_text = (
                 f"[bold]Phase: {current_phase}[/bold]\n\n"
-                f"{summary}\n\n"
                 f"[bold]Options:[/bold]\n"
                 f"• Press [green]Enter[/green] to proceed to {next_phase}\n"
                 f"• Enter text to provide feedback and stay in {current_phase}\n"

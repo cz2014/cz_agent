@@ -184,8 +184,8 @@ class AgentGraph:
         self.postrun_node = PostrunNode(llm=self.llm, config=self.config)
         self.archive_node = ArchiveNode(llm=self.llm, config=self.config)
         
-        # Initialize single universal gate node
-        self.gate_node = GateNode()
+        # Initialize single universal gate node with LLM and config
+        self.gate_node = GateNode(llm=self.llm, config=self.config)
         
         # Build the graph
         self.graph = self._build_graph()

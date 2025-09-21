@@ -316,26 +316,32 @@ class BaseNode:
         # Default/fallback patterns
         return {}
     
-    def _build_conversation_with_context(self, state, global_msgs, local_msgs):
-        """Build conversation with all context - shared by PLAN and PREPARE."""
+    def _build_conversation_with_context(self, state, global_msgs, local_msgs, temp_context=None):
+        """Build conversation with all context - enhanced to accept temp_context."""
         conversation = []
 
         # System prompt
         conversation.append(SystemMessage(content=self._get_system_prompt()))
 
-        # Phase-specific context
+        # Add existing plan for both PLAN and PREPARE phases
+        if state.get("plan"):
+            if self.phase_name == "plan":
+                # For PLAN refinement: show current plan
+                conversation.append(SystemMessage(
+                    content=f"Existing plan: {json.dumps(state['plan'])}"
+                ))
+            elif self.phase_name == "prepare":
+                # For PREPARE: execute plan
+                conversation.append(HumanMessage(
+                    content=f"Execute plan: {json.dumps(state['plan'])}"
+                ))
+
+        # HPC constraints for PLAN phase
         if self.phase_name == "plan":
-            # For PLAN: Add HPC resource constraints if available
             hpc_partitions = self.config.get("hpc_partitions", {})
             if hpc_partitions:
                 conversation.append(SystemMessage(
                     content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
-                ))
-        elif self.phase_name == "prepare":
-            # For PREPARE: Add plan
-            if state.get("plan"):
-                conversation.append(HumanMessage(
-                    content=f"Execute plan: {json.dumps(state['plan'])}"
                 ))
 
         # Recent global messages (all)
@@ -352,6 +358,10 @@ class BaseNode:
         # Previous results (from interrupts)
         if state.get("pending_assistant_msg"):
             conversation.append(state["pending_assistant_msg"])
+
+        # Add temporary context at the end if provided
+        if temp_context:
+            conversation.append(SystemMessage(content=f"Context: {json.dumps(temp_context)}"))
 
         return conversation
     
@@ -370,22 +380,24 @@ class BaseNode:
     def _format_tool_calls_for_display(self, tool_calls, existing_artifacts=None):
         """Format tool calls for user display - shared by phases that propose tools."""
         lines = []
-        
+
         if existing_artifacts:
             lines.append(f"✅ Already generated: {len(existing_artifacts)} file(s)\n")
-        
-        lines.append("📋 Proposed tools to execute:\n")
+
+        # Include tool count for test compatibility
+        num_tools = len(tool_calls)
+        lines.append(f"📋 Proposed {num_tools} tool(s) to execute:\n")
         for i, tc in enumerate(tool_calls, 1):
             name = tc.get("name", "unknown")
             args = tc.get("args", {})
-            
+
             # Convert args to string representation, truncate if too long
             args_str = str(args)
             if len(args_str) > 80:  # Limit to roughly one line
                 args_str = args_str[:77] + "..."
-            
+
             lines.append(f"{i}. **{name}**: {args_str}")
-        
+
         return "\n".join(lines)
     
     def _has_calls(self, response):
@@ -393,24 +405,24 @@ class BaseNode:
         return hasattr(response, 'tool_calls') and bool(response.tool_calls)
 
 
-class GateNode:
-    """Universal gate node for all phases. No LLM, no tools, just control flow."""
-    
+class GateNode(BaseNode):
+    """Universal gate node for all phases with summary generation capability."""
+
     PHASE_TRANSITIONS = {
         "PLAN": "PREPARE",
         "PREPARE": "POSTRUN",
         "POSTRUN": "ARCHIVE",
         "ARCHIVE": "END"
     }
-    
-    def __init__(self):
-        """Initialize gate node - pure control flow, no dependencies."""
-        # NO llm, config, or tools!
+
+    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
+        """Initialize gate node with LLM for summary generation."""
+        super().__init__("gate", llm, config)
+        # Note: phase_name="gate" won't match any tools, so no tools loaded
     
     def _get_cleared_fields(self):
         """Return dict of commonly cleared fields."""
         return {
-            "pending_global_message": None,
             "pending_assistant_msg": None,
             "prepare_step": None,
             "prepare_proposed_calls": None,
@@ -450,25 +462,14 @@ class GateNode:
             interrupt_type = "phase_transition"
             next_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
         
-        # Extract pending data
+        # Extract UI response (no need for separate summary)
         ui_response = state.get("ui_response", "")
-        pending_global_message = state.get("pending_global_message", "")
-        pending_assistant_msg = state.get("pending_assistant_msg")
-        
-        # For tool approval, adjust summary if needed
-        if interrupt_type == "tool_approval":
-            proposed_calls = state.get('prepare_proposed_calls', [])
-            num_calls = len(proposed_calls) if proposed_calls else 0
-            summary = pending_global_message or f"Proposed {num_calls} tool(s) for execution"
-        else:
-            summary = pending_global_message
-        
-        # Create unified interrupt structure
+
+        # Create simplified interrupt structure (NO summary field!)
         user_response = interrupt({
             "type": interrupt_type,
             "current_phase": current_phase,
             "next_phase": next_phase or "END",  # Ensure next_phase is never None
-            "summary": summary,
             "ui_response": ui_response,
             "options": self._get_options(interrupt_type, current_phase, next_phase or "END")
         })
@@ -504,8 +505,38 @@ class GateNode:
     def _route(self, user_response: dict, state: AgentState, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Unified routing for all interrupts."""
         action = user_response.get("action", "proceed")
-        
-        # For tool approval, don't use cleared fields - we need to preserve proposals
+
+        # Generate summary for phase transitions (proceed or return_to_plan)
+        phase_summary_message = None
+        if action in ["proceed", "return_to_plan"] and interrupt_type == "phase_transition":
+            # Build full conversation with local messages still available
+            conversation = self._build_conversation_with_context(
+                state,
+                state.get("global_messages", []),
+                state.get("local_messages", [])
+            )
+
+            # Add summary prompt
+            summary_prompt = self.config.get("summary_prompt", "")
+            if summary_prompt:
+                conversation.append(SystemMessage(content=summary_prompt))
+
+            # Generate structured summary
+            from .schemas import PhaseSummary
+            summary = self._invoke_structured_llm(PhaseSummary, conversation)
+
+            # Determine target phase for unified headline
+            if action == "proceed":
+                target_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
+            else:  # return_to_plan
+                target_phase = "PLAN"
+
+            # Create unified headline with JSON summary
+            headline = f"=== PHASE TRANSITION: {current_phase} → {target_phase} ==="
+            summary_json = summary.model_dump_json(indent=2)
+            phase_summary_message = f"{headline}\nPhase Summary:\n{summary_json}"
+
+        # Handle tool approval separately (no summary needed)
         if interrupt_type == "tool_approval":
             if action == "proceed":
                 # Only set what we need - preserve pending_assistant_msg and prepare_proposed_calls
@@ -523,16 +554,15 @@ class GateNode:
                     "prepare_proposed_calls": None,  # Clear to trigger re-proposal
                     "local_messages": [HumanMessage(content=feedback)]
                 }
-        
-        # For non-tool-approval paths, use cleared fields as baseline
+
+        # Phase transition actions
         update = self._get_cleared_fields()
-        
+
         if action == "proceed":
-            # Phase transition
-            summary = state.get("pending_global_message", "Phase complete")
+            # Phase transition with summary
             update.update({
                 "phase": next_phase,
-                "global_messages": [AIMessage(content=f"{summary}. Proceeding to {next_phase}.")],
+                "global_messages": [AIMessage(content=phase_summary_message)] if phase_summary_message else [],
                 "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
             })
         
@@ -546,8 +576,10 @@ class GateNode:
             })
         
         elif action == "return_to_plan":
+            # Also needs summary when returning to plan
             update.update({
                 "phase": "PLAN",
+                "global_messages": [AIMessage(content=phase_summary_message)] if phase_summary_message else [],
                 "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
             })
         
@@ -574,46 +606,40 @@ class PlanNode(BaseNode):
         conversation = self._build_conversation_with_context(
             state, global_msgs, local_msgs
         )
-        
+
         # Generate or refine plan with conversation
         plan_analysis = self._generate_or_refine_plan(conversation)
-        
+
         # Extract plan dict and add metadata
         plan = plan_analysis.plan.model_dump()
         plan["workspace"] = state["workspace"]
         plan["timestamp"] = datetime.datetime.now().isoformat()
-        
+
         # Save plan to file
         plan_path = Path(state["workspace"]) / "plan.json"
         with open(plan_path, 'w') as f:
             json.dump(plan, f, indent=2)
-        
-        # Format UI response with questions if any
+
+        # Keep EXISTING ui_response logic unchanged
         ui_response = self._format_plan_with_questions(plan_analysis)
-        
-        # Create short summary for tracking
-        num_tasks = len(plan.get('topology', {}).get('tasks', []))
-        plan_summary = f"Generated workflow plan with {num_tasks} task(s)"
-        
-        # Create AI's response message for potential refinement
-        # Build comprehensive assistant message content with full plan details
+
+        # Keep EXISTING assistant message for refinement context
         assistant_content = f"Generated workflow plan: {json.dumps(plan)}. Analysis: {plan_analysis.analysis}"
-        
+
         # Add questions if present
         if plan_analysis.questions:
             questions_list = [f"{i}. {q}" for i, q in enumerate(plan_analysis.questions, 1)]
             questions_text = f" Questions: {' '.join(questions_list)}"
             assistant_content += questions_text
-        
+
         pending_assistant_msg = AIMessage(content=assistant_content)
-        
+
         # Return state update with pending data for gate
         return {
             "plan": plan,
             "artifacts": [encode_artifact('plan', str(plan_path))],
-            "ui_response": ui_response,
-            "pending_global_message": plan_summary,
-            "pending_assistant_msg": pending_assistant_msg
+            "ui_response": ui_response,  # Keep existing display
+            "pending_assistant_msg": pending_assistant_msg  # Keep existing context
         }
     
     def _generate_or_refine_plan(self, conversation: List) -> PlanAnalysis:
@@ -722,7 +748,6 @@ class PrepareNode(BaseNode):
             return {
                 "phase": "PREPARE",
                 "ui_response": "No approved plan found. Please go back to planning phase.",
-                "pending_global_message": "No plan available",
                 "pending_assistant_msg": None
             }
         
@@ -795,28 +820,28 @@ class PrepareNode(BaseNode):
                 }
     
     def _finalize_prepare(self, state):
-        """Finalize with existing summary behavior."""
+        """Finalize preparation phase."""
+        # Keep EXISTING ui_response logic
         all_artifacts = state.get("artifacts", [])
         script_files = []
         for artifact in all_artifacts:
             type_, path = decode_artifact(artifact)
             if type_ == 'slurm_script':
                 script_files.append(path)
-        
-        prepare_summary = f"Generated {len(all_artifacts)} files for QE calculations"
-        
+
+        prepare_display = f"Generated {len(all_artifacts)} files for QE calculations"
+
         if len(script_files) == 1:
-            ui_response = f"{prepare_summary}. Submit job with: sbatch {script_files[0]}"
+            ui_response = f"{prepare_display}. Submit job with: sbatch {script_files[0]}"
         elif len(script_files) > 1:
             scripts_list = '\n'.join(f"  - sbatch {s}" for s in script_files)
-            ui_response = f"{prepare_summary}. Submit jobs with:\n{scripts_list}"
+            ui_response = f"{prepare_display}. Submit jobs with:\n{scripts_list}"
         else:
-            ui_response = prepare_summary
-        
+            ui_response = prepare_display
+
         return {
-            "ui_response": ui_response,
-            "pending_global_message": prepare_summary,
-            "pending_assistant_msg": AIMessage(content=prepare_summary),
+            "ui_response": ui_response,  # Keep existing display
+            "pending_assistant_msg": AIMessage(content=prepare_display),  # Simple context
             "prepare_step": None,  # Clear for next phase
             "prepare_proposed_calls": None
         }
@@ -848,7 +873,6 @@ class PostrunNode(BaseNode):
             return {
                 "phase": "POSTRUN",
                 "ui_response": "Workspace not found. Please run calculations first.",
-                "pending_global_message": "No workspace available",
                 "pending_assistant_msg": None
             }
         
@@ -865,16 +889,12 @@ class PostrunNode(BaseNode):
         # Execute analysis tools
         if self.llm_with_tools is not None and self.tool_node is not None:
             success, all_artifacts, _, all_messages = self._execute_tools_with_retry(conversation_starter)
-            
-            # Create summary
-            postrun_summary = f"Analyzed {len(all_artifacts)} results and generated visualizations"
-            
+
             # Return state update with pending data for gate
             return {
                 "artifacts": all_artifacts,  # Encoded strings "type|path"
                 "ui_response": "Analysis complete!",
-                "pending_global_message": postrun_summary,
-                "pending_assistant_msg": AIMessage(content=postrun_summary),
+                "pending_assistant_msg": AIMessage(content=f"Analyzed {len(all_artifacts)} results"),
                 "local_messages": all_messages
             }
         else:
@@ -914,15 +934,11 @@ class ArchiveNode(BaseNode):
         # Generate report and cleanup
         if self.llm_with_tools is not None and self.tool_node is not None:
             success, all_artifacts, _, all_messages = self._execute_tools_with_retry(conversation_starter)
-            
-            # Create summary
-            archive_summary = "Archived calculation results and cleaned workspace"
-            
+
             # Return state update with pending data for gate
             return {
                 "artifacts": all_artifacts,  # Encoded strings "type|path"
                 "ui_response": "Session archived with comprehensive report!",
-                "pending_global_message": archive_summary,
                 "pending_assistant_msg": None,  # No refinement needed for archive
                 "local_messages": all_messages
             }

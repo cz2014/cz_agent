@@ -132,9 +132,15 @@ The system implements a **two-tier message management system** to prevent token 
 
 **Node Message Management (agent/nodes.py):**
 - **PLAN Phase**: Handles structured plan generation with interrupt-based refinement
-- **PREPARE Phase**: Returns `[AIMessage(content=f"Generated {len(all_artifacts)} files for QE calculations")]`
-- **POSTRUN Phase**: Returns `[AIMessage(content=f"Analyzed {len(all_artifacts)} results and generated visualizations")]`  
-- **ARCHIVE Phase**: Returns `[AIMessage(content="Archived calculation results and cleaned workspace")]`
+- **PREPARE Phase**: Generates QE inputs and SLURM scripts from approved plan
+- **POSTRUN Phase**: Analyzes calculation results and creates visualizations
+- **ARCHIVE Phase**: Archives calculation results and cleans workspace
+- **GateNode**: Generates structured phase summaries with format:
+  ```
+  === PHASE TRANSITION: {CURRENT} → {TARGET} ===
+  Phase Summary:
+  {JSON formatted PhaseSummary object}
+  ```
 
 **Benefits:**
 - **Token efficiency**: Tool execution details don't accumulate in global conversation
@@ -149,13 +155,14 @@ The system implements a **compute/gate pattern** to efficiently handle LangGraph
 **Compute Nodes (BaseNode subclasses):**
 - **PlanNode, PrepareNode, PostrunNode, ArchiveNode**: Perform heavy computational work
 - Execute LLM calls, tool invocations, and complex logic
-- Store pending updates before interrupts (pending_global_message, pending_assistant_msg)
+- Store pending updates before interrupts (pending_assistant_msg)
 - Each phase has its own compute node with phase-specific tools and prompts
 
 **Gate Node (Single parameterized instance):**
 - **Universal control flow**: Single GateNode instance handles all phase transitions
-- Pure function with no LLM or tool dependencies - lightweight for replay
+- Inherits from BaseNode to gain LLM access for summary generation
 - Dynamically determines current phase from state and routes accordingly
+- Generates phase transition summaries in unified JSON format
 - Processes pending updates from compute nodes after resume
 - Routes to next phase using PHASE_TRANSITIONS dictionary: PLAN→PREPARE→POSTRUN→ARCHIVE
 

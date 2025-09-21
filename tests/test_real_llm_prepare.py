@@ -83,8 +83,7 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
 
     # Create dynamic mock function to handle variable tool batches
     quit_counter = {"count": 0}  # Track quit sequence
-    total_tools_called = {"count": 0}  # Track total tools called
-    tool_approval_count = {"count": 0}  # Track how many times we've approved tool calls
+    tool_approval_count = {"count": 0}  # Track how many tool batch approvals
     max_user_activity = {"count": 0}  # Safety limit to prevent infinite loops
 
     def mock_prompt_ask(prompt_text):
@@ -99,30 +98,20 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         prompt_str = str(prompt_text)
 
         # Debug: show what prompt we're seeing (with clearer output)
-        print(f"    [Mock] Received prompt: '{prompt_str}'")
-
-        # Parse tool count from "Proposed N tool(s)" prompts
-        if "Proposed" in prompt_str and "tool(s)" in prompt_str:
-            # Extract tool count from the prompt
-            import re
-            match = re.search(r"Proposed (\d+) tool\(s\)", prompt_str)
-            if match:
-                tools_in_batch = int(match.group(1))
-                total_tools_called["count"] += tools_in_batch
-                print(f"  → Found {tools_in_batch} tool(s) in this batch, total: {total_tools_called['count']}")
+        print(f"    [Mock] Received prompt: '{prompt_str}'"
 
         # Tool approval interrupt - exact match for "Your choice"
         if prompt_str == "Your choice":
             # This is the tool approval prompt from _handle_tool_approval_interrupt
             tool_approval_count["count"] += 1
-            print(f"  → Tool approval #{tool_approval_count['count']} (total tools so far: {total_tools_called['count']})")
+            print(f"  → Tool batch approval #{tool_approval_count['count']}")
 
             # Check if we should quit due to too many approvals
-            if tool_approval_count["count"] > 6:
-                print(f"  → Quitting after {tool_approval_count['count']} tool approvals (exceeded limit of 6)")
+            if tool_approval_count["count"] > 4:
+                print(f"  → Quitting after {tool_approval_count['count']} tool batch approvals (exceeded limit of 4)")
                 return "q"
             else:
-                print(f"  → Approving tool execution")
+                print(f"  → Approving tool batch execution")
                 return ""  # Approve tool execution
 
         # Phase transition prompts use format "[bold blue]{phase}[/bold blue]"
@@ -134,14 +123,14 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         # PREPARE phase completion - exact match
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
             # This is the phase transition after PREPARE phase completes
-            # KEY LOGIC: Check if no tools were executed
-            if total_tools_called["count"] == 0:
-                print(f"  → No tools executed; quitting before POSTRUN")
+            # KEY LOGIC: Check if no tool batches were executed
+            if tool_approval_count["count"] == 0:
+                print(f"  → No tool batches executed; quitting before POSTRUN")
                 quit_counter["count"] += 1
                 return "q"  # Enter submenu
             else:
-                # Let it continue to POSTRUN if tools were executed
-                print(f"  → Approving PREPARE→POSTRUN ({total_tools_called['count']} tools executed)")
+                # Let it continue to POSTRUN if tool batches were executed
+                print(f"  → Approving PREPARE→POSTRUN ({tool_approval_count['count']} tool batches executed)")
                 return ""
 
         # Choose option prompt (in submenu) - exact match

@@ -203,7 +203,6 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
 
     # Track execution with the same logic as test_real_llm_prepare.py
     quit_counter = {"count": 0}
-    total_tools_called = {"count": 0}
     tool_approval_count = {"count": 0}
     max_user_activity = {"count": 0}
 
@@ -218,25 +217,16 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
         prompt_str = str(prompt_text)
         print(f"    [Mock] Received prompt: '{prompt_str}'")
 
-        # Parse tool count from "Proposed N tool(s)" prompts
-        if "Proposed" in prompt_str and "tool(s)" in prompt_str:
-            import re
-            match = re.search(r"Proposed (\d+) tool\(s\)", prompt_str)
-            if match:
-                tools_in_batch = int(match.group(1))
-                total_tools_called["count"] += tools_in_batch
-                print(f"  → Found {tools_in_batch} tool(s) in this batch, total: {total_tools_called['count']}")
-
         # Tool approval interrupt
         if prompt_str == "Your choice":
             tool_approval_count["count"] += 1
-            print(f"  → Tool approval #{tool_approval_count['count']} (total tools so far: {total_tools_called['count']})")
+            print(f"  → Tool batch approval #{tool_approval_count['count']}")
 
-            if tool_approval_count["count"] > 6:
-                print(f"  → Quitting after {tool_approval_count['count']} tool approvals (exceeded limit of 6)")
+            if tool_approval_count["count"] > 4:
+                print(f"  → Quitting after {tool_approval_count['count']} tool batch approvals (exceeded limit of 4)")
                 return "q"
             else:
-                print(f"  → Approving tool execution")
+                print(f"  → Approving tool batch execution")
                 return ""
 
         # PLAN phase completion (shouldn't see this in Phase 3, but handle it)
@@ -246,12 +236,12 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
 
         # PREPARE phase completion - the natural quit point
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            if total_tools_called["count"] == 0:
-                print(f"  → No tools executed; quitting (invalid state)")
+            if tool_approval_count["count"] == 0:
+                print(f"  → No tool batches executed; quitting (invalid state)")
                 quit_counter["count"] += 1
                 return "q"
             else:
-                print(f"  → PREPARE completed with {total_tools_called['count']} tools executed, quitting before POSTRUN")
+                print(f"  → PREPARE completed with {tool_approval_count['count']} tool batches executed, quitting before POSTRUN")
                 return "q"  # Enter quit menu
 
         # Choose option prompt (in submenu)

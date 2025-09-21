@@ -80,8 +80,8 @@ class WorkflowPlan(BaseModel):
 
 class PlanAnalysis(BaseModel):
     """LLM analysis of user request for workflow plan extraction."""
-    
-    analysis: str = Field(description="Brief summary of the user’s goal and the scientific/technical intent (2–4 sentences")
+
+    analysis: str = Field(description="Brief summary of the user's goal and the scientific/technical intent (2–4 sentences")
     plan: WorkflowPlan = Field(description="Extracted workflow plan")
     confidence: float = Field(
         ge=0.0, le=1.0,
@@ -90,4 +90,33 @@ class PlanAnalysis(BaseModel):
     questions: Optional[List[str]] = Field(
         default=None,
         description="Clarifying questions if the request is ambiguous"
+    )
+
+
+class TransitionAdvice(BaseModel):
+    """Phase transition recommendation."""
+    suggested_phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE", "STAY"] = Field(
+        description="Bounded choices map cleanly to gate options"
+    )
+    rationale: str = Field(
+        description="Brief explanation of transition recommendation"
+    )
+
+
+class PhaseSummary(BaseModel):
+    """Structured summary for inter-phase consistency."""
+    headline: str = Field(
+        description="1 short line summarizing this phase outcome (<= 120 chars)"
+    )
+    new_artifacts: List[str] = Field(
+        description="Up to 5 one-liners for outputs produced in this phase"
+    )
+    phase_status: str = Field(
+        description="1-2 sentences on progress vs objectives"
+    )
+    upcoming_work: List[str] = Field(
+        description="Up to 5 concrete next actions; include prerequisites and up to 3 blockers or unknowns"
+    )
+    transition_advice: TransitionAdvice = Field(
+        description="Where to transition next with rationale"
     )
