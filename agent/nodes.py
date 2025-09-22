@@ -215,101 +215,67 @@ class BaseNode:
         # Return simple list - let reducer handle deduplication
         return artifacts
     
-    def _execute_tools_with_retry(self, conversation_starter, current_artifacts=None, seeded_response=None):
-        """Execute tools in a loop with retry on failures.
-
-        Works for all nodes; handles both single and multiple tool iterations.
-
-        Args:
-            conversation_starter: List of messages to start the conversation
-            current_artifacts: Existing artifacts list to extend
-            seeded_response: Optional pre-approved tool proposal to start with
-
-        Returns:
-            tuple: (all_succeeded: bool, artifacts: list, final_response: AIMessage or None, tool_messages: list)
+    def _execute_tools_with_retry(self, state, seeded_response):
         """
-        MAX_RETRIES = self.config.get("request", {}).get("max_retries", 3)
+        Execute exactly one approved batch (seeded_response) with retries.
+        - seeded_response MUST have tool calls (required parameter)
+        - If success: peek once to get the next proposal and return it
+        - If failure: ask for fix and retry, up to MAX_ITERATIONS
+        Returns: (succeeded: bool, artifacts: list, final_response: AIMessage, messages_to_add: list)
+        """
         MAX_ITERATIONS = self.config.get("request", {}).get("max_iterations", 5)
-        all_artifacts = current_artifacts if current_artifacts else []
-        conversation = list(conversation_starter)
-        messages_to_add = []  # Track messages for state
 
-        # Add seeded response if provided
-        if seeded_response:
-            # Don't add to conversation - already there from _build_conversation_with_context
-            # Only track in messages_to_add for state updates
-            messages_to_add.append(seeded_response)
+        # Build conversation starter ONCE at the beginning
+        conversation_starter = self._build_conversation_with_context(
+            state,
+            state.get("global_messages", []),
+            state.get("local_messages", [])
+        )
 
-        all_succeeded = True
-        final_response = None
+        # ASSERTION: seeded_response MUST have tool calls when provided
+        assert self._has_calls(seeded_response), "seeded_response must contain tool calls when provided"
 
-        # Main loop - keep getting and executing tools until LLM stops proposing them
-        for iteration in range(MAX_ITERATIONS):
-            # For first iteration with seeded response, skip LLM call
-            if iteration == 0 and seeded_response and self._has_calls(seeded_response):
-                response = seeded_response
-            else:
-                # Get LLM response (might have tool calls)
-                response = self._invoke_tool_llm(conversation)
-                conversation.append(response)
-                messages_to_add.append(response)  # Track for state
-            
-            # Check if LLM wants to call tools
-            if not self._has_calls(response):
-                final_response = response
-                break  # No more tools needed
-            
-            # Execute tools with retry on failure
-            retry_msg = response
-            batch_succeeded = False
-            
-            for attempt in range(MAX_RETRIES):
-                # Execute tools
-                tool_result = self.tool_node.invoke({"messages": [retry_msg]})
-                tool_messages = tool_result.get("messages", [])
-                messages_to_add.extend(tool_messages)  # Track for state
-                
-                # Check results and extract artifacts
-                has_failures = False
-                success_messages = []
-                
-                for msg in tool_messages:
-                    if self._is_result_ok(msg):
-                        success_messages.append(msg)
-                        artifacts = self._extract_artifacts_from_messages([msg])
-                        all_artifacts.extend(artifacts)
-                    else:
-                        has_failures = True
-                
-                if not has_failures:
-                    batch_succeeded = True
-                    conversation.extend(success_messages)
-                    break
-                
-                # Has failures - let LLM propose fix
-                conversation.extend(tool_messages)
-                retry_response = self._invoke_tool_llm(conversation)
-                messages_to_add.append(retry_response)  # Track for state
-                
-                if self._has_calls(retry_response):
-                    retry_msg = retry_response
-                    conversation.append(retry_response)
-                    # Continue to next attempt
+        # Initialize tracking
+        artifacts_to_add = []
+        messages_to_add = []  # Track only NEW messages (not seeded_response)
+        current_batch = seeded_response  # What we're currently executing
+
+        for _ in range(MAX_ITERATIONS):
+            # Execute the current batch
+            tool_result = self.tool_node.invoke({"messages": [current_batch]})
+            tool_messages = tool_result.get("messages", [])
+            messages_to_add.extend(tool_messages)
+
+            # Evaluate results
+            has_failures = False
+            for msg in tool_messages:
+                if self._is_result_ok(msg):
+                    artifacts = self._extract_artifacts_from_messages([msg])
+                    artifacts_to_add.extend(artifacts)
                 else:
-                    # No fix available, add the response and stop retrying
-                    conversation.append(retry_response)
-                    break
-            
-            if not batch_succeeded:
-                all_succeeded = False
-                # Continue to next iteration - LLM might propose alternatives
-        
-        # Get final response if we haven't already
-        if final_response is None:
-            final_response = self._invoke_tool_llm(conversation)
-            messages_to_add.append(final_response)  # Track for state
-        
-        return (all_succeeded, all_artifacts, final_response, messages_to_add)
+                    has_failures = True
+
+            if not has_failures:
+                # Success -> peek for next batch
+                conversation = conversation_starter + messages_to_add
+                peek_response = self._invoke_tool_llm(conversation)
+                # messages_to_add.append(peek_response)
+                return (True, artifacts_to_add, peek_response, messages_to_add)
+
+            # Failure -> ask for fix
+            conversation = conversation_starter + messages_to_add
+            fix_response = self._invoke_tool_llm(conversation)
+            messages_to_add.append(fix_response)
+
+            if self._has_calls(fix_response):
+                current_batch = fix_response  # Update what to execute next
+                # Continue retry loop
+            else:
+                # No fix available
+                return (False, artifacts_to_add, fix_response, messages_to_add[:-1])
+
+        # Exhausted retries
+        return (False, artifacts_to_add, messages_to_add[-1], messages_to_add[:-1])
     
     def _get_artifact_patterns(self):
         """Get phase-specific patterns - to be overridden by subclasses."""
@@ -539,18 +505,19 @@ class GateNode(BaseNode):
                 target_phase = self.BACK_TRANSITIONS.get(current_phase, "PLAN")
 
             # Create unified headline with JSON summary
-            headline = f"=== PHASE TRANSITION: {current_phase} → {target_phase} ==="
+            headline = f"=== HISTORICAL PHASE TRANSITION: {current_phase} → {target_phase} ==="
             summary_json = summary.model_dump_json(indent=2)
             phase_summary_message = f"{headline}\nPhase Summary:\n{summary_json}"
 
         # Handle tool approval separately (no summary needed)
         if interrupt_type == "tool_approval":
             if action == "proceed":
-                # Only set what we need - preserve pending_assistant_msg and prepare_proposed_calls
+                # Add the approved tool proposal to local_messages
+                # The add_messages reducer will append it to existing messages
                 return {
                     "phase": "PREPARE",
-                    "prepare_step": None
-                    # Don't clear local_messages - preserve full transcript
+                    "prepare_step": None,
+                    "local_messages": self._build_local_messages(state)  # Returns [pending_assistant_msg]
                 }
             elif action == "refine":
                 feedback = user_response.get("feedback", "")
@@ -793,38 +760,55 @@ class PrepareNode(BaseNode):
         
         else:  # action == "run"
             # EXECUTION PATH - use unified retry mechanism
-            # Build conversation with full local history
-            conversation_starter = self._build_conversation_with_context(
-                state, global_msgs, state.get("local_messages", [])
-            )
-
             # Execute with seeded response (the approved proposal)
-            all_succeeded, all_artifacts, final_response, messages_to_add = self._execute_tools_with_retry(
-                conversation_starter,
-                current_artifacts=state.get("artifacts", []),
+            all_succeeded, artifacts_to_add, final_response, messages_to_add = self._execute_tools_with_retry(
+                state=state,
                 seeded_response=state.get("pending_assistant_msg")
             )
             
-            # Decide next action based on final response
-            if self._has_calls(final_response):
-                # More tools needed
+            # Decide next action based on success and final response
+            has_more_calls = self._has_calls(final_response)
+
+            if has_more_calls:
+                # Branches 1 & 3: More tools to execute (either next batch or fixes)
                 ui_response = self._format_tool_calls_for_display(
-                    final_response.tool_calls, all_artifacts
+                    final_response.tool_calls, artifacts_to_add
                 )
+
+                # Prepend failure notice if tools failed
+                if not all_succeeded:
+                    ui_response = "Previous tools failed. Proposed fixes:\n\n" + ui_response
+
                 return {
                     "prepare_step": "await_approval",
                     "prepare_proposed_calls": final_response.tool_calls,
                     "pending_assistant_msg": final_response,
                     "ui_response": ui_response,
-                    "artifacts": all_artifacts,
-                    "local_messages": messages_to_add  # Full transcript
+                    "artifacts": artifacts_to_add,
+                    "local_messages": messages_to_add
                 }
-            else:
-                # No more tools needed, finalize
+
+            elif all_succeeded:
+                # Branch 2: Success with no more tools - finalize
                 return {
                     "prepare_step": "finalize",
-                    "artifacts": all_artifacts,
-                    "local_messages": messages_to_add  # Full transcript
+                    "artifacts": artifacts_to_add,
+                    "local_messages": messages_to_add
+                }
+
+            else:
+                # Branch 4: Failed with no fix - ask for guidance
+                ui_response = ("Tool execution failed and no automatic fix available.\n\n"
+                               "The error details are in the conversation history.\n"
+                               "Please provide additional guidance to help resolve the issue.")
+
+                return {
+                    "prepare_step": "await_approval",
+                    "prepare_proposed_calls": None,
+                    "pending_assistant_msg": final_response,
+                    "ui_response": ui_response,
+                    "artifacts": artifacts_to_add,
+                    "local_messages": messages_to_add
                 }
     
     def _finalize_prepare(self, state):
@@ -884,30 +868,41 @@ class PostrunNode(BaseNode):
                 "pending_assistant_msg": None
             }
         
-        # Create conversation for analysis
-        system_msg = SystemMessage(content=self._get_system_prompt())
-        analysis_msg = HumanMessage(
-            content=f"Analyze the calculation results in workspace: {state['workspace']}"
-        )
-        
-        conversation_starter = [system_msg, analysis_msg]
-        if global_msgs:
-            conversation_starter.extend(global_msgs[-3:])  # Add last 3 messages for context
-        
-        # Execute analysis tools
-        if self.llm_with_tools is not None and self.tool_node is not None:
-            success, all_artifacts, _, all_messages = self._execute_tools_with_retry(conversation_starter)
+        # TODO: Refactor to separate proposal and execution phases like PrepareNode
+        # Currently commented out as _execute_tools_with_retry now requires seeded_response
+        # and cannot be used for initial proposal
 
-            # Return state update with pending data for gate
-            return {
-                "artifacts": all_artifacts,  # Encoded strings "type|path"
-                "ui_response": "Analysis complete!",
-                "pending_assistant_msg": AIMessage(content=f"Analyzed {len(all_artifacts)} results"),
-                "local_messages": all_messages
-            }
-        else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for PostrunNode execution")
+        # Execute analysis tools directly (no approval needed for POSTRUN)
+        # if self.llm_with_tools is not None and self.tool_node is not None:
+        #     # Add analysis request to local messages
+        #     local_msgs_with_request = list(local_msgs) + [HumanMessage(
+        #         content=f"Analyze the calculation results in workspace: {state['workspace']}"
+        #     )]
+        #
+        #     # Update state with the request
+        #     state_with_request = {**state, "local_messages": local_msgs_with_request}
+        #
+        #     # Execute tools (will propose first since no seeded_response)
+        #     success, all_artifacts, final_response, all_messages = self._execute_tools_with_retry(
+        #         state=state_with_request,
+        #         seeded_response=None
+        #     )
+        #
+        #     # Return state update
+        #     return {
+        #         "artifacts": all_artifacts,
+        #         "ui_response": "Analysis complete!",
+        #         "local_messages": all_messages
+        #     }
+        # else:
+        #     # LLM not available, fail fast
+        #     raise RuntimeError("LLM and tools are required for PostrunNode execution")
+
+        # Temporary placeholder until refactored
+        return {
+            "ui_response": "PostrunNode temporarily disabled - needs refactoring",
+            "pending_assistant_msg": None
+        }
 
 
 
@@ -927,31 +922,43 @@ class ArchiveNode(BaseNode):
     
     def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
         """Compute archive/cleanup operations."""
-        # Create conversation for report generation
-        system_msg = SystemMessage(content=self._get_system_prompt())
-        report_msg = HumanMessage(
-            content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
-                   f"Artifacts: {state.get('artifacts', [])}. Errors: {state.get('errors', [])}. "
-                   f"Previous phase: {state.get('phase', 'unknown')}"
-        )
-        
-        conversation_starter = [system_msg, report_msg]
-        if global_msgs:
-            conversation_starter.extend(global_msgs[-3:])  # Add last 3 messages for context
-        
-        # Generate report and cleanup
-        if self.llm_with_tools is not None and self.tool_node is not None:
-            success, all_artifacts, _, all_messages = self._execute_tools_with_retry(conversation_starter)
+        # TODO: Refactor to separate proposal and execution phases like PrepareNode
+        # Currently commented out as _execute_tools_with_retry now requires seeded_response
+        # and cannot be used for initial proposal
 
-            # Return state update with pending data for gate
-            return {
-                "artifacts": all_artifacts,  # Encoded strings "type|path"
-                "ui_response": "Session archived with comprehensive report!",
-                "pending_assistant_msg": None,  # No refinement needed for archive
-                "local_messages": all_messages
-            }
-        else:
-            # LLM not available, fail fast
-            raise RuntimeError("LLM and tools are required for ArchiveNode execution")
+        # Create conversation for report generation
+        # Execute archiving tools directly (no approval needed for ARCHIVE)
+        # if self.llm_with_tools is not None and self.tool_node is not None:
+        #     # Add archive request to local messages
+        #     local_msgs_with_request = list(local_msgs) + [HumanMessage(
+        #         content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
+        #                f"Artifacts: {state.get('artifacts', [])}. Errors: {state.get('errors', [])}. "
+        #                f"Previous phase: {state.get('phase', 'unknown')}"
+        #     )]
+        #
+        #     # Update state with the request
+        #     state_with_request = {**state, "local_messages": local_msgs_with_request}
+        #
+        #     # Execute tools (will propose first since no seeded_response)
+        #     success, all_artifacts, final_response, all_messages = self._execute_tools_with_retry(
+        #         state=state_with_request,
+        #         seeded_response=None
+        #     )
+        #
+        #     # Return state update
+        #     return {
+        #         "artifacts": all_artifacts,
+        #         "ui_response": "Session archived with comprehensive report!",
+        #         "local_messages": all_messages
+        #     }
+        # else:
+        #     # LLM not available, fail fast
+        #     raise RuntimeError("LLM and tools are required for ArchiveNode execution")
+
+        # Temporary placeholder until refactored
+        return {
+            "ui_response": "ArchiveNode temporarily disabled - needs refactoring",
+            "pending_assistant_msg": None
+        }
 
 

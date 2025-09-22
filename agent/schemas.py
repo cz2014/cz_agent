@@ -109,7 +109,7 @@ class PhaseSummary(BaseModel):
         description="1 short line summarizing this phase outcome (<= 120 chars)"
     )
     new_artifacts: List[str] = Field(
-        description="Up to 5 one-liners for outputs produced in this phase"
+        description="Path of files generated in this phase"
     )
     phase_status: str = Field(
         description="1-2 sentences on progress vs objectives"

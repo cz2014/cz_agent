@@ -84,21 +84,15 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
     # Create dynamic mock function to handle variable tool batches
     quit_counter = {"count": 0}  # Track quit sequence
     tool_approval_count = {"count": 0}  # Track how many tool batch approvals
-    max_user_activity = {"count": 0}  # Safety limit to prevent infinite loops
 
     def mock_prompt_ask(prompt_text):
         """Dynamically respond based on prompt content."""
-        # Safety check to prevent infinite loops
-        max_user_activity["count"] += 1
-        if max_user_activity["count"] > 15:  # Increased limit for multiple tool batches
-            print(f"  → Safety limit reached ({max_user_activity['count']} prompts), forcing quit")
-            return "q"  # Force quit to prevent infinite loop
 
         # Convert Rich markup to plain text for detection
         prompt_str = str(prompt_text)
 
         # Debug: show what prompt we're seeing (with clearer output)
-        print(f"    [Mock] Received prompt: '{prompt_str}'"
+        print(f"    [Mock] Received prompt: '{prompt_str}'")
 
         # Tool approval interrupt - exact match for "Your choice"
         if prompt_str == "Your choice":
@@ -123,15 +117,15 @@ async def test_cli_workflow_plan_to_prepare(temp_workspace):
         # PREPARE phase completion - exact match
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
             # This is the phase transition after PREPARE phase completes
-            # KEY LOGIC: Check if no tool batches were executed
-            if tool_approval_count["count"] == 0:
-                print(f"  → No tool batches executed; quitting before POSTRUN")
-                quit_counter["count"] += 1
-                return "q"  # Enter submenu
-            else:
-                # Let it continue to POSTRUN if tool batches were executed
-                print(f"  → Approving PREPARE→POSTRUN ({tool_approval_count['count']} tool batches executed)")
-                return ""
+            # Always quit at PREPARE completion to avoid entering POSTRUN
+            print(f"  → Quitting at PREPARE completion, before POSTRUN")
+            quit_counter["count"] += 1
+            return "q"  # Enter submenu to quit
+
+        # Safety checks for phases we shouldn't reach
+        elif prompt_str in ["[bold blue]POSTRUN[/bold blue]", "[bold blue]EXECUTE[/bold blue]", "[bold blue]ARCHIVE[/bold blue]"]:
+            print(f"  → ERROR: Unexpected phase prompt '{prompt_str}', forcing quit")
+            return "q"  # Force quit if we somehow reach these phases
 
         # Choose option prompt (in submenu) - exact match
         elif prompt_str == "[bold]Choose option[/bold]":

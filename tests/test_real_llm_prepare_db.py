@@ -204,15 +204,9 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     # Track execution with the same logic as test_real_llm_prepare.py
     quit_counter = {"count": 0}
     tool_approval_count = {"count": 0}
-    max_user_activity = {"count": 0}
 
     def mock_prompt_ask(prompt_text):
         """Dynamically respond based on prompt content - exact logic from test_real_llm_prepare.py"""
-        # Safety check to prevent infinite loops
-        max_user_activity["count"] += 1
-        if max_user_activity["count"] > 15:
-            print(f"  → Safety limit reached ({max_user_activity['count']} prompts), forcing quit")
-            return "q"
 
         prompt_str = str(prompt_text)
         print(f"    [Mock] Received prompt: '{prompt_str}'")
@@ -234,15 +228,15 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
             print(f"  → Unexpected PLAN prompt in Phase 3, approving")
             return ""
 
-        # PREPARE phase completion - the natural quit point
+        # PREPARE phase completion - always quit here to avoid POSTRUN
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            if tool_approval_count["count"] == 0:
-                print(f"  → No tool batches executed; quitting (invalid state)")
-                quit_counter["count"] += 1
-                return "q"
-            else:
-                print(f"  → PREPARE completed with {tool_approval_count['count']} tool batches executed, quitting before POSTRUN")
-                return "q"  # Enter quit menu
+            print(f"  → Quitting at PREPARE completion, before POSTRUN")
+            return "q"  # Enter quit menu
+
+        # Safety checks for phases we shouldn't reach
+        elif prompt_str in ["[bold blue]POSTRUN[/bold blue]", "[bold blue]EXECUTE[/bold blue]", "[bold blue]ARCHIVE[/bold blue]"]:
+            print(f"  → ERROR: Unexpected phase prompt '{prompt_str}', forcing quit")
+            return "q"  # Force quit if we somehow reach these phases
 
         # Choose option prompt (in submenu)
         elif prompt_str == "[bold]Choose option[/bold]":
