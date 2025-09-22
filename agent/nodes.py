@@ -415,6 +415,13 @@ class GateNode(BaseNode):
         "ARCHIVE": "END"
     }
 
+    BACK_TRANSITIONS = {
+        "PREPARE": "PLAN",
+        "POSTRUN": "PREPARE",
+        "ARCHIVE": "POSTRUN"
+        # Note: PLAN has no back transition
+    }
+
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         """Initialize gate node with LLM for summary generation."""
         super().__init__("gate", llm, config)
@@ -506,9 +513,9 @@ class GateNode(BaseNode):
         """Unified routing for all interrupts."""
         action = user_response.get("action", "proceed")
 
-        # Generate summary for phase transitions (proceed or return_to_plan)
+        # Generate summary for phase transitions (proceed or back)
         phase_summary_message = None
-        if action in ["proceed", "return_to_plan"] and interrupt_type == "phase_transition":
+        if action in ["proceed", "back"] and interrupt_type == "phase_transition":
             # Build full conversation with local messages still available
             conversation = self._build_conversation_with_context(
                 state,
@@ -528,8 +535,8 @@ class GateNode(BaseNode):
             # Determine target phase for unified headline
             if action == "proceed":
                 target_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
-            else:  # return_to_plan
-                target_phase = "PLAN"
+            else:  # back
+                target_phase = self.BACK_TRANSITIONS.get(current_phase, "PLAN")
 
             # Create unified headline with JSON summary
             headline = f"=== PHASE TRANSITION: {current_phase} → {target_phase} ==="
@@ -575,10 +582,11 @@ class GateNode(BaseNode):
                 "local_messages": messages
             })
         
-        elif action == "return_to_plan":
-            # Also needs summary when returning to plan
+        elif action == "back":
+            # Go back to previous phase with summary
+            back_phase = self.BACK_TRANSITIONS.get(current_phase, "PLAN")
             update.update({
-                "phase": "PLAN",
+                "phase": back_phase,
                 "global_messages": [AIMessage(content=phase_summary_message)] if phase_summary_message else [],
                 "local_messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES)]
             })

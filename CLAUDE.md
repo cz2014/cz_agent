@@ -165,6 +165,7 @@ The system implements a **compute/gate pattern** to efficiently handle LangGraph
 - Generates phase transition summaries in unified JSON format
 - Processes pending updates from compute nodes after resume
 - Routes to next phase using PHASE_TRANSITIONS dictionary: PLAN→PREPARE→POSTRUN→ARCHIVE
+- Routes to previous phase using BACK_TRANSITIONS dictionary: PREPARE→PLAN, POSTRUN→PREPARE, ARCHIVE→POSTRUN
 
 **Benefits:**
 - **Efficient replay**: Only lightweight gate replays on resume, not heavy compute work

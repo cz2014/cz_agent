@@ -172,8 +172,8 @@ class CLIApp:
         elif user_choice.lower() == "q":
             self.console.print("\n[bold]More Options:[/bold]")
             self.console.print("• Type [red]'q'[/red] to quit the application")
-            self.console.print("• Type [cyan]'r'[/cyan] to return to PLAN phase")
-            self.console.print("• Press [green]Enter[/green] to go back")
+            self.console.print("• Type [cyan]'b'[/cyan] to go back to previous phase")
+            self.console.print("• Press [green]Enter[/green] to cancel")
 
             try:
                 option = Prompt.ask("[bold]Choose option[/bold]")
@@ -184,10 +184,10 @@ class CLIApp:
 
             if option.lower() == "q":
                 await self.process_turn(resume_data={"action": "quit"})
-            elif option.lower() == "r":
-                await self.process_turn(resume_data={"action": "return_to_plan"})
+            elif option.lower() == "b":
+                await self.process_turn(resume_data={"action": "back"})
             else:
-                # Go back - recursively show the same interrupt
+                # Cancel - recursively show the same interrupt
                 await self._handle_interrupt_inline(interrupt_payload)
         else:
             await self.process_turn(resume_data={
