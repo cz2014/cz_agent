@@ -18,7 +18,6 @@ from .schemas import PlanAnalysis
 logger = logging.getLogger("cz_agent.nodes")
 
 
-
 class BaseNode:
     """Base for all nodes. Owns LLM, tools, and computation logic."""
     
@@ -75,24 +74,29 @@ class BaseNode:
         return prompts.get(phase_key, f"You are a helpful assistant in the {self.phase_name.upper()} phase.")
     
     def execute(self, state: AgentState) -> dict:
-        """Template method for compute execution."""
-        # Extract messages
-        global_messages = list(state.get("global_messages", []))
-        local_messages = list(state.get("local_messages", []))
+        """Execute with approval flow for tool-using nodes.
+        PlanNode overrides this entirely since it doesn't use tools."""
 
-        # Do the computation (subclass implements)
-        result = self._compute(state, global_messages, local_messages)
+        # Extract messages once at the top
+        global_msgs = list(state.get("global_messages", []))
+        local_msgs = list(state.get("local_messages", []))
 
-        # Don't automatically clear local_messages - let each node decide
-        # This preserves messages during quit-restart scenarios
+        action = self._decide_action(state, local_msgs)
 
-        return result
-    
-    def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Override to implement phase-specific computation."""
-        raise NotImplementedError
-    
-    
+        if action == "finalize":
+            # Inline finalization logic
+            ui_response = self._format_phase_finalization(state)
+            return {
+                "ui_response": ui_response,
+                "pending_assistant_msg": AIMessage(content=ui_response),
+                "phase_step": None,
+                "phase_proposed_calls": None
+            }
+        elif action == "propose":
+            return self._propose_tools(state, global_msgs, local_msgs)
+        else:  # action == "run"
+            return self._execute_tools(state, global_msgs, local_msgs)
+
     def _invoke_tool_llm(self, messages):
         """Helper to invoke LLM with tool calling and comprehensive logging."""
         phase_header = f"[{self.phase_name.upper()} PHASE]"
@@ -127,14 +131,21 @@ class BaseNode:
     def _invoke_structured_llm(self, schema, messages, context_info=""):
         """Helper to invoke LLM with structured output and capture parsing errors."""
         phase_header = f"[{self.phase_name.upper()} PHASE]"
-        
+        llm_logger = logging.getLogger("cz_agent.structured")
+
+        # Log input messages for debugging
+        llm_logger.info(f"[INVOKING] {phase_header} === STRUCTURED LLM INPUT === {context_info}")
+        for i, msg in enumerate(messages):
+            msg_type = type(msg).__name__
+            content_preview = str(msg.content)[:500] + ("..." if len(str(msg.content)) > 500 else "")
+            llm_logger.debug(f"[INVOKING] {phase_header} Message {i+1} [{msg_type}]: {content_preview}")
+
         try:
             # Use include_raw=True to capture both parsed and raw output
             structured_llm = self.llm.with_structured_output(schema, include_raw=True)
             result = structured_llm.invoke(messages)
             
             # Log structured response to session.log for debugging
-            llm_logger = logging.getLogger("cz_agent.structured")
             if isinstance(result, dict) and "raw" in result:
                 raw_content = result.get("raw")
                 parsed_result = result.get("parsed")
@@ -289,26 +300,39 @@ class BaseNode:
         # System prompt
         conversation.append(SystemMessage(content=self._get_system_prompt()))
 
-        # Add existing plan for both PLAN and PREPARE phases
+        # Add plan for ALL phases that need it
         if state.get("plan"):
             if self.phase_name == "plan":
-                # For PLAN refinement: show current plan
+                # For PLAN: show current plan if refining
                 conversation.append(SystemMessage(
                     content=f"Existing plan: {json.dumps(state['plan'])}"
                 ))
-            elif self.phase_name == "prepare":
-                # For PREPARE: execute plan
+            elif self.phase_name in ["prepare", "postrun", "archive"]:
+                # For execution phases: provide the plan
                 conversation.append(HumanMessage(
                     content=f"Execute plan: {json.dumps(state['plan'])}"
                 ))
 
-        # HPC constraints for PLAN phase
+        # Add phase-specific context
         if self.phase_name == "plan":
+            # HPC constraints
             hpc_partitions = self.config.get("hpc_partitions", {})
             if hpc_partitions:
                 conversation.append(SystemMessage(
                     content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
                 ))
+        elif self.phase_name == "postrun":
+            # For POSTRUN: provide workspace context
+            conversation.append(SystemMessage(
+                content=f"Workspace location: {state.get('workspace', 'unknown')}"
+            ))
+        elif self.phase_name == "archive":
+            # For ARCHIVE: provide session summary
+            num_artifacts = len(state.get("artifacts", []))
+            num_errors = len(state.get("errors", []))
+            conversation.append(SystemMessage(
+                content=f"Session summary: {num_artifacts} artifacts generated, {num_errors} errors encountered."
+            ))
 
         # Recent global messages (all)
         if global_msgs:
@@ -322,7 +346,8 @@ class BaseNode:
             conversation.extend(local_msgs)
 
         # Previous results (from interrupts)
-        if state.get("pending_assistant_msg"):
+        # Skip appending pending_assistant_msg if it's already in local_messages
+        if state.get("pending_assistant_msg") and state.get("pending_assistant_msg") not in local_msgs:
             conversation.append(state["pending_assistant_msg"])
 
         # Add temporary context at the end if provided
@@ -370,6 +395,125 @@ class BaseNode:
         """Check if response has tool calls."""
         return hasattr(response, 'tool_calls') and bool(response.tool_calls)
 
+    def _decide_action(self, state: AgentState, local_msgs: List) -> str:
+        """Decide the next action based on context.
+
+        Returns:
+            'propose' - Need to propose tools for approval
+            'run' - Ready to execute approved tools
+            'finalize' - Ready to finalize the phase
+        """
+        phase_step = state.get("phase_step")
+
+        # Check explicit states first
+        if phase_step == "finalize":
+            return "finalize"
+        elif phase_step == "await_approval":
+            return "propose"  # Still waiting, shouldn't happen but be safe
+
+        # Check if we have approved tools to run
+        pending_assistant_msg = state.get("pending_assistant_msg")
+        phase_proposed_calls = state.get("phase_proposed_calls")
+
+        # If we have proposals and assistant message but no phase_step, we're approved to run
+        if phase_proposed_calls and pending_assistant_msg and not phase_step:
+            return "run"
+
+        # Check for user feedback (refinement request) - must be last message and HumanMessage
+        has_user_feedback = (
+            len(local_msgs) > 0 and
+            isinstance(local_msgs[-1], HumanMessage)
+        )
+
+        if has_user_feedback:
+            return "propose"  # Re-propose with feedback
+
+        # First time or need new proposal
+        if not pending_assistant_msg:
+            return "propose"
+
+        return "finalize"  # Nothing left to do
+
+    def _format_phase_finalization(self, state: AgentState) -> str:
+        """Format phase-specific completion message. Override in subclasses."""
+        raise NotImplementedError(f"{self.phase_name} must implement _format_phase_finalization")
+
+    def _propose_tools(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
+        """Handle tool proposal with message parameters."""
+        conversation = self._build_conversation_with_context(state, global_msgs, local_msgs)
+
+        response = self._invoke_tool_llm(conversation)
+
+        if self._has_calls(response):
+            # Propose tools for approval
+            ui_response = self._format_tool_calls_for_display(
+                response.tool_calls, state.get("artifacts", [])
+            )
+            return {
+                "phase_step": "await_approval",
+                "phase_proposed_calls": response.tool_calls,
+                "pending_assistant_msg": response,
+                "ui_response": ui_response
+                # Don't add to local_messages - run path will handle it
+            }
+        else:
+            # No tools needed
+            return {"phase_step": "finalize"}
+
+    def _execute_tools(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
+        """Execute approved tools with retry logic."""
+        seeded_response = state.get("pending_assistant_msg")
+
+        all_succeeded, artifacts_to_add, final_response, messages_to_add = self._execute_tools_with_retry(
+            state=state,
+            seeded_response=seeded_response
+        )
+
+        # Decide next action based on success and final response
+        has_more_calls = self._has_calls(final_response)
+
+        if has_more_calls:
+            # Branches 1 & 3: More tools to execute (either next batch or fixes)
+            ui_response = self._format_tool_calls_for_display(
+                final_response.tool_calls, artifacts_to_add
+            )
+
+            # Prepend failure notice if tools failed
+            if not all_succeeded:
+                ui_response = "Previous tools failed. Proposed fixes:\n\n" + ui_response
+
+            return {
+                "phase_step": "await_approval",
+                "phase_proposed_calls": final_response.tool_calls,
+                "pending_assistant_msg": final_response,
+                "ui_response": ui_response,
+                "artifacts": artifacts_to_add,
+                "local_messages": messages_to_add
+            }
+
+        elif all_succeeded:
+            # Branch 2: Success with no more tools - finalize
+            return {
+                "phase_step": "finalize",
+                "artifacts": artifacts_to_add,
+                "local_messages": messages_to_add
+            }
+
+        else:
+            # Branch 4: Failed with no fix - ask for guidance
+            ui_response = ("Tool execution failed and no automatic fix available.\n\n"
+                           "The error details are in the conversation history.\n"
+                           "Please provide additional guidance to help resolve the issue.")
+
+            return {
+                "phase_step": "await_approval",
+                "phase_proposed_calls": None,
+                "pending_assistant_msg": final_response,
+                "ui_response": ui_response,
+                "artifacts": artifacts_to_add,
+                "local_messages": messages_to_add
+            }
+
 
 class GateNode(BaseNode):
     """Universal gate node for all phases with summary generation capability."""
@@ -397,8 +541,8 @@ class GateNode(BaseNode):
         """Return dict of commonly cleared fields."""
         return {
             "pending_assistant_msg": None,
-            "prepare_step": None,
-            "prepare_proposed_calls": None,
+            "phase_step": None,
+            "phase_proposed_calls": None,
             "user_input": None
         }
     
@@ -414,26 +558,20 @@ class GateNode(BaseNode):
     def execute(self, state: AgentState) -> dict:
         """Handle interrupt and routing - unified for all phases."""
         current_phase = state.get("phase", "PLAN")
-        
-        # Check for PREPARE tool approval interrupt
-        if current_phase == "PREPARE":
-            prepare_step = state.get("prepare_step")
-            
-            if prepare_step == "await_approval":
-                # Tool approval interrupt - but use same interrupt structure
-                interrupt_type = "tool_approval"
-                next_phase = "PREPARE"  # Stay in PREPARE
-            elif prepare_step == "finalize":
-                # Normal phase transition
-                interrupt_type = "phase_transition"
-                next_phase = self.PHASE_TRANSITIONS.get(current_phase)
-            else:
-                # Everything else (None, etc.) - loop back to compute
-                return {"phase": "PREPARE"}
-        else:
-            # Normal phase transition for other phases
+        phase_step = state.get("phase_step")
+
+        # Check for tool approval interrupt (generic for all phases)
+        if phase_step == "await_approval":
+            # Tool approval interrupt
+            interrupt_type = "tool_approval"
+            next_phase = current_phase  # Stay in current phase
+        elif phase_step == "finalize":
+            # Normal phase transition
             interrupt_type = "phase_transition"
             next_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
+        else:
+            # Everything else (None, etc.) - loop back to compute
+            return {"phase": current_phase}
         
         # Extract UI response (no need for separate summary)
         ui_response = state.get("ui_response", "")
@@ -515,17 +653,17 @@ class GateNode(BaseNode):
                 # Add the approved tool proposal to local_messages
                 # The add_messages reducer will append it to existing messages
                 return {
-                    "phase": "PREPARE",
-                    "prepare_step": None,
+                    "phase": current_phase,
+                    "phase_step": None,
                     "local_messages": self._build_local_messages(state)  # Returns [pending_assistant_msg]
                 }
             elif action == "refine":
                 feedback = user_response.get("feedback", "")
                 # Clear proposals to trigger re-proposal, but keep assistant msg for context
                 return {
-                    "phase": "PREPARE",
-                    "prepare_step": None,
-                    "prepare_proposed_calls": None,  # Clear to trigger re-proposal
+                    "phase": current_phase,
+                    "phase_step": None,
+                    "phase_proposed_calls": None,  # Clear to trigger re-proposal
                     "local_messages": [HumanMessage(content=feedback)]
                 }
 
@@ -575,8 +713,12 @@ class PlanNode(BaseNode):
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("plan", llm, config)
     
-    def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Compute plan generation or refinement."""
+    def execute(self, state: AgentState) -> dict:
+        """Plan generation without tool approval flow."""
+        # Extract messages
+        global_msgs = list(state.get("global_messages", []))
+        local_msgs = list(state.get("local_messages", []))
+
         # Build conversation using shared helper
         conversation = self._build_conversation_with_context(
             state, global_msgs, local_msgs
@@ -614,7 +756,8 @@ class PlanNode(BaseNode):
             "plan": plan,
             "artifacts": [encode_artifact('plan', str(plan_path))],
             "ui_response": ui_response,  # Keep existing display
-            "pending_assistant_msg": pending_assistant_msg  # Keep existing context
+            "pending_assistant_msg": pending_assistant_msg,  # Keep existing context
+            "phase_step": "finalize"  # Signal completion to trigger phase transition
         }
     
     def _generate_or_refine_plan(self, conversation: List) -> PlanAnalysis:
@@ -664,156 +807,12 @@ class PlanNode(BaseNode):
 
 class PrepareNode(BaseNode):
     """PREPARE node: generates QE inputs and SLURM scripts."""
-    
+
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("prepare", llm, config)
-    
-    def _get_artifact_patterns(self):
-        """Get artifact patterns specific to PREPARE phase."""
-        return {
-            '.in': 'QE input file',
-            '.sbatch': 'SLURM script',
-        }
-    
-    def _decide_prepare_action(self, state: AgentState, local_msgs: List) -> str:
-        """Decide the next PREPARE action based on context.
 
-        Returns:
-            'propose' - Need to propose tools for approval
-            'run' - Ready to execute approved tools
-            'finalize' - Ready to finalize the phase
-        """
-        prepare_step = state.get("prepare_step")
-
-        # Check explicit states first
-        if prepare_step == "finalize":
-            return "finalize"
-        elif prepare_step == "await_approval":
-            return "propose"  # Still waiting, shouldn't happen but be safe
-
-        # Check if we have approved tools to run
-        pending_assistant_msg = state.get("pending_assistant_msg")
-        prepare_proposed_calls = state.get("prepare_proposed_calls")
-
-        # If we have proposals and assistant message but no prepare_step, we're approved to run
-        if prepare_proposed_calls and pending_assistant_msg and not prepare_step:
-            return "run"
-
-        # Check for user feedback (refinement request) - must be last message and HumanMessage
-        has_user_feedback = (
-            len(local_msgs) > 0 and
-            isinstance(local_msgs[-1], HumanMessage)
-        )
-
-        if has_user_feedback:
-            return "propose"  # Re-propose with feedback
-
-        # First time or need new proposal
-        if not pending_assistant_msg:
-            return "propose"
-
-        return "finalize"  # Nothing left to do
-    
-    def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Main PREPARE logic with helper-based dispatch."""
-        
-        # Precondition: Check plan exists
-        plan = state.get("plan")
-        if not plan:
-            return {
-                "phase": "PREPARE",
-                "ui_response": "No approved plan found. Please go back to planning phase.",
-                "pending_assistant_msg": None
-            }
-        
-        # Get action from helper
-        action = self._decide_prepare_action(state, local_msgs)
-        
-        # Dispatch based on action
-        if action == "finalize":
-            return self._finalize_prepare(state)
-        
-        elif action == "propose":
-            # PROPOSAL PATH
-            # Build conversation (local_msgs already empty list if no feedback)
-            conversation = self._build_conversation_with_context(
-                state, global_msgs, local_msgs
-            )
-            
-            response = self._invoke_tool_llm(conversation)
-            
-            if self._has_calls(response):
-                # Propose tools for approval
-                ui_response = self._format_tool_calls_for_display(
-                    response.tool_calls, state.get("artifacts", [])
-                )
-                return {
-                    "prepare_step": "await_approval",
-                    "prepare_proposed_calls": response.tool_calls,
-                    "pending_assistant_msg": response,
-                    "ui_response": ui_response
-                    # Don't add to local_messages - run path will handle it
-                }
-            else:
-                # No tools needed
-                return {"prepare_step": "finalize"}
-        
-        else:  # action == "run"
-            # EXECUTION PATH - use unified retry mechanism
-            # Execute with seeded response (the approved proposal)
-            all_succeeded, artifacts_to_add, final_response, messages_to_add = self._execute_tools_with_retry(
-                state=state,
-                seeded_response=state.get("pending_assistant_msg")
-            )
-            
-            # Decide next action based on success and final response
-            has_more_calls = self._has_calls(final_response)
-
-            if has_more_calls:
-                # Branches 1 & 3: More tools to execute (either next batch or fixes)
-                ui_response = self._format_tool_calls_for_display(
-                    final_response.tool_calls, artifacts_to_add
-                )
-
-                # Prepend failure notice if tools failed
-                if not all_succeeded:
-                    ui_response = "Previous tools failed. Proposed fixes:\n\n" + ui_response
-
-                return {
-                    "prepare_step": "await_approval",
-                    "prepare_proposed_calls": final_response.tool_calls,
-                    "pending_assistant_msg": final_response,
-                    "ui_response": ui_response,
-                    "artifacts": artifacts_to_add,
-                    "local_messages": messages_to_add
-                }
-
-            elif all_succeeded:
-                # Branch 2: Success with no more tools - finalize
-                return {
-                    "prepare_step": "finalize",
-                    "artifacts": artifacts_to_add,
-                    "local_messages": messages_to_add
-                }
-
-            else:
-                # Branch 4: Failed with no fix - ask for guidance
-                ui_response = ("Tool execution failed and no automatic fix available.\n\n"
-                               "The error details are in the conversation history.\n"
-                               "Please provide additional guidance to help resolve the issue.")
-
-                return {
-                    "prepare_step": "await_approval",
-                    "prepare_proposed_calls": None,
-                    "pending_assistant_msg": final_response,
-                    "ui_response": ui_response,
-                    "artifacts": artifacts_to_add,
-                    "local_messages": messages_to_add
-                }
-    
-    def _finalize_prepare(self, state):
-        """Finalize preparation phase."""
-        # Keep EXISTING ui_response logic
+    def _format_phase_finalization(self, state: AgentState) -> str:
+        """Format PREPARE phase completion message."""
         all_artifacts = state.get("artifacts", [])
         script_files = []
         for artifact in all_artifacts:
@@ -824,141 +823,72 @@ class PrepareNode(BaseNode):
         prepare_display = f"Generated {len(all_artifacts)} files for QE calculations"
 
         if len(script_files) == 1:
-            ui_response = f"{prepare_display}. Submit job with: sbatch {script_files[0]}"
+            return f"{prepare_display}. Submit job with: sbatch {script_files[0]}"
         elif len(script_files) > 1:
             scripts_list = '\n'.join(f"  - sbatch {s}" for s in script_files)
-            ui_response = f"{prepare_display}. Submit jobs with:\n{scripts_list}"
+            return f"{prepare_display}. Submit jobs with:\n{scripts_list}"
         else:
-            ui_response = prepare_display
-
-        return {
-            "ui_response": ui_response,  # Keep existing display
-            "pending_assistant_msg": AIMessage(content=prepare_display),  # Simple context
-            "prepare_step": None,  # Clear for next phase
-            "prepare_proposed_calls": None
-        }
-
-
-    
-    
+            return prepare_display
 
 
 class PostrunNode(BaseNode):
     """POSTRUN node: analyzes results and generates visualizations."""
-    
+
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("postrun", llm, config)
-    
-    def _get_artifact_patterns(self):
-        """Get artifact patterns specific to POSTRUN phase."""
-        return {
-            '.png': 'Plot figure',
-            '.pdf': 'PDF figure',
-            '.json': 'Analysis results',
-        }
-    
-    def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Compute analysis of results."""
-        # Check for workspace
-        workspace_dir = Path(state["workspace"])
-        if not workspace_dir.exists():
-            return {
-                "phase": "POSTRUN",
-                "ui_response": "Workspace not found. Please run calculations first.",
-                "pending_assistant_msg": None
-            }
-        
-        # TODO: Refactor to separate proposal and execution phases like PrepareNode
-        # Currently commented out as _execute_tools_with_retry now requires seeded_response
-        # and cannot be used for initial proposal
 
-        # Execute analysis tools directly (no approval needed for POSTRUN)
-        # if self.llm_with_tools is not None and self.tool_node is not None:
-        #     # Add analysis request to local messages
-        #     local_msgs_with_request = list(local_msgs) + [HumanMessage(
-        #         content=f"Analyze the calculation results in workspace: {state['workspace']}"
-        #     )]
-        #
-        #     # Update state with the request
-        #     state_with_request = {**state, "local_messages": local_msgs_with_request}
-        #
-        #     # Execute tools (will propose first since no seeded_response)
-        #     success, all_artifacts, final_response, all_messages = self._execute_tools_with_retry(
-        #         state=state_with_request,
-        #         seeded_response=None
-        #     )
-        #
-        #     # Return state update
-        #     return {
-        #         "artifacts": all_artifacts,
-        #         "ui_response": "Analysis complete!",
-        #         "local_messages": all_messages
-        #     }
-        # else:
-        #     # LLM not available, fail fast
-        #     raise RuntimeError("LLM and tools are required for PostrunNode execution")
+    def _format_phase_finalization(self, state: AgentState) -> str:
+        """Format POSTRUN phase completion message."""
+        artifacts = state.get("artifacts", [])
+        plots = []
+        analyses = []
+        for artifact in artifacts:
+            type_, path = decode_artifact(artifact)
+            if type_ == "plot":
+                plots.append(path)
+            elif path.endswith('.json'):
+                analyses.append(path)
 
-        # Temporary placeholder until refactored
-        return {
-            "ui_response": "PostrunNode temporarily disabled - needs refactoring",
-            "pending_assistant_msg": None
-        }
+        parts = []
+        if plots:
+            parts.append(f"Generated {len(plots)} visualization(s)")
+        if analyses:
+            parts.append(f"Created {len(analyses)} analysis file(s)")
 
-
+        if parts:
+            return "Analysis complete! " + " and ".join(parts) + "."
+        else:
+            return "Analysis complete."
 
 
 class ArchiveNode(BaseNode):
     """ARCHIVE node: generates reports and cleans workspace."""
-    
+
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None):
         super().__init__("archive", llm, config)
-    
-    def _get_artifact_patterns(self):
-        """Get artifact patterns specific to ARCHIVE phase."""
-        return {
-            '.md': 'Report file',
-            '.txt': 'Summary file',
-        }
-    
-    def _compute(self, state: AgentState, global_msgs: List, local_msgs: List) -> dict:
-        """Compute archive/cleanup operations."""
-        # TODO: Refactor to separate proposal and execution phases like PrepareNode
-        # Currently commented out as _execute_tools_with_retry now requires seeded_response
-        # and cannot be used for initial proposal
 
-        # Create conversation for report generation
-        # Execute archiving tools directly (no approval needed for ARCHIVE)
-        # if self.llm_with_tools is not None and self.tool_node is not None:
-        #     # Add archive request to local messages
-        #     local_msgs_with_request = list(local_msgs) + [HumanMessage(
-        #         content=f"Generate a comprehensive session report for workspace: {state.get('workspace', 'unknown')}. "
-        #                f"Artifacts: {state.get('artifacts', [])}. Errors: {state.get('errors', [])}. "
-        #                f"Previous phase: {state.get('phase', 'unknown')}"
-        #     )]
-        #
-        #     # Update state with the request
-        #     state_with_request = {**state, "local_messages": local_msgs_with_request}
-        #
-        #     # Execute tools (will propose first since no seeded_response)
-        #     success, all_artifacts, final_response, all_messages = self._execute_tools_with_retry(
-        #         state=state_with_request,
-        #         seeded_response=None
-        #     )
-        #
-        #     # Return state update
-        #     return {
-        #         "artifacts": all_artifacts,
-        #         "ui_response": "Session archived with comprehensive report!",
-        #         "local_messages": all_messages
-        #     }
-        # else:
-        #     # LLM not available, fail fast
-        #     raise RuntimeError("LLM and tools are required for ArchiveNode execution")
+    def _format_phase_finalization(self, state: AgentState) -> str:
+        """Format ARCHIVE phase completion message."""
+        artifacts = state.get("artifacts", [])
+        reports = []
+        archives = []
+        for artifact in artifacts:
+            type_, path = decode_artifact(artifact)
+            if path.endswith(('.md', '.txt')):
+                reports.append(path)
+            elif path.endswith('.tar.gz'):
+                archives.append(path)
 
-        # Temporary placeholder until refactored
-        return {
-            "ui_response": "ArchiveNode temporarily disabled - needs refactoring",
-            "pending_assistant_msg": None
-        }
+        parts = []
+        if reports:
+            parts.append(f"Generated {len(reports)} report(s)")
+        if archives:
+            parts.append(f"Created archive bundle: {archives[0]}")
+
+        if parts:
+            return "Session archived successfully! " + " and ".join(parts) + "."
+        else:
+            return "Session archived."
+
 
 
