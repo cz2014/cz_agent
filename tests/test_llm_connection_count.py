@@ -134,26 +134,26 @@ def test_cli_app_single_connection(temp_workspace):
                         assert app.agent_graph.prepare_node.llm is shared_llm
                         assert app.agent_graph.postrun_node.llm is shared_llm
                         assert app.agent_graph.archive_node.llm is shared_llm
-                        print(f"✓ All components share the same LLM instance")
-                        
-                        print(f"\n🎉 CLI App connection count test passed!")
+                        print(f"All components share the same LLM instance")
+
+                        print(f"\nCLI App connection count test passed!")
                     else:
-                        print(f"⚠️  Agent graph failed to initialize (expected in test env)")
+                        print(f"WARNING: Agent graph failed to initialize (expected in test env)")
                 
                 except Exception as e:
-                    print(f"ℹ️  Test failed due to: {e}")
+                    print(f"INFO: Test failed due to: {e}")
                     print(f"   This might be expected in test environments")
                     # Still verify that at most 1 connection was attempted
                     total_connections = mock_gemini.call_count + mock_openai.call_count
                     assert total_connections <= 1, f"Expected ≤1 connection attempts, got {total_connections}"
-                    print(f"✓ Connection count within expected limits")
+                    print(f"Connection count within expected limits")
 
 
 @pytest.mark.asyncio
 async def test_original_problem_fixed(temp_workspace):
     """Test the original problem from test_real_llm_plan.py is fixed."""
     print("\n" + "="*60)
-    print("🧪 Testing Original Problem is Fixed")
+    print("Testing Original Problem is Fixed")
     print("="*60)
     
     workspace = str(temp_workspace)
@@ -189,22 +189,22 @@ async def test_original_problem_fixed(temp_workspace):
                             pass  # Expected to fail in test environment
                     
                     # Verify connection count
-                    print(f"📊 Total LLM connections created: {connection_count}")
+                    print(f"Total LLM connections created: {connection_count}")
                     
                     # Before fix: ~10 connections
                     # After fix: 1 connection
                     assert connection_count == 1, f"Expected exactly 1 connection, got {connection_count}"
-                    print(f"✅ SUCCESS: Reduced from ~10 connections to {connection_count} connection!")
+                    print(f"SUCCESS: Reduced from ~10 connections to {connection_count} connection!")
                     
                 except Exception as e:
-                    print(f"ℹ️  Test execution failed: {e}")
+                    print(f"INFO: Test execution failed: {e}")
                     print(f"   But connection count verification is still valid")
                     
                     # Even if execution fails, connection count should be low
                     assert connection_count <= 1, f"Expected ≤1 connection, got {connection_count}"
-                    print(f"✅ Connection count within acceptable limits: {connection_count}")
+                    print(f"Connection count within acceptable limits: {connection_count}")
     
-    print(f"\n🎉 Original problem fix verification completed!")
+    print(f"\nOriginal problem fix verification completed!")
 
 
 if __name__ == "__main__":
@@ -221,7 +221,7 @@ if __name__ == "__main__":
         test_dependency_injection_support()
         test_cli_app_single_connection(temp_ws)
         asyncio.run(test_original_problem_fixed(temp_ws))
-        print(f"\n🎉 All connection tests passed!")
+        print(f"\nAll connection tests passed!")
     finally:
         if temp_ws.exists():
             shutil.rmtree(temp_ws)

@@ -373,11 +373,11 @@ class BaseNode:
         lines = []
 
         if existing_artifacts:
-            lines.append(f"✅ Already generated: {len(existing_artifacts)} file(s)\n")
+            lines.append(f"DONE: Already generated: {len(existing_artifacts)} file(s)\n")
 
         # Include tool count for test compatibility
         num_tools = len(tool_calls)
-        lines.append(f"📋 Proposed {num_tools} tool(s) to execute:\n")
+        lines.append(f"Proposed {num_tools} tool(s) to execute:\n")
         for i, tc in enumerate(tool_calls, 1):
             name = tc.get("name", "unknown")
             args = tc.get("args", {})
@@ -796,10 +796,10 @@ class PlanNode(BaseNode):
         
         # Show questions if any
         if plan_analysis.questions:
-            lines.append("📝 **Clarifying Questions:**")
+            lines.append("**Clarifying Questions:**")
             for i, q in enumerate(plan_analysis.questions, 1):
                 lines.append(f"  {i}. {q}")
-            lines.append("\n💡 *Consider these questions when providing feedback*")
+            lines.append("\n*Consider these questions when providing feedback*")
         
         return "\n".join(lines)
 

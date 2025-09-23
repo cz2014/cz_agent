@@ -53,7 +53,7 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     """Test workflow with multiple quit-resume cycles across phases."""
 
     print("\n" + "="*60)
-    print("🚀 Testing Multi-Phase Quit-Resume with Database Persistence")
+    print("Testing Multi-Phase Quit-Resume with Database Persistence")
     print("="*60)
 
     # Common configuration for all phases
@@ -64,17 +64,17 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
 
     user_message = "I want to carry out a scf calculation for MoS2 monolayer (use the structure file './MoS2.cif', use PPs in ./)"
 
-    print(f"\n📋 Configuration")
+    print(f"\nConfiguration")
     print("-" * 40)
-    print(f"✓ Workspace: {workspace}")
-    print(f"✓ Session ID: {session_id}")
-    print(f"✓ Database: {db_path}")
+    print(f"Workspace: {workspace}")
+    print(f"Session ID: {session_id}")
+    print(f"Database: {db_path}")
 
     # ========================================================================
     # PHASE 1: Initial Input → Quit at PLAN
     # ========================================================================
     print("\n" + "="*60)
-    print("📋 PHASE 1: Initial Input → Quit at PLAN")
+    print("PHASE 1: Initial Input → Quit at PLAN")
     print("="*60)
 
     print(f"User input: '{user_message}'")
@@ -86,51 +86,51 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     # Mock: Quit when PLAN phase transition prompt appears
     with patch('rich.prompt.Prompt.ask', side_effect=["q"]):
         app1 = CLIApp(workspace, session_id, db_path=db_path)
-        print("✓ App instance 1 created with database persistence")
+        print("App instance 1 created with database persistence")
 
         if not app1.agent_graph:
-            print("❌ Agent graph failed to initialize")
+            print("ERROR: Agent graph failed to initialize")
             phase1_error = "Agent initialization failed"
         else:
             try:
                 await app1.process_turn(user_input=user_message)
-                print("✓ Phase 1 executed (quit at PLAN)")
+                print("Phase 1 executed (quit at PLAN)")
                 phase1_completed = True
             except Exception as e:
-                print(f"❌ Phase 1 error: {e}")
+                print(f"ERROR: Phase 1 error: {e}")
                 phase1_error = str(e)
             finally:
                 await app1.agent_graph.aclose()
-                print("✓ App instance 1 closed cleanly")
+                print("App instance 1 closed cleanly")
 
     # Verify Phase 1 results
-    print("\n📊 Phase 1 Results:")
+    print("\nPhase 1 Results:")
     if phase1_completed:
-        print("  ✓ Initial conversation started")
+        print("  Initial conversation started")
     else:
-        print(f"  ⚠️ Phase 1 failed: {phase1_error}")
+        print(f"  WARNING: Phase 1 failed: {phase1_error}")
 
     # Check database and log creation
     db_file = Path(db_path)
     if db_file.exists():
         phase1_db_size = db_file.stat().st_size
-        print(f"  ✓ Database created: {phase1_db_size} bytes")
+        print(f"  Database created: {phase1_db_size} bytes")
     else:
         phase1_db_size = 0
-        print("  ❌ No database created")
+        print("  ERROR: No database created")
 
     if session_log.exists():
         phase1_log_size = session_log.stat().st_size
-        print(f"  ✓ Session log created: {phase1_log_size} bytes")
+        print(f"  Session log created: {phase1_log_size} bytes")
     else:
         phase1_log_size = 0
-        print("  ❌ No session log created")
+        print("  ERROR: No session log created")
 
     # ========================================================================
     # PHASE 2: Resume → Approve PLAN → Quit at Tool Approval
     # ========================================================================
     print("\n" + "="*60)
-    print("📋 PHASE 2: Resume → Approve PLAN → Quit at Tool Approval")
+    print("PHASE 2: Resume → Approve PLAN → Quit at Tool Approval")
     print("="*60)
 
     print("Simulating first restart...")
@@ -147,51 +147,51 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
         "q"   # Confirm quit at submenu
     ]):
         app2 = CLIApp(workspace, session_id, db_path=db_path)
-        print("✓ App instance 2 created (resuming session)")
+        print("App instance 2 created (resuming session)")
 
         if not app2.agent_graph:
-            print("❌ Agent graph failed to initialize on restart")
+            print("ERROR: Agent graph failed to initialize on restart")
             phase2_error = "Agent initialization failed"
         else:
             try:
                 # Resume with empty input to continue from interrupt
                 await app2.process_turn(resume_data={"action": "proceed"})
-                print("✓ Phase 2 executed (quit at tool approval)")
+                print("Phase 2 executed (quit at tool approval)")
                 phase2_completed = True
             except Exception as e:
-                print(f"❌ Phase 2 error: {e}")
+                print(f"ERROR: Phase 2 error: {e}")
                 phase2_error = str(e)
             finally:
                 await app2.agent_graph.aclose()
-                print("✓ App instance 2 closed cleanly")
+                print("App instance 2 closed cleanly")
 
     # Verify Phase 2 results
-    print("\n📊 Phase 2 Results:")
+    print("\nPhase 2 Results:")
     if phase2_completed:
-        print("  ✓ Resumed and reached PREPARE phase")
+        print("  Resumed and reached PREPARE phase")
     else:
-        print(f"  ⚠️ Phase 2 failed: {phase2_error}")
+        print(f"  WARNING: Phase 2 failed: {phase2_error}")
 
     # Check database growth
     if db_file.exists():
         phase2_db_size = db_file.stat().st_size
         if phase2_db_size > phase1_db_size:
-            print(f"  ✓ Database grew: {phase1_db_size} → {phase2_db_size} bytes")
+            print(f"  Database grew: {phase1_db_size} → {phase2_db_size} bytes")
         else:
-            print(f"  ⚠️ Database unchanged: {phase2_db_size} bytes")
+            print(f"  WARNING: Database unchanged: {phase2_db_size} bytes")
 
     if session_log.exists():
         phase2_log_size = session_log.stat().st_size
         if phase2_log_size > phase1_log_size:
-            print(f"  ✓ Session log grew: {phase1_log_size} → {phase2_log_size} bytes")
+            print(f"  Session log grew: {phase1_log_size} → {phase2_log_size} bytes")
         else:
-            print(f"  ⚠️ Session log unchanged: {phase2_log_size} bytes")
+            print(f"  WARNING: Session log unchanged: {phase2_log_size} bytes")
 
     # ========================================================================
     # PHASE 3: Resume → Execute Tools → Complete PREPARE
     # ========================================================================
     print("\n" + "="*60)
-    print("📋 PHASE 3: Resume → Execute Tools → Complete PREPARE")
+    print("PHASE 3: Resume → Execute Tools → Complete PREPARE")
     print("="*60)
 
     print("Simulating second restart...")
@@ -251,29 +251,29 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     # Apply the dynamic mock
     with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
         app3 = CLIApp(workspace, session_id, db_path=db_path)
-        print("✓ App instance 3 created (resuming session)")
+        print("App instance 3 created (resuming session)")
 
         if not app3.agent_graph:
-            print("❌ Agent graph failed to initialize on second restart")
+            print("ERROR: Agent graph failed to initialize on second restart")
             phase3_error = "Agent initialization failed"
         else:
             try:
                 # Resume with empty input to continue from interrupt
                 await app3.process_turn(resume_data={"action": "proceed"})
-                print("✓ Phase 3 executed (PREPARE completed)")
+                print("Phase 3 executed (PREPARE completed)")
                 phase3_completed = True
             except Exception as e:
-                print(f"❌ Phase 3 error: {e}")
+                print(f"ERROR: Phase 3 error: {e}")
                 phase3_error = str(e)
             finally:
                 await app3.agent_graph.aclose()
-                print("✓ App instance 3 closed cleanly")
+                print("App instance 3 closed cleanly")
 
     # ========================================================================
     # FINAL VERIFICATION
     # ========================================================================
     print("\n" + "="*60)
-    print("📋 FINAL VERIFICATION: Files and Persistence")
+    print("FINAL VERIFICATION: Files and Persistence")
     print("="*60)
 
     files_found = []
@@ -281,21 +281,21 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     # Check for generated files
     qe_files = list(temp_workspace_db.rglob("*.in"))
     if qe_files:
-        print(f"✓ QE input found: {qe_files[0].name}")
+        print(f"QE input found: {qe_files[0].name}")
         files_found.append(f"QE input: {qe_files[0]}")
     else:
-        print("❌ No QE input files found")
+        print("ERROR: No QE input files found")
 
     script_files = list(temp_workspace_db.rglob("*.sbatch")) + list(temp_workspace_db.rglob("*.sh"))
     if script_files:
-        print(f"✓ SLURM script found: {script_files[0].name}")
+        print(f"SLURM script found: {script_files[0].name}")
         files_found.append(f"SLURM script: {script_files[0]}")
     else:
-        print("❌ No SLURM script files found")
+        print("ERROR: No SLURM script files found")
 
     plan_files = list(temp_workspace_db.rglob("plan.json"))
     if plan_files:
-        print(f"✓ Plan manifest found: plan.json")
+        print(f"Plan manifest found: plan.json")
         files_found.append(f"Plan manifest: {plan_files[0]}")
 
         with open(plan_files[0], 'r') as f:
@@ -303,12 +303,12 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
             version = saved_plan.get("meta", {}).get("version", 1)
             print(f"  Plan version: {version}")
     else:
-        print("❌ No plan manifest found")
+        print("ERROR: No plan manifest found")
 
     # Check database checkpoints
     if db_file.exists():
         final_db_size = db_file.stat().st_size
-        print(f"✓ Final database size: {final_db_size} bytes")
+        print(f"Final database size: {final_db_size} bytes")
 
         try:
             import sqlite3
@@ -316,35 +316,35 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM checkpoints")
                 checkpoint_count = cursor.fetchone()[0]
-                print(f"  ✓ Total checkpoints: {checkpoint_count}")
+                print(f"  Total checkpoints: {checkpoint_count}")
         except Exception as e:
-            print(f"  ⚠️ Could not verify checkpoints: {e}")
+            print(f"  WARNING: Could not verify checkpoints: {e}")
 
     # ========================================================================
     # SUMMARY
     # ========================================================================
-    print("\n📊 FINAL SUMMARY")
+    print("\nFINAL SUMMARY")
     print("=" * 60)
 
-    print(f"✅ Files/Artifacts Generated: {len(files_found)}")
+    print(f"Files/Artifacts Generated: {len(files_found)}")
     for item in files_found:
         print(f"  - {item}")
 
-    print(f"\n🎯 Test Results:")
-    print(f"  ✓ Multi-phase quit-resume working")
+    print(f"\nTest Results:")
+    print(f"  Multi-phase quit-resume working")
 
     if phase1_completed and phase2_completed and phase3_completed:
-        print(f"  ✓ All 3 phases completed successfully")
-        print(f"  ✓ Database persistence verified across restarts")
-        print(f"  ✓ Conversation continuity maintained")
+        print(f"  All 3 phases completed successfully")
+        print(f"  Database persistence verified across restarts")
+        print(f"  Conversation continuity maintained")
     else:
         if phase1_error or phase2_error or phase3_error:
-            print(f"  ⚠️ Some phases had errors (may be LLM quota issues)")
+            print(f"  WARNING: Some phases had errors (may be LLM quota issues)")
         else:
-            print(f"  ❌ Some phases failed")
+            print(f"  ERROR: Some phases failed")
 
-    print(f"  ✓ File generation tested")
-    print(f"  ✓ Natural quit points working")
+    print(f"  File generation tested")
+    print(f"  Natural quit points working")
 
     # Assertions
     assert temp_workspace_db.exists(), "Workspace should exist"

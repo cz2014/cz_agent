@@ -41,6 +41,8 @@ Key features:
 - **Fail-fast approach**: Remove fallback functions and defensive layers - let LLM failures propagate cleanly rather than masking them
 - **Message management**: Implement two-tier system - global conversation state for user interaction, local context for tool execution
 - **Clean logging**: Streamlined logging with clear source identification and reduced verbosity
+- **No backward compatibility compromises**: When refactoring, prioritize clean design over backward compatibility. Update all affected code immediately rather than maintaining multiple code paths or fallback mechanisms. If existing code conflicts with the new design, revise the existing code.
+- **No emojis in code**: Do not use emojis in any code files, comments, logging output, or test output. Use plain text descriptions instead (e.g., "ERROR:" instead of "❌", "WARNING:" instead of "⚠️", "DONE" instead of "✅")
 
 ## LangGraph best practices
 - **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging. 
@@ -172,6 +174,55 @@ The system implements a **compute/gate pattern** to efficiently handle LangGraph
 - **Clean separation**: Compute nodes can't interrupt, gates can't do heavy work
 - **Simplified architecture**: Single gate instance instead of multiple gate classes
 - **Predictable flow**: Phase transitions are explicit and centralized
+
+## Unified Tool Execution Pattern
+
+All tool-using phases (PREPARE, POSTRUN, ARCHIVE) share a unified execution flow implemented in BaseNode. This ensures consistent behavior across phases while allowing phase-specific customization.
+
+### Three-Action State Machine
+
+The BaseNode.execute() method implements a three-action pattern controlled by _decide_action():
+
+1. **"propose"** - Generate tool calls and request user approval
+   - Invokes LLM with phase-specific prompts to propose tools
+   - Sets phase_step to "await_approval"
+   - Stores proposed calls in phase_proposed_calls
+   - Creates interrupt for user approval
+
+2. **"run"** - Execute approved tools
+   - Runs tools from phase_proposed_calls
+   - Implements retry logic with automatic fixes
+   - Extracts artifacts from tool outputs
+   - Updates phase_step based on results
+
+3. **"finalize"** - Complete the phase
+   - Calls _format_phase_finalization() for custom messages
+   - Clears phase_step and proposed calls
+   - Prepares for phase transition
+
+### Phase State Flow
+
+```
+None → propose tools → "await_approval" → user approves → None → run tools → "finalize" → phase transition
+                          ↑                                           |
+                          └── user requests changes ←────────────────┘
+```
+
+### Customization Points
+
+Each phase (PrepareNode, PostrunNode, ArchiveNode) inherits the unified flow but customizes:
+
+- **_get_system_prompt()**: Phase-specific instructions for the LLM
+- **_format_phase_finalization()**: Custom completion messages based on artifacts
+- **_get_artifact_patterns()**: Regex patterns to extract phase-specific outputs
+- **_build_conversation_with_context()**: Adds phase-specific context (e.g., workspace for POSTRUN)
+
+### Benefits
+
+- **Consistency**: All phases handle interrupts, retries, and errors the same way
+- **Maintainability**: Single implementation to debug and enhance
+- **Extensibility**: New phases just need to extend BaseNode and override customization points
+- **User Experience**: Predictable approval flow across all tool-executing phases
 
 ## Streamlined Logging System
 

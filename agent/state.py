@@ -107,9 +107,9 @@ class AgentState(TypedDict):
     pending_global_message: Optional[str]
     pending_assistant_msg: Optional[BaseMessage]
     
-    # PREPARE sub-flow control
-    prepare_step: Union[Literal['await_approval', 'finalize'], None]
-    prepare_proposed_calls: Optional[List[dict]]  # Store raw tool_calls from LLM
+    # Generic phase sub-flow control (for all phases)
+    phase_step: Union[Literal['await_approval', 'finalize'], None]
+    phase_proposed_calls: Optional[List[dict]]  # Store raw tool_calls from LLM
 
 
 
@@ -129,8 +129,8 @@ def create_initial_state(
         ui_response=None,
         pending_global_message=None,
         pending_assistant_msg=None,
-        prepare_step=None,
-        prepare_proposed_calls=None
+        phase_step=None,
+        phase_proposed_calls=None
     )
 
 
