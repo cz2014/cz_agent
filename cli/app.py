@@ -162,9 +162,8 @@ class CLIApp:
         try:
             user_choice = Prompt.ask(prompt_label)
         except (EOFError, KeyboardInterrupt):
-            self.console.print("\n[dim]Exiting...[/dim]")
-            await self.process_turn(resume_data={"action": "quit"})
-            return
+            self.console.print("\n[dim]Exiting... (session preserved)[/dim]")
+            return  # Just exit CLI, preserve graph state
 
         # Process choice
         if user_choice == "":
@@ -183,7 +182,8 @@ class CLIApp:
                 return
 
             if option.lower() == "q":
-                await self.process_turn(resume_data={"action": "quit"})
+                self.console.print("[dim]Goodbye! (session preserved)[/dim]")
+                return  # Just exit CLI, preserve graph state
             elif option.lower() == "b":
                 await self.process_turn(resume_data={"action": "back"})
             else:

@@ -839,26 +839,8 @@ class PostrunNode(BaseNode):
 
     def _format_phase_finalization(self, state: AgentState) -> str:
         """Format POSTRUN phase completion message."""
-        artifacts = state.get("artifacts", [])
-        plots = []
-        analyses = []
-        for artifact in artifacts:
-            type_, path = decode_artifact(artifact)
-            if type_ == "plot":
-                plots.append(path)
-            elif path.endswith('.json'):
-                analyses.append(path)
-
-        parts = []
-        if plots:
-            parts.append(f"Generated {len(plots)} visualization(s)")
-        if analyses:
-            parts.append(f"Created {len(analyses)} analysis file(s)")
-
-        if parts:
-            return "Analysis complete! " + " and ".join(parts) + "."
-        else:
-            return "Analysis complete."
+        # Simplified - no artifacts will be generated with empty tool implementations
+        return "Analysis phase complete."
 
 
 class ArchiveNode(BaseNode):
@@ -869,26 +851,8 @@ class ArchiveNode(BaseNode):
 
     def _format_phase_finalization(self, state: AgentState) -> str:
         """Format ARCHIVE phase completion message."""
-        artifacts = state.get("artifacts", [])
-        reports = []
-        archives = []
-        for artifact in artifacts:
-            type_, path = decode_artifact(artifact)
-            if path.endswith(('.md', '.txt')):
-                reports.append(path)
-            elif path.endswith('.tar.gz'):
-                archives.append(path)
-
-        parts = []
-        if reports:
-            parts.append(f"Generated {len(reports)} report(s)")
-        if archives:
-            parts.append(f"Created archive bundle: {archives[0]}")
-
-        if parts:
-            return "Session archived successfully! " + " and ".join(parts) + "."
-        else:
-            return "Session archived."
+        # Simplified - no artifacts will be generated with empty tool implementations
+        return "Archive phase complete."
 
 
 

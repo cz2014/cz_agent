@@ -2,11 +2,11 @@
 Pydantic schemas for structured LLM outputs.
 """
 from typing import List, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr
 
 
 # Define supported QE engines as Literal type
-Engine = Literal["pw.x", "ph.x", "epw.x", "pp.x", "bands.x", "dos.x", "projwfc.x", "hp.x"]
+Engine = Literal["pw.scf", "pw.nscf", "pw.relax", "pw.vc-relax", "pw.bands", "pw.md"]
 
 
 class MetaInfo(BaseModel):
@@ -25,7 +25,7 @@ class Resources(BaseModel):
 class Task(BaseModel):
     """Individual calculation task within workflow topology."""
     id: str = Field(description="Unique task identifier (e.g. 'scf-mos2', 'rlx-1', 'bands-hse')")
-    engine: Engine = Field(description="QE executable to use for this task")
+    engine: Engine = Field(description="QE operation token in the form '<executable>.<calculation>' (e.g., pw.scf means use pw.x with calculation type 'scf)")
     depends_on: Optional[List[str]] = Field(
         default=None, 
         description="List of task IDs that must complete before this task can run"
@@ -66,7 +66,7 @@ class PPPath(BaseModel):
 class WorkflowPlan(BaseModel):
     """Structured workflow plan controlling the entire agent lifecycle."""
     meta: MetaInfo = Field(description="Workflow metadata and identification")
-    objectives: List[str] = Field(description="Crisp objectives that reflect the user's end goals; seperated by ';'")
+    objectives: List[str] = Field(description="Crisp end-goals. One objective per list item.")
     topology: Topology = Field(description="Tasks topology for user's end goals")
     materials: List[Materials] = Field(description="List of material and structure specifications")
     pp_paths: Optional[List[PPPath]] = Field(
@@ -74,7 +74,7 @@ class WorkflowPlan(BaseModel):
         description="List of pseudopotential directories with descriptions"
     )
     directives: str = Field(
-        description="Free-text instructions for calculations with minimal tokens (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
+        description="Compact free-text calculation guidance. Keep token-light (1–6 short lines). (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
     )
 
 
@@ -94,29 +94,37 @@ class PlanAnalysis(BaseModel):
 
 
 class TransitionAdvice(BaseModel):
-    """Phase transition recommendation."""
+    """Deterministic routing signal for the graph"""
     suggested_phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE", "STAY"] = Field(
-        description="Bounded choices map cleanly to gate options"
+        description="Phase to transition to now"
     )
     rationale: str = Field(
-        description="Brief explanation of transition recommendation"
+        description="<= 2 concise sentences grounded in observed results and the global objectives"
     )
 
 
 class PhaseSummary(BaseModel):
-    """Structured summary for inter-phase consistency."""
-    headline: str = Field(
-        description="1 short line summarizing this phase outcome (<= 120 chars)"
-    )
-    new_artifacts: List[str] = Field(
-        description="Path of files generated in this phase"
-    )
-    phase_status: str = Field(
-        description="1-2 sentences on progress vs objectives"
+    """Compact, deterministic handoff snapshot at a phase boundary.
+    Avoids duplicating artifact bookkeeping (owned by tools / runtime)."""
+    work_done: List[str] = Field(
+        description=(
+            "Free-form, concise lines (≤120 chars) describing what changed this phase. "
+            "Prefer including task_id or phase tag, action, status, and key refs. "
+            "One fact per line; 0–10 lines. Example: "
+            "'rlx: inputs emitted; status=ok; refs=pp_map,structure'"
+        )
     )
     upcoming_work: List[str] = Field(
-        description="Up to 5 concrete next actions; include prerequisites and up to 3 blockers or unknowns"
+        description=(
+            "Free-form next steps (≤140 chars) to support pause/resume and user-owned submissions. "
+            "May include deps, user actions, and success cues; order by execution; 0–7 lines. Example: "
+            "'USER: submit rlx; then wait for pwscf.xml; proceed to SCF emit'"
+        )
     )
     transition_advice: TransitionAdvice = Field(
-        description="Where to transition next with rationale"
+        description="Routing decision and rationale for the next phase"
+    )
+    notes: constr(max_length=300) = Field(
+        description=("Optional short remarks or uncertainties (e.g., 'kpath not chosen; need user input'). "
+                     "Leave empty if not needed.")
     )

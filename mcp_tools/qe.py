@@ -5,6 +5,8 @@ import os
 import re
 import yaml
 import numpy as np
+import qeschema  # For computational methods in collect_xml_outputs
+import xmltodict  # For XML to dict conversion
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Tuple
 from pydantic import BaseModel, Field
@@ -175,74 +177,6 @@ def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
         )
 
 
-
-class QEOutputParser:
-    """Parse Quantum ESPRESSO output files."""
-    
-    def parse_scf_output(self, output_content: str) -> Dict[str, Any]:
-        """Parse SCF calculation output."""
-        results = {
-            "converged": False,
-            "final_energy": None,
-            "iterations": 0,
-            "forces": [],
-            "stress": None,
-            "timing": {},
-            "errors": []
-        }
-        
-        lines = output_content.split('\n')
-        
-        for i, line in enumerate(lines):
-            # Check convergence
-            if "convergence has been achieved" in line:
-                results["converged"] = True
-            
-            # Extract final energy
-            if "!" in line and "total energy" in line.lower():
-                try:
-                    energy_match = re.search(r'!\s*total energy\s*=\s*([-+]?\d*\.?\d+)', line)
-                    if energy_match:
-                        results["final_energy"] = float(energy_match.group(1))
-                except ValueError:
-                    pass
-            
-            # Count SCF iterations
-            if "iteration #" in line:
-                results["iterations"] += 1
-            
-            # Extract forces
-            if "Forces acting on atoms" in line:
-                forces = []
-                j = i + 2  # Skip header
-                while j < len(lines) and lines[j].strip() and "atom" in lines[j]:
-                    force_match = re.findall(r'([-+]?\d*\.?\d+)', lines[j])
-                    if len(force_match) >= 6:  # atom number + 3 force components
-                        forces.append([float(force_match[3]), float(force_match[4]), float(force_match[5])])
-                    j += 1
-                results["forces"] = forces
-            
-            # Extract timing information
-            if "PWSCF" in line and "CPU" in line:
-                time_match = re.search(r'CPU\s+([\d.]+)s', line)
-                if time_match:
-                    results["timing"]["cpu_time"] = float(time_match.group(1))
-        
-        # Check for common errors
-        error_patterns = [
-            "convergence NOT achieved",
-            "too many bands are not converged",
-            "charge is wrong",
-            "negative rho"
-        ]
-        
-        for pattern in error_patterns:
-            if pattern.lower() in output_content.lower():
-                results["errors"].append(pattern)
-        
-        return results
-
-
 def make_input(
     task: str,
     structure: Structure,
@@ -406,61 +340,487 @@ def make_input(
         )
 
 
-def collect(workdir_or_files: Union[str, List[str]]) -> ResultEnvelope:
+def collect_xml_outputs() -> ResultEnvelope:
     """
-    Collect and parse QE output files.
-    
+    Collect QE XML outputs and store in workspace-local SQLite database.
+    Database location: workspace/.store/qe_outputs.db
+
     Args:
-        workdir_or_files: Directory path or list of output files
-    
+        None - automatically searches in AGENT_WORKSPACE
+
     Returns:
-        ResultEnvelope with parsed results
+        ResultEnvelope with collected results and artifacts
     """
-    try:
-        from .core import resolve_path
-        
-        parser = QEOutputParser()
-        results = {}
-        
-        if isinstance(workdir_or_files, str):
-            # Scan directory for output files
-            workdir = resolve_path(workdir_or_files)
-            output_files = list(workdir.glob("*.out"))
-        else:
-            output_files = [resolve_path(f) for f in workdir_or_files]
-        
-        for output_file in output_files:
-            if output_file.exists():
-                with open(output_file, 'r') as f:
-                    content = f.read()
-                
-                file_results = parser.parse_scf_output(content)
-                results[output_file.name] = file_results
-        
-        # Check if any results were collected
-        if not results:
-            return ResultEnvelope(
-                ok=False,
-                errors=["No output files found or parsed successfully"],
-                warnings=[f"Searched for *.out files in: {workdir_or_files}"],
-                provenance={"tool": "qe.collect", "version": "1.0"}
-            )
-        
+    from .core import resolve_path, ensure_dict
+    from .store import QEOutputStore
+    from pathlib import Path
+    from datetime import datetime
+    import sys
+    import os
+    # Import encode_artifact from agent module
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from agent.state import encode_artifact
+
+    # qeschema is required for this function
+    # (imports are at module level now)
+
+    # Initialize workspace-local store (uses AGENT_WORKSPACE automatically)
+    workspace_path = resolve_path(".")
+    store = QEOutputStore()
+
+    # Find all data-file-schema.xml files
+    xml_files = list(workspace_path.glob("**/*.save/data-file-schema.xml"))
+
+    if not xml_files:
         return ResultEnvelope(
             ok=True,
             data={
-                **results,
-                "summary": f"Collected {len(results)} output files"
+                "collected": [],
+                "total_stored": 0,
+                "database": str(store.db_path),
+                "artifacts": []
             },
-            provenance={"tool": "qe.collect", "version": "1.0"}
+            warnings=["No QE XML output files found"],
+            provenance={"tool": "qe.collect_xml_outputs", "version": "2.0"}
         )
-        
-    except Exception as e:
+
+    artifacts = []
+    stored_results = []
+    warnings = []
+
+    for xml_path in xml_files:
+        try:
+            # Read raw XML text
+            with open(xml_path, 'r', encoding='utf-8') as f:
+                raw_xml = f.read()
+
+            # Parse with qeschema (skip validation for compatibility with all QE versions)
+            pw_document = qeschema.PwDocument()
+            pw_document.read(str(xml_path), validation='skip')
+
+            # Extract task name from path structure
+            # Examples:
+            # workspace/scf/MoS2.save/data-file-schema.xml -> task_name = "scf"
+            # workspace/MoS2.save/data-file-schema.xml -> task_name = "main"
+            try:
+                relative = xml_path.relative_to(workspace_path)
+                parts = relative.parts
+                if len(parts) > 2:  # Has subdirectory
+                    task_name = parts[0]
+                else:  # Direct in workspace
+                    task_name = "main"
+            except:
+                task_name = "unknown"
+
+            # Extract computational results using PwDocument built-in methods
+            parsed_data = {}
+
+            # Get total energy (in Hartree units)
+            try:
+                parsed_data['total_energy'] = pw_document.get_total_energy()
+            except:
+                parsed_data['total_energy'] = None
+
+            # Get atomic positions and symbols
+            try:
+                symbols, positions = pw_document.get_atomic_positions()
+                parsed_data['atomic_symbols'] = symbols
+                parsed_data['atomic_positions'] = positions
+            except:
+                parsed_data['atomic_symbols'] = None
+                parsed_data['atomic_positions'] = None
+
+            # Get cell parameters (in Bohr units)
+            try:
+                parsed_data['cell_parameters'] = pw_document.get_cell_parameters()
+            except:
+                parsed_data['cell_parameters'] = None
+
+            # Get stress tensor
+            try:
+                stress = pw_document.get_stress()
+                parsed_data['stress'] = stress
+                # Calculate pressure from stress tensor (pressure = -trace(stress)/3) in kbar
+                if stress is not None:
+                    # Stress is a 3x3 matrix, calculate trace
+                    trace = stress[0][0] + stress[1][1] + stress[2][2]
+                    parsed_data['pressure'] = -trace / 3.0
+                else:
+                    parsed_data['pressure'] = None
+            except:
+                parsed_data['stress'] = None
+                parsed_data['pressure'] = None
+
+            # Get forces
+            try:
+                symbols_f, forces = pw_document.get_forces()
+                parsed_data['forces'] = forces
+                # Update symbols if not already set
+                if not parsed_data['atomic_symbols']:
+                    parsed_data['atomic_symbols'] = symbols_f
+            except:
+                parsed_data['forces'] = None
+
+            # Get k-points
+            try:
+                parsed_data['k_points'] = pw_document.get_k_points()
+            except:
+                parsed_data['k_points'] = None
+
+            # Get KS eigenvalues (in Hartree units)
+            try:
+                parsed_data['eigenvalues'] = pw_document.get_ks_eigenvalues()
+            except:
+                parsed_data['eigenvalues'] = None
+
+            # Extract convergence status and Fermi energy
+            # These properties don't have built-in methods in PwDocument
+            try:
+                parsed_dict = pw_document.to_dict(validation='skip')
+                output = parsed_dict.get('qes:espresso', {}).get('output', {})
+
+                # Get SCF convergence status
+                conv_info = output.get('convergence_info', {})
+                scf_conv = conv_info.get('scf_conv', {})
+                parsed_data['converged'] = scf_conv.get('convergence_achieved', False)
+
+                # Get Fermi energy (in eV)
+                band_structure = output.get('band_structure', {})
+                parsed_data['fermi_energy'] = band_structure.get('fermi_energy')
+
+                # Note: pressure can be calculated from stress tensor if needed (pressure = -trace(stress)/3)
+                # The stress tensor is already extracted via get_stress() method above
+            except Exception as e:
+                # Fallback if XML structure is different or parsing fails
+                parsed_data['converged'] = None  # Use None instead of False to indicate unknown
+                parsed_data['fermi_energy'] = None
+
+            # Store in SQLite
+            record_id = store.store_output(
+                task_name=task_name,
+                file_path=str(xml_path),
+                raw_xml=raw_xml,
+                parsed_data=parsed_data
+            )
+
+            # Add to results
+            artifacts.append(encode_artifact("qe_xml", str(xml_path)))
+            stored_results.append({
+                'task': task_name,
+                'converged': parsed_data['converged'],
+                'energy': parsed_data['total_energy'],
+                'stored_id': record_id
+            })
+
+        except Exception as e:
+            warnings.append(f"Failed to process {xml_path}: {str(e)}")
+            continue
+
+    return ResultEnvelope(
+        ok=True,
+        data={
+            "collected": stored_results,
+            "total_stored": len(stored_results),
+            "database": str(store.db_path),
+            "artifacts": artifacts,
+            "summary": f"Collected {len(stored_results)} QE outputs"
+        },
+        warnings=warnings,
+        provenance={"tool": "qe.collect_xml_outputs", "version": "2.0"}
+    )
+
+
+def extract_field_paths(obj, prefix=""):
+    """Extract all navigable field paths from nested dict/list structure.
+
+    Returns sorted unique paths with markers:
+    - '[]' for list elements that can be indexed
+    - '$' for XML text content
+    - '@name' for XML attributes
+    """
+    paths = []
+
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            current_path = f"{prefix}.{key}" if prefix else key
+
+            if isinstance(value, (list, tuple)) and value:
+                paths.append(f"{current_path}[]")
+                if isinstance(value[0], (dict, list)):
+                    paths.extend(extract_field_paths(value[0], f"{current_path}[]"))
+            elif isinstance(value, dict):
+                paths.extend(extract_field_paths(value, current_path))
+            else:
+                paths.append(current_path)
+
+    return paths
+
+
+def query_qe_outputs(
+    task_ids: Union[str, List[str]],
+    key: str,
+    show_fields: bool = False
+) -> ResultEnvelope:
+    """
+    Query stored QE outputs from workspace database with intelligent extraction.
+
+    This function implements a 2-tier extraction strategy:
+    1. Database lookup: Try to retrieve from SQLite columns (for predefined properties)
+    2. Path-based XML extraction: Extract from parsed XML using dot-notation paths (for custom properties)
+
+    When show_fields=True, returns all available field paths instead of extracting a specific key
+
+    Available predefined properties (stored in database):
+    PROPERTY_MAP = {
+        'total_energy': 'Total energy (hartree) - scalar float',
+        'atomic_positions': 'Atomic positions (crystal) - (symbols, positions) tuple, Nx3 array',
+        'atomic_symbols': 'Element symbols - list of N strings',
+        'cell_parameters': 'Cell vectors (bohr) - 3x3 array [a1, a2, a3]',
+        'stress': 'Stress tensor (kbar) - 3x3 symmetric matrix',
+        'forces': 'Forces on atoms (Ry/bohr) - (symbols, forces) tuple, Nx3 array',
+        'k_points': 'K-point coordinates (crystal) - Mx3 array',
+        'eigenvalues': 'KS eigenvalues (hartree) - MxN array (M k-points, N bands)',
+        'converged': 'SCF convergence status (boolean)',
+        'fermi_energy': 'Fermi level (eV) - scalar or None',
+        'pressure': 'Pressure from stress (kbar) - scalar'
+    }
+
+    Custom path examples (extracted from XML):
+    - 'qes:espresso.output.band_structure.nbnd': Number of bands
+    - 'qes:espresso.output.band_structure.nbnd_up': Spin-up bands (if magnetic)
+    - 'qes:espresso.output.basis_set.ecutwfc': Wavefunction cutoff (Ry)
+    - 'qes:espresso.output.magnetization.total': Total magnetization
+
+    Path navigation supports:
+    - Dot notation for nested dicts: 'output.parallel_info.nprocs'
+    - Numeric indices for arrays: 'eigenvalues.0.5' (6th eigenvalue of 1st k-point)
+    - Mixed paths: 'output.atomic_species.species.1.mass' (mass of 2nd species)
+
+    Args:
+        task_ids: Single task ID or list of task IDs to query
+        key: Property key (predefined) or dot-notation path (custom)
+        show_fields: If True, return list of all available field paths instead of extracting key
+
+    Examples:
+        # Predefined property query
+        query_qe_outputs("scf", "total_energy")
+        # Returns: {"scf": {"value": -152.34, "description": "Total energy (hartree) - scalar float", ...}}
+
+        # Custom path query for parallel info
+        query_qe_outputs("scf", "qes:espresso.output.parallel_info.nprocs")
+        # Returns: {"scf": {"value": 24, "description": "Custom property: ...", "source": "xml_path", ...}}
+
+        # Array indexing example
+        query_qe_outputs("bands", "qes:espresso.output.band_structure.ks_energies.k_point.0.vector")
+        # Returns k-point vector for first k-point
+
+        # Discover available fields
+        query_qe_outputs("scf", "any_key", show_fields=True)
+        # Returns: {"scf": {"field_paths": [...], "usage": "...", ...}}
+    """
+    from .store import QEOutputStore
+    import numpy as np
+
+    # Property mappings with descriptions (unit included in description)
+    PROPERTY_MAP = {
+        'total_energy': 'Total energy (hartree) - scalar float',
+        'atomic_positions': 'Atomic positions (crystal) - (symbols, positions) tuple, Nx3 array',
+        'atomic_symbols': 'Element symbols - list of N strings',
+        'cell_parameters': 'Cell vectors (bohr) - 3x3 array [a1, a2, a3]',
+        'stress': 'Stress tensor (kbar) - 3x3 symmetric matrix',
+        'forces': 'Forces on atoms (Ry/bohr) - (symbols, forces) tuple, Nx3 array',
+        'k_points': 'K-point coordinates (crystal) - Mx3 array',
+        'eigenvalues': 'KS eigenvalues (hartree) - MxN array (M k-points, N bands)',
+        'converged': 'SCF convergence status (boolean)',
+        'fermi_energy': 'Fermi level (eV) - scalar or None',
+        'pressure': 'Pressure from stress (kbar) - scalar'
+    }
+
+    def navigate_dict_path(data: Dict, path: str) -> Any:
+        """Navigate dict using dot notation path.
+
+        Examples:
+            'parallel_info.nprocs' → data['parallel_info']['nprocs']
+            'bands.0.eigenvalues' → data['bands'][0]['eigenvalues']
+            'qes:espresso.output.timing_info.total.wall' → nested dict navigation
+
+        Args:
+            data: Dictionary to navigate
+            path: Dot-separated path with optional array indices
+
+        Returns:
+            Value at path or None if not found
+        """
+        try:
+            parts = path.split('.')
+            current = data
+
+            for part in parts:
+                if part.isdigit():
+                    # Array index
+                    current = current[int(part)]
+                else:
+                    # Dict key
+                    current = current[part]
+
+            return current
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    def extract_property(row_data, prop_key, property_info):
+        """Extract property from database or XML using path-based access."""
+        # Tier 1: Database column lookup (for predefined properties)
+        value = row_data.get(prop_key)  # Use prop_key directly
+        if value is not None:
+            result = {
+                'value': value,
+                'description': property_info if isinstance(property_info, str) else f'Property: {prop_key}'
+            }
+            # Add shape info for arrays
+            if isinstance(value, (list, np.ndarray)):
+                try:
+                    shape = np.array(value).shape
+                    result['shape'] = list(shape)
+                except:
+                    pass
+            return result
+
+        # Tier 2: Path-based extraction from parsed XML (for custom paths)
+        # Always have raw_xml from collect_xml_outputs, let it fail naturally if not
+        try:
+            # Parse XML to dict using xmltodict (no validation issues)
+            parsed_dict = xmltodict.parse(row_data['raw_xml'])
+
+            # Navigate using dot-notation path
+            value = navigate_dict_path(parsed_dict, prop_key)
+
+            if value is not None:
+                result = {
+                    'value': value,
+                    'description': f'Custom property: {prop_key}',
+                    'source': 'xml_path'
+                }
+
+                # Add shape info for arrays
+                if isinstance(value, (list, np.ndarray)):
+                    try:
+                        shape = np.array(value).shape
+                        result['shape'] = list(shape)
+                    except:
+                        pass
+
+                return result
+        except Exception:
+            # XML parsing or path navigation failed
+            pass
+
+        # Extraction failed
+        return None
+
+    # Initialize store
+    store = QEOutputStore()
+
+    # Ensure task_ids is a list
+    if isinstance(task_ids, str):
+        task_ids = [task_ids]
+
+    # Handle field discovery request (only for first task)
+    if show_fields:
+        first_task = task_ids[0]
+        latest = store.get_latest(first_task)
+
+        if not latest:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Task '{first_task}' not found in database"],
+                warnings=["Check task name or run collect_xml_outputs first"],
+                data={'task_id': first_task},
+                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+            )
+
+        # Parse XML using xmltodict
+        parsed_dict = xmltodict.parse(latest.get('raw_xml'))
+        field_paths = sorted(set(extract_field_paths(parsed_dict)))
+
+        # Return immediately with field paths
         return ResultEnvelope(
-            ok=False,
-            errors=[f"Failed to collect QE outputs: {str(e)}"],
-            provenance={"tool": "qe.collect", "version": "1.0"}
+            ok=True,
+            data={
+                'task_id': first_task,
+                'field_paths': field_paths,
+                'total_fields': len(field_paths),
+                'usage': (
+                    "Field paths for QE XML navigation: use dot notation to traverse nested structure. "
+                    "Markers: '[]'=list (use index), '#text'=XML text content, '@name'=XML attribute. "
+                    "Example: 'output.atoms[].position' → data['output']['atoms'][0]['position']"
+                ),
+                'timestamp': latest.get('timestamp')
+            },
+            provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
         )
+
+    # Process normal property extraction queries
+    results = {}
+    tasks_found = 0
+
+    for task_id in task_ids:
+        # Get latest entry for task
+        latest = store.get_latest(task_id)
+
+        if not latest:
+                # Task not found in database
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Task '{task_id}' not found in database"],
+                warnings=["Check task name or run collect_xml_outputs first"],
+                data={
+                    'task_id': task_id,
+                    'available_tasks': store.get_task_list() if hasattr(store, 'get_task_list') else []
+                },
+                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+            )
+
+        tasks_found += 1
+
+        # Get property description (simple string now)
+        property_info = PROPERTY_MAP.get(key, f'Custom property: {key}')
+
+        # Extract the property using 2-tier strategy
+        extracted = extract_property(latest, key, property_info)
+
+        if extracted:
+            extracted['timestamp'] = latest.get('timestamp')
+            results[task_id] = extracted
+        else:
+            # Extraction failed from both database and XML path - return immediately
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Unable to extract '{key}' from task '{task_id}'"],
+                warnings=[
+                    "The requested field could not be found in database or XML.",
+                    "Use show_fields=True to see all available field paths."
+                ],
+                data={
+                    'task_id': task_id,
+                    'requested_key': key,
+                    'suggestion': f"query_qe_outputs('{task_id}', key='any', show_fields=True)"
+                },
+                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+            )
+
+    # Only reached when show_fields=False (show_fields returns early)
+    return ResultEnvelope(
+        ok=True,
+        data={
+            'results': results,
+            'query': {
+                'key': key,
+                'tasks_found': tasks_found
+            },
+            'summary': f"Retrieved '{key}' for {tasks_found} task(s)"
+        },
+        provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+    )
 
 
 def search_materials_project(

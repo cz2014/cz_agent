@@ -49,6 +49,7 @@ cache/
 
 # Test workspace
 temp_workspace*
+temp_
 
 # Calculation outputs
 OUTCAR
