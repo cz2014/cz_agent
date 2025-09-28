@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 from pydantic import BaseModel, Field
 
 from .core import ResultEnvelope
+from agent.llm_factory import resolve_config_path
 
 
 class Atom(BaseModel):
@@ -224,10 +225,10 @@ def make_input(
             )
         
         # Load config to get default template path
-        config_path = Path("profiles/llm_config.yaml")
+        config_path = Path(resolve_config_path("llm_config.yaml"))
         if not config_path.exists():
             raise FileNotFoundError(f"Configuration file {config_path} does not exist")
-        
+
         with open(config_path) as f:
             config = yaml.safe_load(f)
         default_inputs = config.get("default_qe_inputs", {})

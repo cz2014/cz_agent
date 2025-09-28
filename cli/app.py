@@ -235,12 +235,19 @@ class CLIApp:
 @click.option("--session-id", "-s", default=None, help="Session ID")
 @click.option("--db-path", "-d", default="./agent_state.db",
               help="Database path for checkpoints (use 'in_memory' for RAM-only)")
+@click.option("--config-dir", "-c", default=None, help="Configuration directory")
 def main(
     workspace: str = "./workspace",
     session_id: Optional[str] = None,
-    db_path: str = "./agent_state.db"
+    db_path: str = "./agent_state.db",
+    config_dir: Optional[str] = None
 ) -> None:
     """cz_agent: Single-agent CLI for Quantum ESPRESSO calculations."""
+
+    # Set config directory environment variable if provided
+    if config_dir:
+        import os
+        os.environ['CZ_AGENT_CONFIG_DIR'] = config_dir
 
     # Direct instantiation - no context
     app = CLIApp(workspace, session_id, db_path)

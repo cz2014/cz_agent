@@ -368,9 +368,37 @@ class BaseNode:
             return 'ok=True' in content
         return False
     
-    def _format_tool_calls_for_display(self, tool_calls, existing_artifacts=None):
-        """Format tool calls for user display - shared by phases that propose tools."""
+    def _format_tool_calls_for_display(self, tool_calls, existing_artifacts=None, llm_content=None):
+        """Format tool calls for user display - shared by phases that propose tools.
+
+        Args:
+            tool_calls: List of tool calls from LLM response
+            existing_artifacts: List of already generated artifacts
+            llm_content: Optional text content from LLM response to prepend
+        """
         lines = []
+
+        # Add LLM content first if present
+        if llm_content:
+            # Check if it contains a phase summary
+            if "Phase Summary:" in llm_content and "{" in llm_content:
+                # Extract and parse the JSON part
+                json_str = llm_content[llm_content.find("{"):llm_content.rfind("}")+1]
+                summary = json.loads(json_str)
+
+                # Format only work_done and upcoming_work
+                if summary.get("work_done"):
+                    lines.append("**Work Done:**")
+                    lines.extend(f"  - {item}" for item in summary["work_done"])
+                    lines.append("")
+
+                if summary.get("upcoming_work"):
+                    lines.append("**Upcoming Work:**")
+                    lines.extend(f"  - {item}" for item in summary["upcoming_work"])
+                    lines.append("")
+            else:
+                # Regular content
+                lines.append(f"{llm_content}\n")
 
         if existing_artifacts:
             lines.append(f"DONE: Already generated: {len(existing_artifacts)} file(s)\n")
@@ -446,8 +474,12 @@ class BaseNode:
 
         if self._has_calls(response):
             # Propose tools for approval
+            # Extract LLM content if present
+            llm_content = response.content if hasattr(response, 'content') else None
             ui_response = self._format_tool_calls_for_display(
-                response.tool_calls, state.get("artifacts", [])
+                response.tool_calls,
+                state.get("artifacts", []),
+                llm_content
             )
             return {
                 "phase_step": "await_approval",
@@ -474,8 +506,12 @@ class BaseNode:
 
         if has_more_calls:
             # Branches 1 & 3: More tools to execute (either next batch or fixes)
+            # Extract LLM content if present
+            llm_content = final_response.content if hasattr(final_response, 'content') else None
             ui_response = self._format_tool_calls_for_display(
-                final_response.tool_calls, artifacts_to_add
+                final_response.tool_calls,
+                artifacts_to_add,
+                llm_content
             )
 
             # Prepend failure notice if tools failed
@@ -493,8 +529,12 @@ class BaseNode:
 
         elif all_succeeded:
             # Branch 2: Success with no more tools - finalize
+            # Extract LLM content for success message
+            llm_content = final_response.content if hasattr(final_response, 'content') else None
+
             return {
                 "phase_step": "finalize",
+                "ui_response": llm_content,
                 "artifacts": artifacts_to_add,
                 "local_messages": messages_to_add
             }

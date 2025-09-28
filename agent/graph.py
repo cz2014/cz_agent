@@ -16,7 +16,7 @@ from .nodes import (
     PostrunNode, ArchiveNode,
     GateNode  # Single universal gate class
 )
-from .llm_factory import get_llm, load_config
+from .llm_factory import get_llm, load_config, resolve_config_path
 
 
 class SessionFileCallbackHandler(BaseCallbackHandler):
@@ -164,8 +164,8 @@ class AgentGraph:
             llm: Optional pre-built LLM for testing (dependency injection)
         """
         self.llm_provider = llm_provider
-        self.config_path = config_path or "profiles/llm_config.yaml"
-        
+        self.config_path = config_path or resolve_config_path("llm_config.yaml")
+
         # Load config once and cache it
         self.config = load_config(self.config_path)
         

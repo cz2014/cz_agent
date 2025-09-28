@@ -1,0 +1,44 @@
+&CONTROL
+  calculation = 'scf',
+  etot_conv_thr = 1d-06,
+  forc_conv_thr = 1d-05,
+  outdir = './',
+  prefix = 'MoSTe',
+  pseudo_dir = './',
+  verbosity = 'low',
+/
+&SYSTEM
+  degauss = 0.01,
+  ecutwfc = 90.0,
+  ibrav = 0,
+  lspinorb = .TRUE.,
+  nat = 6,
+  noncolin = .TRUE.,
+  ntyp = 3,
+  occupations = 'smearing',
+  smearing = 'Gaussian',
+/
+&ELECTRONS
+  conv_thr = 1d-08,
+  diagonalization = 'david',
+  electron_maxstep = 300,
+  mixing_beta = 0.7,
+/
+&IONS
+/
+&CELL
+  cell_dofree = '2Dxy',
+/
+ATOMIC_SPECIES
+  Mo1  95.9400 Mo_ONCV_PBE-1.2.upf
+  S2  32.0650 S_ONCV_PBE-1.2.upf
+ATOMIC_POSITIONS crystal
+  Mo1 0.000000 0.000000 0.500000
+  S2 0.333333 0.666667 0.578000
+  S2 0.333333 0.666667 0.422000
+K_POINTS automatic
+  18 18 1 0 0 0
+CELL_PARAMETERS angstrom
+  3.180000 0.000000 0.000000
+  -1.590000 2.753961 0.000000
+  0.000000 0.000000 20.000000

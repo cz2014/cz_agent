@@ -5,6 +5,7 @@ import os
 from typing import Dict, List, Optional, Any, Union
 
 from .core import ResultEnvelope
+from agent.llm_factory import resolve_config_path
 
 
 def emit_single(
@@ -28,7 +29,7 @@ def emit_single(
         import yaml
         from pathlib import Path
         
-        profile_path = Path("profiles/default.yaml")
+        profile_path = Path(resolve_config_path("default.yaml"))
         if not profile_path.exists():
             return ResultEnvelope(
                 ok=False,

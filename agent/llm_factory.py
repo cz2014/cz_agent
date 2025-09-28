@@ -22,22 +22,64 @@ from langchain_openai import ChatOpenAI
 logger = logging.getLogger(__name__)
 
 
+def resolve_config_path(filename="llm_config.yaml", explicit_dir=None):
+    """Find config file using search hierarchy.
+
+    Args:
+        filename: Config file name (e.g., "llm_config.yaml", "default.yaml")
+        explicit_dir: Explicit directory to search first
+
+    Returns:
+        Path to config file as string
+    """
+    search_dirs = []
+
+    # 1. Explicit directory
+    if explicit_dir:
+        search_dirs.append(Path(explicit_dir))
+
+    # 2. Environment variable
+    if env_dir := os.environ.get('CZ_AGENT_CONFIG_DIR'):
+        search_dirs.append(Path(env_dir))
+
+    # 3. Current working directory
+    search_dirs.append(Path.cwd() / 'profiles')
+
+    # 4. Package root (for development and fallback)
+    package_root = Path(__file__).parent.parent
+    search_dirs.append(package_root / 'profiles')
+
+    for dir_path in search_dirs:
+        config_file = dir_path / filename
+        if config_file.exists():
+            logger.debug(f"Found config file at: {config_file}")
+            return str(config_file)
+
+    # Return package default path (even if doesn't exist, for better error messages)
+    default_path = package_root / 'profiles' / filename
+    logger.debug(f"Config file not found in search paths, using default: {default_path}")
+    return str(default_path)
+
+
 @lru_cache(maxsize=1)
 def load_config(config_path: str = "profiles/llm_config.yaml") -> Dict[str, Any]:
     """Load and cache configuration from YAML file.
-    
+
     Args:
         config_path: Path to the YAML configuration file
-        
+
     Returns:
         Configuration dictionary, empty dict if loading fails
     """
     try:
-        config_file = Path(config_path)
+        # Resolve the config path using our search hierarchy
+        resolved_path = resolve_config_path(Path(config_path).name)
+        config_file = Path(resolved_path)
+
         if not config_file.exists():
-            logger.warning(f"Config file not found: {config_path}")
+            logger.warning(f"Config file not found: {resolved_path}")
             return {}
-            
+
         with open(config_file, 'r') as f:
             config = yaml.safe_load(f)
             return config or {}
