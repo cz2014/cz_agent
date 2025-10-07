@@ -101,13 +101,15 @@ def fs_taskspace(task_id: str) -> ResultEnvelope:
     Creates a subdirectory for organizing task-specific files.
     Always creates subdirectory under AGENT_WORKSPACE.
     If exactly one supported task, do NOT call this function!
-    
+
     Args:
         task_id: Required subdirectory name for task organization
-    
+
     Returns:
         ResultEnvelope with created directory path
     """
+    _envelope_base = {"provenance": {"tool": "fs_taskspace", "version": "1.0"}}
+
     try:
         # Get workspace from environment
         workspace = os.environ.get('AGENT_WORKSPACE')
@@ -117,7 +119,7 @@ def fs_taskspace(task_id: str) -> ResultEnvelope:
             # Create target path
             workspace_path = Path(workspace).resolve()
             target_path = workspace_path / task_id
-            
+
             # Validate path is within workspace
             valid, error = validate_workspace_path(str(target_path), "task directory")
             if not valid:
@@ -125,23 +127,19 @@ def fs_taskspace(task_id: str) -> ResultEnvelope:
             else:
                 # Create target directory
                 target_path.mkdir(parents=True, exist_ok=True)
-                
+
                 return ResultEnvelope(
                     ok=True,
                     data={
                         "path": str(target_path),
                         "summary": f"Created taskspace '{task_id}'"
                     },
-                    provenance={"tool": "fs_taskspace", "version": "1.0"}
+                    **_envelope_base
                 )
-        
+
         # Single error return for all validation failures
-        return ResultEnvelope(
-            ok=False,
-            errors=[error_msg],
-            provenance={"tool": "fs_taskspace", "version": "1.0"}
-        )
-        
+        return ResultEnvelope(ok=False, errors=[error_msg], **_envelope_base)
+
     except Exception as e:
         error_msg = f"Failed to setup taskspace: {str(e)}"
         return ResultEnvelope(

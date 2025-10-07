@@ -302,16 +302,9 @@ class BaseNode:
 
         # Add plan for ALL phases that need it
         if state.get("plan"):
-            if self.phase_name == "plan":
-                # For PLAN: show current plan if refining
-                conversation.append(SystemMessage(
-                    content=f"Existing plan: {json.dumps(state['plan'])}"
-                ))
-            elif self.phase_name in ["prepare", "postrun", "archive"]:
-                # For execution phases: provide the plan
-                conversation.append(HumanMessage(
-                    content=f"Execute plan: {json.dumps(state['plan'])}"
-                ))
+            conversation.append(HumanMessage(
+                content=f"We have a plan: {json.dumps(state['plan'])}"
+            ))
 
         # Add phase-specific context
         if self.phase_name == "plan":
@@ -321,10 +314,34 @@ class BaseNode:
                 conversation.append(SystemMessage(
                     content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
                 ))
+        elif self.phase_name == "prepare":
+            # For PREPARE: provide full plugin documentation
+            plugins_yaml = self.config.get("plugins_yaml", "")
+            conversation.append(SystemMessage(
+                content=f"Python execution plugins and validators reference:\n\n{plugins_yaml}"
+            ))
+            # Add database availability context
+            from mcp_tools.store import QEOutputStore
+            store = QEOutputStore()
+            db_context = store.list_available_calculations()
+            conversation.append(SystemMessage(
+                content=f"Database context:\n{db_context}"
+            ))
         elif self.phase_name == "postrun":
-            # For POSTRUN: provide workspace context
+            # For POSTRUN: provide full plugin documentation AND workspace context
+            plugins_yaml = self.config.get("plugins_yaml", "")
+            conversation.append(SystemMessage(
+                content=f"Python execution plugins and validators reference:\n\n{plugins_yaml}"
+            ))
             conversation.append(SystemMessage(
                 content=f"Workspace location: {state.get('workspace', 'unknown')}"
+            ))
+            # Add database availability context
+            from mcp_tools.store import QEOutputStore
+            store = QEOutputStore()
+            db_context = store.list_available_calculations()
+            conversation.append(SystemMessage(
+                content=f"Database context:\n{db_context}"
             ))
         elif self.phase_name == "archive":
             # For ARCHIVE: provide session summary

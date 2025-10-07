@@ -54,13 +54,11 @@ class TestCoreWorkflow:
                 Atom(element="S", position=[0.333333, 0.666667, 0.578]),
                 Atom(element="S", position=[0.333333, 0.666667, 0.422])
             ],
-            ibrav=0,
             cell_parameters=[
                 3.18, 0.0, 0.0,
                 -1.59, 2.753961, 0.0,
                 0.0, 0.0, 20.0
-            ],
-            formula="MoS2"
+            ]
         )
         
         return {

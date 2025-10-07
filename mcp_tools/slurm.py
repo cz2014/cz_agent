@@ -15,55 +15,45 @@ def emit_single(
 ) -> ResultEnvelope:
     """
     Emit a single SLURM batch script that runs all QE calculations sequentially.
-    
+
     Args:
         commands: List of commands or single command string to execute (include mpi launcher if applicable)
         resources: Task-specific resource requirements (dict or Resources model)
         save_path: Path where to save the SLURM script (default: 'submit.sh')
-    
+
     Returns:
         ResultEnvelope with script information
     """
+    _envelope_base = {"provenance": {"tool": "slurm.emit_single", "version": "1.0"}}
+
     try:
         # Load default profile (using same pattern as qe.py)
         import yaml
         from pathlib import Path
-        
+
         profile_path = Path(resolve_config_path("default.yaml"))
         if not profile_path.exists():
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Profile file {profile_path} does not exist"],
-                provenance={"tool": "slurm.emit_single", "version": "1.0"}
-            )
-            
+            return ResultEnvelope(ok=False, errors=[f"Profile file {profile_path} does not exist"], **_envelope_base)
+
         with open(profile_path, 'r') as f:
             profile = yaml.safe_load(f)
-        
+
         # Add workspace validation for save_path
         from .core import resolve_path, validate_workspace_path, ensure_dict
-        
+
         # Resolve the save_path first
         resolved_save_path = resolve_path(save_path)
-        
+
         # Then validate the resolved path
         valid, error = validate_workspace_path(str(resolved_save_path), "save_path")
         if not valid:
-            return ResultEnvelope(
-                ok=False,
-                errors=[error or "Save path validation failed"],
-                provenance={"tool": "slurm.emit_single", "version": "1.0"}
-            )
-        
+            return ResultEnvelope(ok=False, errors=[error or "Save path validation failed"], **_envelope_base)
+
         # Convert resources if it's a string representation
         try:
             resources = ensure_dict(resources, "resources") if resources else None
         except ValueError as e:
-            return ResultEnvelope(
-                ok=False,
-                errors=[str(e)],
-                provenance={"tool": "slurm.emit_single", "version": "1.0"}
-            )
+            return ResultEnvelope(ok=False, errors=[str(e)], **_envelope_base)
         
         # Convert single command to list
         if isinstance(commands, str):
@@ -212,12 +202,8 @@ def emit_single(
                 "file_type": "slurm_script",
                 "summary": f"Wrote SLURM script {script_path.name}"
             },
-            provenance={"tool": "slurm.emit_single", "version": "1.0"}
+            **_envelope_base
         )
-        
+
     except Exception as e:
-        return ResultEnvelope(
-            ok=False,
-            errors=[f"Failed to generate SLURM script: {str(e)}"],
-            provenance={"tool": "slurm.emit_single", "version": "1.0"}
-        )
+        return ResultEnvelope(ok=False, errors=[f"Failed to generate SLURM script: {str(e)}"], **_envelope_base)

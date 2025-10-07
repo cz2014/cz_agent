@@ -1,21 +1,34 @@
 {
   "meta": {
-    "id": "MoS2-scf-001",
+    "id": "MoS2-S-vacancy",
     "version": 1
   },
   "objectives": [
-    "Perform a self-consistent field (SCF) calculation for MoS2."
+    "Determine the relaxed atomic structure of a MoS2 3x3x1 supercell with a sulfur vacancy.",
+    "Calculate the electronic properties (e.g., total energy, charge density) of the relaxed system with a sulfur vacancy."
   ],
   "topology": {
     "tasks": [
       {
-        "id": "scf-mos2",
+        "id": "relax-vacancy",
+        "engine": "pw.relax",
+        "depends_on": [],
+        "resources": {
+          "nodes": 2,
+          "ntasks_per_node": 32,
+          "time": "02:00:00"
+        }
+      },
+      {
+        "id": "scf-vacancy",
         "engine": "pw.scf",
-        "depends_on": null,
+        "depends_on": [
+          "relax-vacancy"
+        ],
         "resources": {
           "nodes": 1,
-          "ntasks_per_node": 16,
-          "time": "00:30:00"
+          "ntasks_per_node": 32,
+          "time": "01:00:00"
         }
       }
     ]
@@ -31,10 +44,10 @@
   "pp_paths": [
     {
       "path": "./",
-      "description": "local"
+      "description": "local pseudopotentials"
     }
   ],
-  "directives": "Default PBE functional.",
+  "directives": "Create 3x3x1 MoS2 supercell. Introduce one S vacancy. Use local PPs.",
   "workspace": "/Users/cz/Work/cz_agent/temp_cli",
-  "timestamp": "2025-09-26T13:02:43.376982"
+  "timestamp": "2025-10-03T23:19:07.950689"
 }

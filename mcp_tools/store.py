@@ -130,6 +130,59 @@ class QEOutputStore:
 
             return row['raw_xml'] if row else None
 
+    def fetch_field(self, calc_id: str, field: str) -> Any:
+        """Fetch single field value from latest calculation.
+
+        Args:
+            calc_id: Task/calculation identifier
+            field: Field name (e.g., 'eigenvalues', 'cell_parameters')
+
+        Returns:
+            Field value (scalar, list, or array)
+
+        Raises:
+            ValueError: If calc_id not found or field is None
+        """
+        row = self.get_latest(calc_id)
+        if not row:
+            raise ValueError(f"No data found for calc_id='{calc_id}'")
+
+        value = row.get(field)
+        if value is None:
+            raise ValueError(
+                f"Field '{field}' is None for calc_id='{calc_id}'. "
+                f"This field may not be available for this calculation type."
+            )
+
+        return value
+
+    def list_available_calculations(self) -> str:
+        """List all available calculation records in the database.
+
+        Returns:
+            Formatted string listing available calc_ids for data_keys usage.
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute('''
+                SELECT DISTINCT task_name
+                FROM qe_outputs
+                ORDER BY task_name
+            ''').fetchall()
+
+        if not rows:
+            return (
+                "Available calculation records in database: None\n\n"
+                "The database is empty. If you need data, pass it directly in your code instead of using data_keys."
+            )
+
+        calc_ids = [row['task_name'] for row in rows]
+        lines = ["Available calculation records in database (use these calc_ids for data_keys):"]
+        lines.extend(f"- {calc_id}" for calc_id in calc_ids)
+        lines.append(f"\nTotal: {len(calc_ids)} calculation record(s)\n")
+        lines.append("If your needed data is NOT listed above, pass it directly in your code instead of using data_keys.")
+
+        return "\n".join(lines)
+
     def _row_to_dict(self, row) -> Dict:
         """Convert SQLite row to dict, parsing JSON fields."""
         result = dict(row)

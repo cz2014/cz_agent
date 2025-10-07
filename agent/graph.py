@@ -168,7 +168,14 @@ class AgentGraph:
 
         # Load config once and cache it
         self.config = load_config(self.config_path)
-        
+
+        # Load plugin definitions once for PREPARE and POSTRUN phases
+        try:
+            with open(resolve_config_path("plugins.yaml"), 'r') as f:
+                self.config['plugins_yaml'] = f.read()
+        except (FileNotFoundError, IOError):
+            self.config['plugins_yaml'] = ""
+
         # Use injected LLM (for testing) or create via factory
         self.llm = llm or get_llm(llm_provider, self.config_path)
         

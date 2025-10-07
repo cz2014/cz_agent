@@ -72,12 +72,12 @@ project-root/
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
-├── mcp_tools/       # Core, QE, viz, SLURM tools (wrapped by @tool decorator)
+├── mcp_tools/       # Core, QE, SLURM, python_exec tools (wrapped by @tool decorator)
 │   ├── core.py      # fs_taskspace, ResultEnvelope, path validation
 │   ├── qe.py        # make_input, collect_xml_outputs, query_qe_outputs, read_structure, scan_pseudopotentials, search_materials_project
 │   ├── slurm.py     # emit_single
 │   ├── store.py     # QEOutputStore for parsed QE results
-│   └── viz.py       # plot with StyleManager
+│   └── python_exec.py  # python_exec_structure, python_exec_plot, plugin/validator systems
 ├── user_tools/      # User-extensible functions
 └── profiles/        # HPC profile configurations
     ├── default.yaml # HPC settings
@@ -104,13 +104,94 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
 ### SLURM Tools (mcp_tools/slurm.py)
 - **emit_single(commands, resources, save_path)**: Generate batch script for sequential task execution
 
-### Visualization Tools (mcp_tools/viz.py)
-- **plot(series, config, save_path)**: Create publication-quality plots with StyleManager
+### Python Execution Tools (mcp_tools/python_exec.py)
+- **python_exec_structure(code, work_dir, data_keys)**: Execute code to generate/manipulate structures (PREPARE phase)
+  - Automatic validation: minimum distance >= 0.85 Angstrom
+  - Required output: `structure` variable with `{'atoms': [...], 'cell_parameters': [9 floats]}`
+  - Available plugin: `plugin_supercell_make(structure, reps)`
+  - **data_keys**: Optional binding map to fetch database values by reference (see schema below)
+
+- **python_exec_plot(code, work_dir, data_keys)**: Execute code for custom plots/analysis (POSTRUN phase)
+  - No automatic validation
+  - Convention: Save plots with `plt.savefig()` to create artifacts
+  - **data_keys**: Optional binding map to fetch QE outputs from database
+
+#### Data Keys Schema
+Pass keys instead of full data to avoid token bloat:
+- **SingleRef**: `["calc_id", "field"]`
+- **List wrapper**: `{"list": [SingleRef, ...]}`
+- **Dict wrapper**: `{"dict": {"key": SingleRef, ...}}`
+
+Examples:
+- Single value: `data_keys={"cell": ["scf", "cell_parameters"]}`
+- Multiple values: `data_keys={"eigs": ["bands", "eigenvalues"], "kpts": ["bands", "k_points"]}`
+- List: `data_keys={"cells": {"list": [["scf", "cell_parameters"], ["nscf", "cell_parameters"]]}}`
+- Tuple: `data_keys={"pair": {"tuple": [["init", "cell_parameters"], ["final", "cell_parameters"]]}}`
+- Dict: `data_keys={"by_stage": {"dict": {"init": ["scf", "cell_parameters"], "final": ["nscf", "cell_parameters"]}}}`
+
+Available fields: `eigenvalues`, `k_points`, `fermi_energy`, `forces`, `stress`, `cell_parameters`, `atomic_positions`, `atomic_symbols`, `total_energy`, `converged`, `pressure`
+
+#### Python Execution Tool Docstring Pattern
+
+All python execution tools (`python_exec_structure`, `python_exec_plot`) follow a standardized docstring pattern with mandatory sections:
+
+**1. First Line Description**
+- Brief one-line summary of what the function does
+- Example: "Execute Python code to generate/manipulate atomic structures."
+
+**2. EXECUTION MODEL**
+- Explains HOW the function works
+- What happens during execution (sandboxing, pre-imported libs, plugins, validation)
+- What each subsequent section means for the user
+- Required for all execution tools
+
+**3. REQUIRED OUTPUT CONTRACT**
+- Variables that MUST be defined by user's code
+- Format specification for each variable
+- **If none required, explicitly state**: `REQUIRED OUTPUT CONTRACT: None`
+
+**4. AUTOMATIC VALIDATION**
+- Validators that run automatically after code execution
+- Validation rules and thresholds (e.g., min distance >= 0.85 Angstrom)
+- **If none, explicitly state**: `AUTOMATIC VALIDATION: None`
+
+**5. AVAILABLE PLUGINS**
+- Plugin functions available in execution namespace
+- Function signatures and descriptions
+- **If none, explicitly state**: `AVAILABLE PLUGINS: None`
+
+**6. DATA FETCHING (optional)**
+- Explanation of data_keys parameter
+- Always includes: Schema, Examples, Available fields
+- This section is ALWAYS present (parameter is optional, documentation is not)
+
+**7. Args**
+- Function parameters with descriptions
+- Brief explanation of each parameter
+
+**8. Returns**
+- ResultEnvelope structure
+- What's included in data dict (stdout, stderr, artifacts, extracted)
+
+**Why this pattern?**
+- **Clarity**: Users know exactly what to expect from each tool
+- **Contracts**: REQUIRED OUTPUT enforces variable naming consistency
+- **Safety**: AUTOMATIC VALIDATION prevents invalid outputs from propagating
+- **Discoverability**: AVAILABLE PLUGINS shows what helper functions are accessible
+- **Efficiency**: DATA FETCHING explains lazy loading mechanism to avoid token bloat
+- **Consistency**: All execution tools follow identical documentation structure
+
+**Section Meanings:**
+- **EXECUTION MODEL**: What happens when code runs, what's in the environment, what's enforced
+- **REQUIRED OUTPUT CONTRACT**: Variable naming contract that execution framework enforces (or None)
+- **AUTOMATIC VALIDATION**: Safety/correctness checks that run without user request (or None)
+- **AVAILABLE PLUGINS**: Helper functions injected into execution namespace (or None)
+- **DATA FETCHING**: How to efficiently access database without passing large payloads (always present)
 
 ### Phase-Specific Tool Access
 - **PLAN**: No tools (structured LLM output only)
-- **PREPARE**: read_structure, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace
-- **POSTRUN**: collect_xml_outputs, query_qe_outputs, plot
+- **PREPARE**: read_structure, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_structure
+- **POSTRUN**: collect_xml_outputs, query_qe_outputs, python_exec_plot
 - **ARCHIVE**: fs_taskspace
 
 ## Database Storage Infrastructure
@@ -185,3 +266,52 @@ Artifacts use string encoding (`"type|path"`) to survive LangGraph checkpoint/re
 - **Decoding**: `decode_artifact(artifact)` → `(type, path)` tuple
 - **Benefits**: Hashable, serialization-proof, works with `add_unique` reducer
 - **Valid types**: `qe_input`, `slurm_script`, `plot`, `plan`, `file`
+- **Python execution artifacts**: Automatically collected from work_dir:
+  - Plot files: `*.png, *.jpg, *.pdf` → type `plot`
+  - Structure files: `*.cif, *.xyz, *.POSCAR` → type `file`
+  - Data files: `*.json, *.csv` → type `file`
+
+## Python Execution Plugin System
+
+The python_exec module provides extensible plugin and validator systems for LLM-generated code execution.
+
+### Adding New Plugins
+
+Plugins are functions available in the execution context (e.g., `plugin_supercell_make`).
+
+**Steps**:
+1. Add function in `mcp_tools/python_exec.py` with `@register_plugin('plugin_name')` decorator
+2. Use signature: `plugin_name(args) -> result`
+3. For structure plugins: use dict format `{'atoms': [...], 'cell_parameters': [...]}`
+4. Document in `profiles/plugins.yaml` for LLM reference
+
+**Example**:
+```python
+@register_plugin('plugin_structure_perturb')
+def plugin_structure_perturb(structure: Dict, displacement: float) -> Dict:
+    """Apply random displacements to atoms."""
+    # Implementation
+    return perturbed_structure
+```
+
+### Adding New Validators
+
+Validators run after code execution to check outputs (e.g., `validator_structure_min_distance`).
+
+**Steps**:
+1. Add function in `mcp_tools/python_exec.py` with `@register_validator('validator_name')` decorator
+2. Use signature: `validator_name(exec_globals: Dict, params: Dict) -> Tuple[bool, str]`
+3. Return `(True, success_msg)` or `(False, error_msg)`
+4. Access extracted outputs via `params['_extracted']` (canonical source)
+5. Optionally: Add to wrapper function for automatic validation (like `python_exec_structure`)
+
+**Example**:
+```python
+@register_validator('validator_structure_symmetry')
+def validator_structure_symmetry(exec_globals: Dict, params: Dict) -> Tuple[bool, str]:
+    """Verify structure has expected space group."""
+    extracted = params.get('_extracted', {})
+    structure = extracted['structure']
+    # Check symmetry
+    return True, "Validation passed"
+```

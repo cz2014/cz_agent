@@ -22,28 +22,11 @@ class Atom(BaseModel):
     
 
 class Structure(BaseModel):
-    """Crystal structure for QE calculations using general lattice (ibrav=0)."""
+    """Crystal structure for QE calculations."""
     atoms: List[Atom] = Field(description="List of atoms in the structure")
-
-    # Lattice specification
-    ibrav: int = Field(default=0, description="Bravais lattice index (0 for general lattice)")
-
-    # Mandatory cell parameters - flattened 3x3 matrix to avoid nested list schema issues
     cell_parameters: List[float] = Field(
         description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values)"
     )
-
-    # For ibrav>0: provide lattice parameters
-    A: Optional[float] = Field(default=None, description="Lattice parameter A in Angstrom")
-    B: Optional[float] = Field(default=None, description="Lattice parameter B in Angstrom")
-    C: Optional[float] = Field(default=None, description="Lattice parameter C in Angstrom")
-    cosAB: Optional[float] = Field(default=None, description="Cosine of angle between A and B")
-    cosAC: Optional[float] = Field(default=None, description="Cosine of angle between A and C")
-    cosBC: Optional[float] = Field(default=None, description="Cosine of angle between B and C")
-
-    # Optional metadata
-    formula: Optional[str] = Field(default=None, description="Chemical formula (e.g., 'MoS2')")
-    source: Optional[str] = Field(default=None, description="Source of structure (file path or database ID)")
 
 
 class MaterialQuery(BaseModel):
@@ -59,32 +42,30 @@ class MaterialQuery(BaseModel):
 def read_structure(file_path: str) -> ResultEnvelope:
     """
     Read crystal structure from file using pymatgen.
-    
+
     Args:
         file_path: Path to structure file (absolute or relative to workspace)
-        
+
     Returns:
         ResultEnvelope containing Structure model
     """
+    _envelope_base = {"provenance": {"tool": "qe.read_structure", "version": "1.0"}}
+
     try:
         from pymatgen.core import Structure as PymatgenStructure
         from .core import resolve_path
-        
+
         # Resolve path
         resolved_path = resolve_path(file_path)
-        
+
         # Check existence
         if not resolved_path.exists():
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Structure file not found: {file_path} (resolved to: {resolved_path})"],
-                provenance={"tool": "qe.read_structure", "version": "1.0"}
-            )
+            return ResultEnvelope(ok=False, errors=[f"Structure file not found: {file_path} (resolved to: {resolved_path})"], **_envelope_base)
         
         # Read structure
         pmg_struct = PymatgenStructure.from_file(str(resolved_path))
-        
-        # Convert to our Structure model with ibrav=0
+
+        # Convert to our Structure model
         # Flatten cell parameters for Gemini compatibility
         lattice_matrix = pmg_struct.lattice.matrix
         flattened_cell = [float(val) for row in lattice_matrix for val in row]
@@ -94,10 +75,7 @@ def read_structure(file_path: str) -> ResultEnvelope:
                 Atom(element=str(site.specie), position=list(site.frac_coords))
                 for site in pmg_struct
             ],
-            ibrav=0,
-            cell_parameters=flattened_cell,
-            formula=str(pmg_struct.composition.reduced_formula),
-            source=file_path
+            cell_parameters=flattened_cell
         )
         
         return ResultEnvelope(
@@ -106,15 +84,10 @@ def read_structure(file_path: str) -> ResultEnvelope:
                 "structure": structure.model_dump(),
                 "summary": f"Read structure from {Path(file_path).name}"
             },
-            provenance={"tool": "qe.read_structure", "version": "1.0"}
+            **_envelope_base
         )
     except Exception as e:
-        # Single catch-all for any error
-        return ResultEnvelope(
-            ok=False,
-            errors=[f"Failed to read structure: {str(e)}"],
-            provenance={"tool": "qe.read_structure", "version": "1.0"}
-        )
+        return ResultEnvelope(ok=False, errors=[f"Failed to read structure: {str(e)}"], **_envelope_base)
 
 
 def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
@@ -257,7 +230,7 @@ def make_input(
                 site.properties["pseudo"] = f"{element}.UPF"  # Default
         
         # Step 1: ALWAYS start with hardcoded defaults (lowest priority)
-        prefix = structure.formula or 'qe'
+        prefix = 'qe'
         pw_input = PWInput(
             structure=pmg_struct,
             control={
@@ -354,8 +327,6 @@ def collect_xml_outputs() -> ResultEnvelope:
     """
     from .core import resolve_path, ensure_dict
     from .store import QEOutputStore
-    from pathlib import Path
-    from datetime import datetime
     import sys
     import os
     # Import encode_artifact from agent module

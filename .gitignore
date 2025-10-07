@@ -49,7 +49,7 @@ cache/
 
 # Test workspace
 temp_workspace*
-temp_
+temp_*
 
 # Calculation outputs
 OUTCAR
