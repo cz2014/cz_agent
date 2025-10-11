@@ -12,7 +12,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from .state import AgentState, encode_artifact, decode_artifact
 from .tools import get_tools_for_phase
-from .schemas import PlanAnalysis
+from .schemas import PlanAnalysis, RouterResult, ClarifyResult
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -617,10 +617,11 @@ class GateNode(BaseNode):
         current_phase = state.get("phase", "PLAN")
         phase_step = state.get("phase_step")
 
-        # Check for tool approval interrupt (generic for all phases)
+        # Check for approval interrupt - distinguish clarification vs tool approval
         if phase_step == "await_approval":
-            # Tool approval interrupt
-            interrupt_type = "tool_approval"
+            # Distinguish by presence of phase_proposed_calls
+            has_tools = bool(state.get("phase_proposed_calls"))
+            interrupt_type = "tool_approval" if has_tools else "clarification"
             next_phase = current_phase  # Stay in current phase
         elif phase_step == "finalize":
             # Normal phase transition
@@ -651,7 +652,13 @@ class GateNode(BaseNode):
     
     def _get_options(self, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Get interrupt-specific options."""
-        if interrupt_type == "tool_approval":
+        if interrupt_type == "clarification":
+            return {
+                "enter": "Skip clarification (use assumptions)",
+                "text": "Provide answers to questions",
+                "q": "Quit"
+            }
+        elif interrupt_type == "tool_approval":
             return {
                 "enter": "Approve and execute",
                 "text": "Provide feedback to refine",
@@ -673,6 +680,30 @@ class GateNode(BaseNode):
     def _route(self, user_response: dict, state: AgentState, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Unified routing for all interrupts."""
         action = user_response.get("action", "proceed")
+
+        # Handle clarification interrupt (PlanNode-specific)
+        if interrupt_type == "clarification":
+            if action == "proceed":
+                # User pressed Enter - skip clarification, proceed with current context
+                # Clear phase_step → PlanNode will route again with existing messages
+                return {
+                    "phase": current_phase,
+                    "phase_step": None,  # Clear to allow re-routing
+                    "local_messages": self._build_local_messages(state)  # Add pending_assistant_msg
+                }
+            elif action == "refine":
+                # User provided answers to questions
+                # Add answers to local_messages, clear phase_step → PlanNode will route again
+                feedback = user_response.get("feedback", "")
+                return {
+                    "phase": current_phase,
+                    "phase_step": None,  # Clear to trigger re-routing (NOT "post_clarify")
+                    "local_messages": self._build_local_messages(state, feedback)  # Adds BOTH
+                    # Note: This gets ADDED to existing local_messages via reducer
+                    # Router will see: original input, clarification context, user's answers
+                }
+            elif action == "quit":
+                return {"phase": "END"}
 
         # Generate summary for phase transitions (proceed or back)
         phase_summary_message = None
@@ -771,7 +802,172 @@ class PlanNode(BaseNode):
         super().__init__("plan", llm, config)
     
     def execute(self, state: AgentState) -> dict:
-        """Plan generation without tool approval flow."""
+        """Enhanced plan generation with intelligent routing.
+
+        Flow:
+        1. Route user request (plan/clarify/query) - ALWAYS route first
+        2. Handle routing decision:
+           - plan: Generate plan directly
+           - clarify: Ask questions, interrupt, then route again when user responds
+           - query: RAG retrieval (Step 2+, currently falls back to plan)
+
+        Key insight: After clarification or RAG, we ALWAYS route again (not directly to plan).
+        The router re-evaluates context and decides the next step.
+        """
+        # Route the user request (central decision point)
+        router_result = self._route_request(state)
+
+        # Handle routing decision
+        if router_result.decision == "clarify":
+            # User input is ambiguous, ask questions
+            return self._handle_clarify(state, router_result)
+
+        elif router_result.decision == "query":
+            # Step 2+: RAG retrieval
+            # For Step 1: Fall back to direct plan generation
+            logger.info("[PLAN] Query decision received, but RAG not implemented. Falling back to direct planning.")
+            return self._generate_plan_with_context(state, router_result)
+
+        else:  # decision == "plan"
+            # Clear input, generate plan directly
+            return self._generate_plan_with_context(state, router_result)
+
+    def _route_request(self, state: AgentState) -> RouterResult:
+        """Route user request using LLM to decide plan/clarify/query.
+
+        Args:
+            state: Current agent state with user input in local_messages
+
+        Returns:
+            RouterResult with decision and reasons
+        """
+        # Get routing prompt from config (required)
+        routing_prompt = self.config["system_prompts"]["plan_routing_prompt"]
+
+        # Build conversation with routing prompt as temp_context
+        conversation = self._build_conversation_with_context(
+            state,
+            state.get("global_messages", []),
+            state.get("local_messages", []),
+            temp_context=routing_prompt
+        )
+
+        # Invoke LLM with structured output
+        router_result = self._invoke_structured_llm(
+            RouterResult,
+            conversation,
+            context_info="(routing)"
+        )
+
+        logger.info(f"[PLAN] Router decision: {router_result.decision} - Reasons: {router_result.reasons}")
+
+        return router_result
+
+    def _handle_clarify(self, state: AgentState, router_result: RouterResult) -> dict:
+        """Generate clarifying questions and prepare interrupt.
+
+        Args:
+            state: Current agent state
+            router_result: Router decision (should have decision='clarify')
+
+        Returns:
+            State update dict with:
+            - phase_step: "await_approval" (triggers interrupt, no tools = clarification mode)
+            - ui_response: Formatted questions for user
+            - pending_assistant_msg: Context for post-clarification
+            - phase_proposed_calls: None (distinguishes from tool approval)
+        """
+        # Get clarification prompt from config (required)
+        clarify_prompt = self.config["system_prompts"]["plan_clarify_prompt"]
+
+        # Build conversation WITHOUT temp_context
+        conversation = self._build_conversation_with_context(
+            state,
+            state.get("global_messages", []),
+            state.get("local_messages", [])
+        )
+
+        # Add router decision FIRST (context of what led to clarification)
+        router_context = {
+            "decision": router_result.decision,
+            "reasons": router_result.reasons
+        }
+        conversation.append(AIMessage(
+            content=f"Router analysis: {json.dumps(router_context)}"
+        ))
+
+        # THEN add clarify prompt to guide question generation
+        conversation.append(SystemMessage(content=clarify_prompt))
+
+        # Generate questions via LLM
+        clarify_result = self._invoke_structured_llm(
+            ClarifyResult,
+            conversation,
+            context_info="(clarify)"
+        )
+
+        logger.info(f"[PLAN] Generated {len(clarify_result.questions)} clarifying questions")
+
+        # Format for UI display
+        ui_response = self._format_clarify_questions(clarify_result, router_result)
+
+        return {
+            "phase_step": "await_approval",  # Reuse existing state
+            "phase_proposed_calls": None,  # No tools = clarification mode
+            "ui_response": ui_response,
+            "pending_assistant_msg": AIMessage(
+                content=f"Clarification context: {clarify_result.context}. Router reasons: {'; '.join(router_result.reasons)}"
+            )
+        }
+
+    def _format_clarify_questions(self, clarify_result: ClarifyResult, router_result: RouterResult) -> str:
+        """Format clarifying questions for user display.
+
+        Args:
+            clarify_result: ClarifyResult with questions and context
+            router_result: RouterResult with routing reasons
+
+        Returns:
+            Markdown-formatted string for CLI display
+        """
+        lines = []
+
+        # Header explaining why clarification is needed
+        lines.append("**Need More Information**")
+        lines.append(f"\n{clarify_result.context}\n")
+
+        # Show routing reasons
+        if router_result.reasons:
+            lines.append("**Routing Analysis:**")
+            for reason in router_result.reasons:
+                lines.append(f"  - {reason}")
+            lines.append("")
+
+        # List questions
+        lines.append("**Please Clarify:**")
+        for i, question in enumerate(clarify_result.questions, 1):
+            lines.append(f"  {i}. {question}")
+
+        lines.append("\n*Provide answers in your next message*")
+
+        return "\n".join(lines)
+
+    def _generate_plan_with_context(self, state: AgentState, router_result: Optional[RouterResult] = None) -> dict:
+        """Generate workflow plan from current context.
+
+        This is the existing plan generation logic, renamed and extracted
+        to support routing. Called after:
+        - Direct routing (decision='plan')
+        - Post-clarification (user answered questions)
+        - RAG context added (Step 2+)
+
+        Args:
+            state: Current agent state with conversation history
+            router_result: Optional RouterResult from routing decision
+
+        Returns:
+            State update dict with plan, artifacts, ui_response
+        """
         # Extract messages
         global_msgs = list(state.get("global_messages", []))
         local_msgs = list(state.get("local_messages", []))
@@ -780,6 +976,16 @@ class PlanNode(BaseNode):
         conversation = self._build_conversation_with_context(
             state, global_msgs, local_msgs
         )
+
+        # Add router decision to conversation for context (if available)
+        if router_result:
+            router_context = {
+                "decision": router_result.decision,
+                "reasons": router_result.reasons
+            }
+            conversation.append(AIMessage(
+                content=f"Router analysis: {json.dumps(router_context)}"
+            ))
 
         # Generate or refine plan with conversation
         plan_analysis = self._generate_or_refine_plan(conversation)
@@ -794,13 +1000,12 @@ class PlanNode(BaseNode):
         with open(plan_path, 'w') as f:
             json.dump(plan, f, indent=2)
 
-        # Keep EXISTING ui_response logic unchanged
+        # Format UI response
         ui_response = self._format_plan_with_questions(plan_analysis)
 
-        # Keep EXISTING assistant message for refinement context
+        # Create assistant message for refinement context
         assistant_content = f"Generated workflow plan: {json.dumps(plan)}. Analysis: {plan_analysis.analysis}"
 
-        # Add questions if present
         if plan_analysis.questions:
             questions_list = [f"{i}. {q}" for i, q in enumerate(plan_analysis.questions, 1)]
             questions_text = f" Questions: {' '.join(questions_list)}"
@@ -812,11 +1017,11 @@ class PlanNode(BaseNode):
         return {
             "plan": plan,
             "artifacts": [encode_artifact('plan', str(plan_path))],
-            "ui_response": ui_response,  # Keep existing display
-            "pending_assistant_msg": pending_assistant_msg,  # Keep existing context
-            "phase_step": "finalize"  # Signal completion to trigger phase transition
+            "ui_response": ui_response,
+            "pending_assistant_msg": pending_assistant_msg,
+            "phase_step": "finalize"  # Trigger phase transition
         }
-    
+
     def _generate_or_refine_plan(self, conversation: List) -> PlanAnalysis:
         """Generate initial plan or refine existing plan based on conversation.
         Returns full PlanAnalysis object to preserve questions."""

@@ -60,6 +60,10 @@ streaming:
   enabled: true                # Enable streaming responses where available
   chunk_size: 256             # Stream chunk size
 
+# RAG (Retrieval-Augmented Generation) settings
+rag:
+  max_retrievals: 3            # Maximum RAG retrieval attempts before fallback
+
 # System prompts for different workflow phases
 system_prompts:
   plan_phase: |
@@ -119,6 +123,61 @@ system_prompts:
     
     Available tools for archiving:
     - taskspace_tool: Manage taskspace
+
+  # Router prompt for PlanNode
+  plan_routing_prompt: |
+    Analyze the user's request and decide on routing:
+
+    DECISION RULES:
+    - "plan": Request is clear with sufficient details (calculation type, material, structure source)
+    - "clarify": Request is ambiguous or missing critical information
+    - "query": Request mentions needing latest info, best practices, or examples
+
+    EXAMPLES OF CLEAR INPUT (→ plan):
+    - "SCF calculation for bulk silicon using mp-149 from Materials Project"
+    - "Relax MoS2 monolayer structure from ./structures/MoS2.cif with PBE functional"
+    - "Band structure calculation for GaAs along Γ-X-W-K-Γ path"
+
+    EXAMPLES OF AMBIGUOUS INPUT (→ clarify):
+    - "I want to do a calculation of MoS2" (missing: calc type, structure source)
+    - "Calculate the band structure" (missing: material, structure, k-path)
+    - "Run a DFT simulation" (missing: everything)
+
+    EXAMPLES OF KNOWLEDGE QUERIES (→ query):
+    - "What are the recommended k-point densities for 2D materials?"
+    - "Show me example workflows for HSE06 band structure calculations"
+    - "What pseudopotentials should I use for lanthanides?"
+
+    Provide 1-3 concise reasons justifying your decision.
+
+  # Clarification prompt for PlanNode
+  plan_clarify_prompt: |
+    The user's request needs clarification. Generate 2-5 specific questions to resolve ambiguity.
+
+    FOCUS AREAS:
+    1. Calculation type (scf, relax, vc-relax, bands, nscf, md)
+    2. Material and structure source:
+       - Materials Project ID (e.g., "mp-149")
+       - Local file path (e.g., "./MoS2.cif")
+       - Need to create structure programmatically
+    3. Computational parameters:
+       - Exchange-correlation functional (PBE, LDA, HSE06)
+       - Spin polarization / spin-orbit coupling
+       - k-point sampling density
+       - Energy cutoffs
+    4. Expected outputs or analysis goals:
+       - Band structure along specific path
+       - Density of states (DOS)
+       - Forces and stress for optimization
+       - Charge density or potential
+
+    QUESTION GUIDELINES:
+    - Make questions concrete and actionable (not "Do you want X?" but "What X do you need?")
+    - Avoid yes/no questions
+    - Prioritize information critical for plan generation
+    - Suggest defaults or examples in questions (e.g., "Which k-point spacing? (default: 0.03 Ang^-1)")
+
+    Provide brief context (1-2 sentences) explaining what is unclear or missing from the request.
 
 # Unified summary prompt for all phases
 summary_prompt: |

@@ -106,10 +106,13 @@ class AgentState(TypedDict):
     # Pending data for gate nodes to pass between compute and interrupt
     pending_global_message: Optional[str]
     pending_assistant_msg: Optional[BaseMessage]
-    
+
     # Generic phase sub-flow control (for all phases)
     phase_step: Union[Literal['await_approval', 'finalize'], None]
     phase_proposed_calls: Optional[List[dict]]  # Store raw tool_calls from LLM
+
+    # RAG routing state (Step 1+)
+    retrieval_attempts: int  # Counter for RAG retry loop (Step 2+)
 
 
 
@@ -130,7 +133,10 @@ def create_initial_state(
         pending_global_message=None,
         pending_assistant_msg=None,
         phase_step=None,
-        phase_proposed_calls=None
+        phase_proposed_calls=None,
+
+        # New RAG fields
+        retrieval_attempts=0
     )
 
 

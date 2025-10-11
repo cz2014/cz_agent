@@ -128,3 +128,58 @@ class PhaseSummary(BaseModel):
         description=("Optional short remarks or uncertainties (e.g., 'kpath not chosen; need user input'). "
                      "Leave empty if not needed.")
     )
+
+
+class RouterResult(BaseModel):
+    """LLM decision for routing user request to appropriate handling path.
+
+    Used by PlanNode to determine whether to:
+    - Generate plan directly (clear input)
+    - Ask clarifying questions (ambiguous input)
+    - Retrieve domain knowledge via RAG (needs external info)
+    """
+    decision: Literal["plan", "clarify", "query"] = Field(
+        description=(
+            "Routing decision:\n"
+            "- 'plan': User intent is clear, sufficient details for plan generation\n"
+            "- 'clarify': User input is ambiguous or missing critical information\n"
+            "- 'query': Request requires looking up latest info, best practices, or examples"
+        )
+    )
+    reasons: List[str] = Field(
+        description="1-3 concise reasons justifying this routing decision",
+        min_length=1,
+        max_length=3
+    )
+    queries: List[str] = Field(
+        default=[],
+        description=(
+            "Proposed search queries for RAG retrieval (only when decision='query'). "
+            "Leave empty for 'plan' or 'clarify' decisions."
+        )
+    )
+
+
+class ClarifyResult(BaseModel):
+    """Clarifying questions to resolve ambiguous user input.
+
+    Generated when RouterResult.decision == 'clarify'.
+    Questions should be specific, actionable, and focused on information
+    needed to generate a complete workflow plan.
+    """
+    questions: List[str] = Field(
+        description=(
+            "1-5 specific questions to resolve ambiguity. "
+            "Focus on: calculation type, material/structure source, "
+            "computational parameters, expected outputs. "
+            "Avoid yes/no questions; make them actionable."
+        ),
+        min_length=1,
+        max_length=5
+    )
+    context: str = Field(
+        description=(
+            "Brief summary of what is unclear or missing from user input (1-2 sentences). "
+            "Helps user understand why clarification is needed."
+        )
+    )

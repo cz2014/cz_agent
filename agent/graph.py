@@ -26,9 +26,9 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         """Initialize with session.log file path."""
         super().__init__()
         self.log_path = log_path
-        
-        # Create dedicated logger for LLM I/O
-        self.logger = logging.getLogger("cz_agent.llm_io")
+
+        # Create workspace-specific logger for LLM I/O (prevents handler accumulation)
+        self.logger = logging.getLogger(f"cz_agent.llm_io.{log_path.parent.name}")
         
         # Only add file handler if it doesn't exist
         file_handler_exists = any(
@@ -383,8 +383,8 @@ class AgentGraph:
             self.session_callback_handler = SessionFileCallbackHandler(log_path)
 
         # Configure logging to always include file handler for other events
-        # Check if our specific file handler already exists to avoid duplicates
-        root_logger = logging.getLogger()
+        # Use workspace-specific logger (not global root) to prevent handler accumulation
+        root_logger = logging.getLogger(f"cz_agent.{log_path.parent.name}")
         file_handler_exists = any(
             isinstance(handler, logging.FileHandler) and
             getattr(handler, 'baseFilename', None) == str(log_path.resolve())
@@ -392,12 +392,14 @@ class AgentGraph:
         )
 
         if not file_handler_exists:
-            # Add file handler to existing logging setup
+            # Add file handler to workspace-specific logger
             file_handler = logging.FileHandler(log_path, mode='a')
             file_handler.setLevel(logging.INFO)
             file_handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
             root_logger.addHandler(file_handler)
-            root_logger.setLevel(min(root_logger.level, logging.INFO))
+            root_logger.setLevel(logging.INFO)
+            # Prevent propagation to global root logger to avoid duplicate entries
+            root_logger.propagate = False
 
     async def process_turn(
         self,

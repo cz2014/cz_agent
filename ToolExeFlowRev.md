@@ -1,3 +1,5 @@
+## Flowchart for PREPARE and POSTRUN execute functoin
+
 ```mermaid
 flowchart LR
   %% --- Nodes & edges ---
@@ -58,7 +60,7 @@ Here are the instructions for the `propose_tool_evidence` function, broken down 
 
 ### 1. Purpose and Role
 
-The purpose of the **`propose_tool_evidence`** function is to act as the **agent's central "thinking" step** or mission planner. Its role is not to *execute* tasks but to intelligently **decide what to do next**.
+The purpose of the **`propose_tool_evidence`** function is to act as the **agent's central "thinking" step** or mission planner. Its role is not to *execute* tasks but to intelligently **decide what to do next**, i.e., which function to call.
 
 It bridges the gap between the user's high-level request (e.g., "prepare the input files") and the specific, low-level actions the agent needs to perform. It looks at the current situation and creates a concrete, actionable proposal that includes both the **tool to use** and the **exact information needed** from the context store to use that tool correctly.
 
@@ -71,41 +73,8 @@ The function's output must be a **structured, machine-readable format** that you
 Each object in the list should contain the following keys:
 
 * **`tool_name`**: A string with the exact name of the tool to be called (e.g., `"make_qe_input"`).
-* **`tool_parameters`**: A JSON object containing the parameters for the tool that the LLM can infer from the conversation (e.g., `{"charge": 1, "molecule": "MoS2"}`).
 * **`evidence_keys`**: A list of strings, where each string is an ID that points to a specific chunk of information in your context store (e.g., `["evidence_chunk_01", "evidence_chunk_03"]`). This list can be empty if no specific evidence is needed.
 * **`justification`**: A brief, natural language sentence explaining *why* the LLM made this choice (e.g., "The user asked to create an input file, and evidence_chunk_01 is needed to find the specific potential position parameter."). This is crucial for debugging and for improving the agent's reasoning.
-
----
-
-### 3. What it Does (The Process)
-
-Internally, the function performs the following steps in sequence:
-
-1.  **Gather Context:** It collects all necessary information for its decision: the overall goal, the latest user message, the conversation history, a list of all available tools (with their descriptions), and a list of all available evidence keys (with concise summaries of their content).
-2.  **Construct Prompt:** It dynamically builds a detailed prompt for the LLM that includes all the gathered context and a clear set of instructions (more on this below).
-3.  **LLM Call:** It sends the prompt to the LLM. The LLM then performs the core reasoning—it analyzes the request, compares it to its available tools, and matches any information gaps to the provided evidence summaries.
-4.  **Parse and Validate:** It receives the structured JSON response from the LLM. The function's final job is to parse this JSON string and validate that it conforms to the expected format before returning it to the agent's main loop.
-
----
-
-### 4. How to Design a Good Prompt
-
-The quality of this function's output depends almost entirely on the quality of its prompt. A good prompt should contain these five essential components:
-
-1.  **Role and Goal:** Start by telling the LLM its role and the high-level objective.
-    * *Example:* "You are an expert scientific assistant. Your current goal is to prepare the input files for a Quantum Espresso calculation."
-
-2.  **Available Tools:** Provide the exact list of tools the LLM is allowed to choose from. For each tool, you **must include a clear description** of what it does and what parameters it accepts.
-    * *Example:* `[{"tool_name": "make_qe_input", "description": "Creates a Quantum Espresso input file. Requires 'charge', 'molecule', and 'potential_block_position'."}, ...]`
-
-3.  **Available Evidence:** Give the LLM a list of the `evidence_keys` it can select from the context store. For each key, include a **short, descriptive summary** of the information it contains. This is how the LLM knows which evidence is relevant.
-    * *Example:* `[{"key": "evidence_chunk_01", "summary": "A paragraph from the reference paper describing the exact potential block position for gated DFT calculations."}, ...]`
-
-4.  **The Task:** Give a clear, direct instruction based on the user's latest message.
-    * *Example:* "Based on the user's last message, decide which tool to call next. Identify any specific evidence from the list above that is required to correctly fill in the tool's parameters. If no evidence is needed, provide an empty list for evidence_keys."
-
-5.  **Output Format:** Be strict and explicit about the output format. Providing a JSON schema or a clear example is the best way to ensure the LLM's response is always parsable.
-    * *Example:* "Your response MUST be a single JSON object containing a list named 'proposals'. Each object in the list must have the keys: 'tool_name', 'tool_parameters', 'evidence_keys', and 'justification'."
 
 
 ## Routine: _execute_tools
@@ -130,7 +99,30 @@ flowchart TD
   classDef tool fill:#E6F7F0,stroke:#1E8E5A,color:#05261A,stroke-width:1.5px;
 ```
 
-### Revisions:
+### Note:
+
+#### _dynamical_binding_tools
+
+In this function, we will bind all tool functions in current_batch. Please reference to LangGraph's tutorial "https://langchain-ai.github.io/langgraph/how-tos/many-tools/#repeating-tool-selection" to learn how to bind function dynamically. Below is how this tutorial does:
+
+```python
+# The agent function processes the current state
+# by binding selected tools to the LLM.
+def agent(state: State):
+    # Map tool IDs to actual tools
+    # based on the state's selected_tools list.
+    selected_tools = [tool_registry[id] for id in state["selected_tools"]]
+    # Bind the selected tools to the LLM for the current interaction.
+    llm_with_tools = llm.bind_tools(selected_tools)
+    # Invoke the LLM with the current messages and return the updated message list.
+    return {"messages": [llm_with_tools.invoke(state["messages"])]}
+```
 
 #### _invoke_tool_llm
-In node P1, we will determine the calling parameters for all tool functions in current_batch, instead of selecting tools. This will be different from the other places where used _invoke_tool_llm. Find LangGraph tutorial for a better function.
+In this function, we will determine the calling parameters for all tool functions in current_batch, instead of selecting tools. This will be different from the current implementation of _invoke_tool_llm, which essentially does:
+
+```python
+result = self.llm_with_tools.invoke(messages)
+```
+
+But this method looks more like select tools and corresponding params. However, since we have dynamically selected the tool and bind the tools, so in this step we will need to simply generate all params for each tool function. Please find a way to force this do it. You can use web search to find the best practice, or any built-in function that can do this. Another option is we can provide enough information in the prompt. Find a best approach and explain why.
