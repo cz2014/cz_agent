@@ -39,9 +39,8 @@ flowchart LR
   B --"Clarify"--> D[\Ask user to clarify the question\]:::io
   B --"Query"--> E(Tool: RAG retrieval):::tool
   E --"LLM Call"--> F{Evidence Gate}:::cond
-  F --"Retry"--> E
-  F --"Success"--> B
-  F --"Failure/Fallback"--> G[\No enough references, ask the user to specify\]:::io
+  F --"Failure"--> G[\No enough references, ask the user to specify\]:::io
+  F --"Success"--> H[\Got references, show it to the user\]:::io
 
   %% --- Styling (optional) ---
   classDef io fill:#FFE8C6,stroke:#E07B00,stroke-width:1.5px,color:#1A1200;

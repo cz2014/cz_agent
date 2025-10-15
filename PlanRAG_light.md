@@ -6,6 +6,8 @@ Absolutely—here’s a reorganized, **three-part** design that matches your flo
 
 > *Fetch URL/PDF → split → embed with Gemini → build vector store → persist to SQL (session/interrupt‑safe)*
 
+First, we should set the documents (name, type, etc) in file llm_config.yaml, and as a first step, we will set a single url: https://www.quantum-espresso.org/Doc/INPUT_PW.html. We will add more later for test.  
+
 ### Pseudo‑code (ingestion/build/persist)
 
 ```pseudo
