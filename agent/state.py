@@ -53,15 +53,25 @@ def decode_artifact(artifact: str) -> Tuple[str, str]:
 
 
 def add_unique(existing: list, new: list) -> list:
-    """Add items avoiding duplicates while preserving order.
-    
-    Simple reducer for error messages and other string lists.
+    """Add items avoiding duplicates with clearing support.
+
+    Simple reducer for error messages and artifact lists.
+
+    Special behavior:
+    - If new == ["__CLEAR__"], return empty list (clears the field)
+    - Otherwise, add unique items as before
+
+    This avoids using RemoveMessage for non-message fields.
     """
+    # Check for clear sentinel
+    if new == ["__CLEAR__"]:
+        return []
+
     if not existing:
         return new if new else []
     if not new:
         return existing
-    
+
     seen = set(existing)
     return existing + [x for x in new if x not in seen]
 
@@ -84,8 +94,11 @@ class AgentState(TypedDict):
     
     # Generated artifacts with deduplication (simple strings: "type|path")
     artifacts: Annotated[List[str], add_unique]
-    
-    # Accumulated errors with deduplication (custom reducer)  
+
+    # Local artifacts for current phase (cleared at phase transitions)
+    local_artifacts: Annotated[List[str], add_unique]
+
+    # Accumulated errors with deduplication (custom reducer)
     errors: Annotated[List[str], add_unique]
     
     # Approved plan from PLAN phase
@@ -102,10 +115,6 @@ class AgentState(TypedDict):
     
     # Local conversation for current phase
     local_messages: Annotated[Sequence[BaseMessage], add_messages]
-    
-    # Pending data for gate nodes to pass between compute and interrupt
-    pending_global_message: Optional[str]
-    pending_assistant_msg: Optional[BaseMessage]
 
     # Generic phase sub-flow control (for all phases)
     phase_step: Union[Literal['await_approval', 'finalize'], None]
@@ -124,14 +133,13 @@ def create_initial_state(
         phase="PLAN",
         global_messages=[],  # Will be handled by add_messages reducer
         artifacts=[],  # Will be handled by add_unique reducer
+        local_artifacts=[],  # Will be handled by add_unique reducer
         errors=[],  # Will be handled by add_unique reducer
         local_messages=[],  # Will be handled by add_messages reducer
         plan=None,
         workspace=workspace,
         user_input=None,
         ui_response=None,
-        pending_global_message=None,
-        pending_assistant_msg=None,
         phase_step=None,
         phase_proposed_calls=None,
 

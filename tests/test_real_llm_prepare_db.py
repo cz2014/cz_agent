@@ -12,6 +12,7 @@ This verifies true persistence across multiple app restarts and interrupt points
 
 import pytest
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,27 +26,45 @@ def temp_workspace_db():
     workspace_name = "temp_workspace_db"
     workspace = Path(workspace_name)
 
-    # Create workspace directory directly
+    # Clean workspace completely for fresh test
+    if workspace.exists():
+        shutil.rmtree(workspace)
+        print(f"CLEANED: Removed existing workspace directory")
+
+    # Create fresh workspace directory
     workspace.mkdir(exist_ok=True)
+    print(f"CREATED: Fresh workspace at {workspace.absolute()}")
 
-    # Clean existing session.log for fresh test
-    session_log = workspace / "session.log"
-    if session_log.exists():
-        session_log.unlink()
-        print(f"✓ Cleaned existing session.log")
+    # Copy required files from .ref/ to workspace
+    ref_dir = Path(".ref")
 
-    # Clean up any existing files for fresh test
-    db_file = workspace / "agent_state.db"
-    if db_file.exists():
-        db_file.unlink()
-        print(f"✓ Cleaned existing database: {db_file}")
+    # Copy pseudopotential files
+    pp_files = ["Mo_ONCV_PBE-1.2.upf", "S_ONCV_PBE-1.2.upf"]
+    for pp_file in pp_files:
+        src = ref_dir / pp_file
+        dst = workspace / pp_file
+        if src.exists():
+            shutil.copy2(src, dst)
+            print(f"COPIED: {pp_file} -> workspace/")
+        else:
+            raise FileNotFoundError(f"Required pseudopotential file not found: {src}")
 
-    print(f"\n📁 Test workspace created at: {workspace.absolute()}")
+    # Copy structure file
+    structure_file = "MoS2.cif"
+    src = ref_dir / structure_file
+    dst = workspace / structure_file
+    if src.exists():
+        shutil.copy2(src, dst)
+        print(f"COPIED: {structure_file} -> workspace/")
+    else:
+        raise FileNotFoundError(f"Required structure file not found: {src}")
+
+    print(f"\nTest workspace ready at: {workspace.absolute()}")
 
     yield workspace
 
-    print(f"✓ Test completed. Workspace preserved at: {workspace.absolute()}")
-    print(f"   You can inspect generated files, session.log, and agent_state.db")
+    print(f"\nTest completed. Workspace preserved at: {workspace.absolute()}")
+    print(f"You can inspect generated files, session.log, and agent_state.db")
 
 
 @pytest.mark.asyncio
@@ -83,25 +102,24 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     phase1_completed = False
     phase1_error = None
 
-    # Mock: Quit when PLAN phase transition prompt appears
-    with patch('rich.prompt.Prompt.ask', side_effect=["q"]):
+    # Mock: Quit when PLAN phase transition prompt appears (needs 2 values: interrupt + submenu)
+    with patch('rich.prompt.Prompt.ask', side_effect=["q", "q"]):
         app1 = CLIApp(workspace, session_id, db_path=db_path)
         print("App instance 1 created with database persistence")
 
         if not app1.agent_graph:
-            print("ERROR: Agent graph failed to initialize")
-            phase1_error = "Agent initialization failed"
-        else:
-            try:
-                await app1.process_turn(user_input=user_message)
-                print("Phase 1 executed (quit at PLAN)")
-                phase1_completed = True
-            except Exception as e:
-                print(f"ERROR: Phase 1 error: {e}")
-                phase1_error = str(e)
-            finally:
-                await app1.agent_graph.aclose()
-                print("App instance 1 closed cleanly")
+            raise RuntimeError("Phase 1: Agent graph failed to initialize")
+
+        try:
+            await app1.process_turn(user_input=user_message)
+            print("Phase 1 executed (quit at PLAN)")
+            phase1_completed = True
+        except Exception as e:
+            print(f"ERROR: Phase 1 error: {e}")
+            phase1_error = str(e)
+        finally:
+            await app1.agent_graph.aclose()
+            print("App instance 1 closed cleanly")
 
     # Verify Phase 1 results
     print("\nPhase 1 Results:")
@@ -150,20 +168,19 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
         print("App instance 2 created (resuming session)")
 
         if not app2.agent_graph:
-            print("ERROR: Agent graph failed to initialize on restart")
-            phase2_error = "Agent initialization failed"
-        else:
-            try:
-                # Resume with empty input to continue from interrupt
-                await app2.process_turn(resume_data={"action": "proceed"})
-                print("Phase 2 executed (quit at tool approval)")
-                phase2_completed = True
-            except Exception as e:
-                print(f"ERROR: Phase 2 error: {e}")
-                phase2_error = str(e)
-            finally:
-                await app2.agent_graph.aclose()
-                print("App instance 2 closed cleanly")
+            raise RuntimeError("Phase 2: Agent graph failed to initialize on restart")
+
+        try:
+            # Resume with empty input to continue from interrupt
+            await app2.process_turn(resume_data={"action": "proceed"})
+            print("Phase 2 executed (quit at tool approval)")
+            phase2_completed = True
+        except Exception as e:
+            print(f"ERROR: Phase 2 error: {e}")
+            phase2_error = str(e)
+        finally:
+            await app2.agent_graph.aclose()
+            print("App instance 2 closed cleanly")
 
     # Verify Phase 2 results
     print("\nPhase 2 Results:")
@@ -201,9 +218,9 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     phase3_completed = False
     phase3_error = None
 
-    # Track execution with the same logic as test_real_llm_prepare.py
-    quit_counter = {"count": 0}
-    tool_approval_count = {"count": 0}
+    # Track tool proposals to prevent infinite loops
+    # Typical QE workflow needs 2-4 proposal rounds (structure read, PP scan, input gen, script emit)
+    tool_proposal_count = {"count": 0}
 
     def mock_prompt_ask(prompt_text):
         """Dynamically respond based on prompt content - exact logic from test_real_llm_prepare.py"""
@@ -211,42 +228,39 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
         prompt_str = str(prompt_text)
         print(f"    [Mock] Received prompt: '{prompt_str}'")
 
-        # Tool approval interrupt
+        # Tool proposal interrupt (await_approval state)
         if prompt_str == "Your choice":
-            tool_approval_count["count"] += 1
-            print(f"  → Tool batch approval #{tool_approval_count['count']}")
+            tool_proposal_count["count"] += 1
+            print(f"  → Tool proposal #{tool_proposal_count['count']}")
 
-            if tool_approval_count["count"] > 4:
-                print(f"  → Quitting after {tool_approval_count['count']} tool batch approvals (exceeded limit of 4)")
+            if tool_proposal_count["count"] >= 2:
+                print(f"  → Quitting after {tool_proposal_count['count']} tool proposals (exceeded limit of 2)")
                 return "q"
             else:
-                print(f"  → Approving tool batch execution")
+                print(f"  → Approving proposed tools for execution")
                 return ""
 
-        # PLAN phase completion (shouldn't see this in Phase 3, but handle it)
+        # PLAN phase completion (shouldn't see this in Phase 3 - fail fast)
         elif prompt_str == "[bold blue]PLAN[/bold blue]":
-            print(f"  → Unexpected PLAN prompt in Phase 3, approving")
-            return ""
+            raise ValueError("Phase 3: Unexpected PLAN prompt - this should not occur in Phase 3")
 
         # PREPARE phase completion - always quit here to avoid POSTRUN
         elif prompt_str == "[bold blue]PREPARE[/bold blue]":
             print(f"  → Quitting at PREPARE completion, before POSTRUN")
             return "q"  # Enter quit menu
 
-        # Safety checks for phases we shouldn't reach
+        # Safety checks for phases we shouldn't reach - fail fast
         elif prompt_str in ["[bold blue]POSTRUN[/bold blue]", "[bold blue]EXECUTE[/bold blue]", "[bold blue]ARCHIVE[/bold blue]"]:
-            print(f"  → ERROR: Unexpected phase prompt '{prompt_str}', forcing quit")
-            return "q"  # Force quit if we somehow reach these phases
+            raise ValueError(f"Phase 3: Reached unexpected phase '{prompt_str}' - test should have stopped at PREPARE")
 
         # Choose option prompt (in submenu)
         elif prompt_str == "[bold]Choose option[/bold]":
             print(f"  → Confirming quit from submenu")
             return "q"
 
-        # Default: approve unexpected prompts
+        # Raise error for unexpected prompts to catch test failures
         else:
-            print(f"  → Unexpected prompt, defaulting to approve")
-            return ""
+            raise ValueError(f"Unexpected prompt received: '{prompt_str}'")
 
     # Apply the dynamic mock
     with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
@@ -254,20 +268,19 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
         print("App instance 3 created (resuming session)")
 
         if not app3.agent_graph:
-            print("ERROR: Agent graph failed to initialize on second restart")
-            phase3_error = "Agent initialization failed"
-        else:
-            try:
-                # Resume with empty input to continue from interrupt
-                await app3.process_turn(resume_data={"action": "proceed"})
-                print("Phase 3 executed (PREPARE completed)")
-                phase3_completed = True
-            except Exception as e:
-                print(f"ERROR: Phase 3 error: {e}")
-                phase3_error = str(e)
-            finally:
-                await app3.agent_graph.aclose()
-                print("App instance 3 closed cleanly")
+            raise RuntimeError("Phase 3: Agent graph failed to initialize on second restart")
+
+        try:
+            # Resume with empty input to continue from interrupt
+            await app3.process_turn(resume_data={"action": "proceed"})
+            print("Phase 3 executed (PREPARE completed)")
+            phase3_completed = True
+        except Exception as e:
+            print(f"ERROR: Phase 3 error: {e}")
+            phase3_error = str(e)
+        finally:
+            await app3.agent_graph.aclose()
+            print("App instance 3 closed cleanly")
 
     # ========================================================================
     # FINAL VERIFICATION

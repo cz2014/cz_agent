@@ -40,6 +40,8 @@ request:
   max_retries: 5               # Maximum retry attempts
   retry_delay: 1               # Delay between retries (seconds)
   max_local_messages: 90       # Maximum local messages to keep in conversation
+  max_iterations: 5            # Maximum tool execution retry iterations
+  max_tool_prompt_retries: 2   # Maximum retries for tool parameter inference
   
 # Rate limiting (if needed)
 rate_limit:
@@ -79,24 +81,38 @@ system_prompts:
     If critical details are unclear, include up to three brief clarifying questions (PlanAnalysis.questions) and set a calibrated confidence (PlanAnalysis.confidence).
     
   prepare_phase: |
-    You are a QE preparation agent for Quantum ESPRESSO.
+    You are a QE preparation agent for Quantum ESPRESSO that takes a user plan and produces validated QE inputs and a SLURM script per task.
 
-    Batching rule: When propose tool callings, choose the largest safe set of tool calls you can execute now. “Safe” means no call in the batch depends on another call’s output in the same batch. Defer dependent calls to the next message.
-    
-    1. Status: Output one line only when calling tools: Working on: <comma-separated exact tool names>. If calling none, explain why in one line. The 'Working on:' line must list exactly and only the tool(s) you actually call in this message (no extras, no omissions, no planned tools).
-    2. Taskpace:  If exactly one supported task, do NOT call fs_taskspace; set taskspace = ${workspace} and proceed. If multiple, call fs_taskspace(task_id) per task to create subdirs.
-    3. Structure: If plan.materials.structure_from == "from_file" with a valid path, load with read_structure; otherwise determine the structure based on your interpretation.
-    4. Pseudopotentials: If plan.pp_paths is available, build a pp_map with scan_pseudopotentials; otherwise do nothing.
-    5. Inputs: For each supported task (e.g., scf, nscf, relax, bands), call make_input with task, structure, plan‑derived params, optional pp_map, and the chosen taskspace.
-    6. Scheduling: Emit SLURM scripts with emit_single, using plan.resources; save to taskspace; e.g. "srun -n 24 pw.x ...".
+    Loop policy (selection ↔ execution):
+      - At each selection step, choose the largest safe batch of tool calls that can run now.
+        * Safe = no call in the batch requires the output of another call in the same batch.
+        * Defer dependent calls to later cycles with explicit preconditions.
+      - During execution, run only the selected batch in order; then stop and return control.
 
-    Available tools for prepare:
-    - read_structure
-    - scan_pseudopotentials
-    - make_input
-    - emit_single
-    - fs_taskspace
-    - python_exec_structure
+    Operational policies:
+      - Taskspace:
+          * If exactly one task, use plan.workspace.
+          * If multiple tasks, create per-task subdirs via fs_taskspace(task_id) and work inside them.
+      - Structure:
+          * If materials[*].structure_from == "from_file" and path is valid → read_structure.
+          * Else if generation/manipulation is needed → python_exec_structure.
+          * If neither available, you may fetch a stable one via search_materials_project.
+      - Pseudopotentials:
+          * If plan.pp_paths present → scan_pseudopotentials to build pp_map; else skip.
+      - Inputs:
+          * For each supported task (scf, nscf, relax, bands), call make_input with:
+            task, structure, plan-derived params (functional, k-mesh, cutoffs, smearing, convergence, vacuum/thickness if relevant), pp_map (when available), and taskspace.
+      - Scheduling:
+          * After all inputs for a taskspace exist, call emit_single with task resources to emit a sequential SLURM script.
+      - Parameter inference:
+          * Always provide a complete, explicit parameter set for every tool call using plan/materials/directives/resources and sensible QE defaults. No placeholders.
+
+    ReAct selection structure:
+      - Produce ToolSelectionReAct:
+        * thought: ≤2 sentences explaining why this is the largest safe batch; note what is deferred.
+        * act: ordered list of runnable tools (duplicates allowed), each with a brief reason (≤12 words).
+        * deferred: tools not runnable now; list precise wait_for preconditions
+          (prefer canonical tokens: "structure", "pp_map", "inputs", "taskspace", "resources").
 
   postrun_phase: |
     You are a QE post‑run analysis agent for Quantum ESPRESSO.
@@ -178,6 +194,33 @@ system_prompts:
     - Suggest defaults or examples in questions (e.g., "Which k-point spacing? (default: 0.03 Ang^-1)")
 
     Provide brief context (1-2 sentences) explaining what is unclear or missing from the request.
+
+  # Tool selection prompt for BaseNode._propose_tool_evidence
+  tool_selection_prompt: |
+    Tool Selection (ReAct).
+
+    - Output ToolSelectionReAct:
+      * thought: ≤2 sentences on the safe frontier and deferrals.
+      * act: largest safe batch ONLY, ordered via 1..N; brief reason (≤12 words); no params.
+      * deferred: remaining tools with wait_for preconditions and brief reason.
+    - Include duplicates in act if a tool must run multiple times.
+    - If nothing runnable now, act = [] and explain why in thought.
+
+  # Tool execution prompt - injected before LLM parameter inference
+  tool_execution_prompt: |
+    Tool Execution.
+
+    - Execute exactly and only the 'act' items from the last ToolSelectionReAct, each the exact number of times (duplicates allowed and required). Do not add or omit tools.
+    - For each item, infer and supply a complete, valid parameter set from plan/materials/directives/workspace policy/resources and prior outputs. Use explicit values; no placeholders.
+    - Distinguish parameters across repeated calls (e.g., taskspaces, task IDs, structures).
+    - Do NOT execute 'deferred' items; they are for planning only.
+    - Maintain the prepare_phase policies (taskspace, structure/PP precedence, input → scheduling order).
+    - After finishing this batch, stop; selection will run again next.
+
+    Example: If selected tools are [make_input, make_input, emit_single]:
+    - You MUST call make_input TWICE (once for each material/task)
+    - You MUST call emit_single ONCE
+    - Each call should have different appropriate parameters
 
 # Unified summary prompt for all phases
 summary_prompt: |

@@ -183,3 +183,45 @@ class ClarifyResult(BaseModel):
             "Helps user understand why clarification is needed."
         )
     )
+
+
+# Define constrained tool names (all possible tools across all phases)
+ToolName = Literal[
+    "make_input", "read_structure", "scan_pseudopotentials",
+    "search_materials_project", "emit_single", "fs_taskspace",
+    "python_exec_structure", "collect_xml_outputs",
+    "query_qe_outputs", "python_exec_plot"
+]
+
+
+class ActItem(BaseModel):
+    """One tool call to execute in this batch (no params here)."""
+    tool_name: ToolName = Field(description="Exact tool name to call")
+    reason: Optional[str] = Field(
+        default=None,
+        description="≤12 words: why this tool is in the current safe batch"
+    )
+
+
+class DeferredItem(BaseModel):
+    """Tools intentionally deferred to later cycles and why."""
+    tool_name: ToolName = Field(description="Exact tool name to defer")
+    wait_for: List[str] = Field(
+        description="Outputs or preconditions needed before this tool can run (e.g., 'structure', 'pp_map', 'inputs', 'taskspace')"
+    )
+    reason: Optional[str] = Field(
+        default=None,
+        description="≤12 words: why it's not safe/runnable in this batch"
+    )
+
+
+class ToolSelectionReAct(BaseModel):
+    """
+    ReAct-style selection:
+    - thought: deliberate reasoning
+    - act: the largest safe batch of tool calls to execute now (can run in parallel)
+    - deferred: tools deliberately postponed with explicit dependencies
+    """
+    thought: str = Field(description="Deliberate reasoning: goal, current facts, safe-batch check")
+    act: List[ActItem] = Field(default_factory=list, description="List of tools to run now (can execute in parallel)")
+    deferred: List[DeferredItem] = Field(default_factory=list, description="Tools to run later with reasons")

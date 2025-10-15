@@ -27,24 +27,11 @@ class SessionFileCallbackHandler(BaseCallbackHandler):
         super().__init__()
         self.log_path = log_path
 
-        # Create workspace-specific logger for LLM I/O (prevents handler accumulation)
-        self.logger = logging.getLogger(f"cz_agent.llm_io.{log_path.parent.name}")
-        
-        # Only add file handler if it doesn't exist
-        file_handler_exists = any(
-            isinstance(handler, logging.FileHandler) and 
-            getattr(handler, 'baseFilename', None) == str(log_path.resolve())
-            for handler in self.logger.handlers
-        )
-        
-        if not file_handler_exists:
-            file_handler = logging.FileHandler(log_path, mode='a')
-            file_handler.setLevel(logging.INFO)
-            file_handler.setFormatter(logging.Formatter('%(asctime)s - %(message)s'))
-            self.logger.addHandler(file_handler)
-            self.logger.setLevel(logging.INFO)
-            # Prevent propagation to root logger to avoid duplicate entries
-            self.logger.propagate = False
+        # Create workspace-specific logger for LLM I/O (child of workspace logger)
+        # Inherits FileHandler from parent (cz_agent.{workspace_name})
+        self.logger = logging.getLogger(f"cz_agent.{log_path.parent.name}.llm_io")
+        self.logger.setLevel(logging.INFO)
+        # Note: No file handler needed - inherits from parent logger
     
     def on_llm_start(
         self, 
@@ -182,17 +169,20 @@ class AgentGraph:
         if not self.llm:
             raise ValueError(f"Failed to initialize LLM for provider: {llm_provider}")
         
-        # Initialize session callback handler 
+        # Initialize session callback handler
         self.session_callback_handler = None
-        
-        # Initialize nodes
-        self.plan_node = PlanNode(llm=self.llm, config=self.config)
-        self.prepare_node = PrepareNode(llm=self.llm, config=self.config)
-        self.postrun_node = PostrunNode(llm=self.llm, config=self.config)
-        self.archive_node = ArchiveNode(llm=self.llm, config=self.config)
-        
+
+        # Store workspace name (will be set during _setup_environment)
+        self.workspace_name = "default"
+
+        # Initialize nodes with default workspace_name (will be updated later)
+        self.plan_node = PlanNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
+        self.prepare_node = PrepareNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
+        self.postrun_node = PostrunNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
+        self.archive_node = ArchiveNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
+
         # Initialize single universal gate node with LLM and config
-        self.gate_node = GateNode(llm=self.llm, config=self.config)
+        self.gate_node = GateNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
         
         # Build the graph
         self.graph = self._build_graph()
@@ -376,6 +366,18 @@ class AgentGraph:
         log_path = Path(workspace) / "session.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
+        # Extract workspace name for logger namespacing
+        workspace_name = log_path.parent.name
+
+        # Update workspace_name for all nodes (enables workspace-aware logging)
+        if self.workspace_name != workspace_name:
+            self.workspace_name = workspace_name
+            self.plan_node.workspace_name = workspace_name
+            self.prepare_node.workspace_name = workspace_name
+            self.postrun_node.workspace_name = workspace_name
+            self.archive_node.workspace_name = workspace_name
+            self.gate_node.workspace_name = workspace_name
+
         # Setup session callback handler for LLM I/O logging if not already set
         if self.session_callback_handler is None:
             # Always append to existing log (never truncate)
@@ -384,7 +386,7 @@ class AgentGraph:
 
         # Configure logging to always include file handler for other events
         # Use workspace-specific logger (not global root) to prevent handler accumulation
-        root_logger = logging.getLogger(f"cz_agent.{log_path.parent.name}")
+        root_logger = logging.getLogger(f"cz_agent.{workspace_name}")
         file_handler_exists = any(
             isinstance(handler, logging.FileHandler) and
             getattr(handler, 'baseFilename', None) == str(log_path.resolve())
@@ -434,7 +436,7 @@ class AgentGraph:
             config["callbacks"] = [self.session_callback_handler]
 
         import logging
-        logger = logging.getLogger("cz_agent.session")
+        logger = logging.getLogger(f"cz_agent.{self.workspace_name}.session")
 
         try:
 

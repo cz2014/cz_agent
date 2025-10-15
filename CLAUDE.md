@@ -68,7 +68,7 @@ project-root/
 │   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── state.py     # LangGraph state schema with reducers and artifact encoding
-│   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis)
+│   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem)
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
@@ -236,6 +236,46 @@ None → propose tools → "await_approval" → user approves → None → run t
                           ↑                                           |
                           └── user requests changes ←────────────────┘
 ```
+
+## PlanNode Intelligent Routing
+
+PlanNode uses a router-first approach to handle ambiguous or incomplete user requests:
+
+**Router Decision Flow:**
+1. **"plan"** - Clear intent, sufficient details → generate plan directly
+2. **"clarify"** - Ambiguous/missing info → ask questions via interrupt
+3. **"query"** - Needs RAG lookup (Step 2+, currently falls back to plan)
+
+**Clarification Interrupt:**
+- Uses ClarifyResult schema with 1-5 specific questions
+- Interrupt type: "clarification" (distinguished by absence of phase_proposed_calls)
+- After user responds, router re-evaluates (not direct to plan generation)
+
+**Database Awareness:**
+- PREPARE/POSTRUN phases receive database context via system message
+- Lists available calc_ids to prevent invalid data_keys usage
+- Uses QEOutputStore.list_available_calculations()
+
+## Two-Stage Tool Execution
+
+Tool execution uses a two-stage flow to minimize token usage and improve reliability:
+
+**Stage 1: Tool Selection (Lightweight)**
+- Uses ToolSelectionReAct schema with ReAct pattern: thought → act → deferred
+- ActItem: Tools to run now (can execute in parallel)
+- DeferredItem: Tools postponed with explicit dependencies (wait_for)
+- LLM sees only tool names + short descriptions (no full schemas)
+
+**Stage 2: Parameter Inference (Focused)**
+- Dynamic binding: `_dynamical_binding_tools()` binds only selected tools
+- Coverage validation: `_invoke_tool_llm_with_coverage()` ensures all tools called
+- Retry logic: Up to MAX_TOOL_PROMPT_RETRIES (from config) with minimal feedback
+- Failure handling: Returns to await_approval on retry exhaustion
+
+**Benefits:**
+- Reduced context size (no unused tool schemas)
+- Better parameter inference (focused context)
+- Explicit dependency tracking (deferred items)
 
 ## Streamlined Logging System
 
