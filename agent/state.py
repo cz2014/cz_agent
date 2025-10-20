@@ -117,7 +117,7 @@ class AgentState(TypedDict):
     local_messages: Annotated[Sequence[BaseMessage], add_messages]
 
     # Generic phase sub-flow control (for all phases)
-    phase_step: Union[Literal['await_approval', 'finalize'], None]
+    phase_step: Union[Literal['await_approval', 'await_evidence_review', 'finalize'], None]
     phase_proposed_calls: Optional[List[dict]]  # Store raw tool_calls from LLM
 
     # RAG routing state (Step 1+)

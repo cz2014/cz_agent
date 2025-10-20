@@ -2,6 +2,10 @@
 
 **Comprehensive Implementation Guide for Step 2: RAG Retrieval**
 
+> **IMPLEMENTATION NOTE**: The current implementation (mcp_tools/rag.py, mcp_tools/store.py) does NOT use `corpus_id`.
+> References to `corpus_id` in this design document should be considered as design notes for future multi-corpus
+> support, not the current implementation. The actual code uses a simpler single-corpus approach.
+
 ---
 
 ## Executive Summary
@@ -90,7 +94,7 @@ elif router_result.decision == "query":
 **Components**:
 - Query embeddings (Gemini gemini-embedding-001, task_type=RETRIEVAL_QUERY)
 - Vector similarity search (FAISS similarity_search)
-- Retrieval metrics (k_returned, top_score, unique_sources)
+- Retrieval metrics (k_returned, best_distance, unique_sources)
 
 **Flow**: Called when router decision = "query".
 
@@ -99,7 +103,7 @@ elif router_result.decision == "query":
 **Purpose**: Evaluate retrieval quality with binary success/failure decision and user interrupt.
 
 **Components**:
-- Heuristic quality checks (min_sources, min_top_score)
+- Heuristic quality checks (min_sources, max_distance_threshold)
 - Evidence persistence (SQL table: rag_evidence in workspace.db)
 - Extractive summarization for UI display (non-LLM, first sentences)
 - User interrupt for review (phase_step="await_evidence_review")
@@ -143,7 +147,7 @@ rag:
   # Evidence gate thresholds (binary decision: success or failure)
   evidence_gate:
     min_sources: 1             # Minimum unique sources for success
-    min_top_score: 0.50        # Minimum similarity score for top result
+    max_distance_threshold: 0.50  # Maximum L2 distance for best match (lower = better, 0 = identical)
     max_evidence: 8            # Maximum evidence records to save
 ```
 
@@ -721,11 +725,11 @@ class RAGRetriever:
             metrics = {
                 "k_requested": k,
                 "k_returned": len(documents),
-                "top_score": max(scores) if scores else 0.0,
+                "best_distance": min(scores) if scores else float('inf'),
                 "unique_sources": len(set(sources))
             }
 
-            logger.info(f"[RAG] Retrieved {len(documents)} documents. Top score: {metrics['top_score']:.3f}")
+            logger.info(f"[RAG] Retrieved {len(documents)} documents. Best distance: {metrics['best_distance']:.3f}")
 
             return ResultEnvelope(
                 ok=True,
@@ -767,7 +771,7 @@ class RAGRetriever:
 
         # C.1 - Heuristic quality checks
         min_sources = self.gate_config.get('min_sources', 1)
-        min_top_score = self.gate_config.get('min_top_score', 0.50)
+        max_distance_threshold = self.gate_config.get('max_distance_threshold', 0.50)
 
         # Binary decision logic (no retry)
         if metrics['k_returned'] == 0:
@@ -785,12 +789,12 @@ class RAGRetriever:
             }
 
         elif (metrics['unique_sources'] >= min_sources and
-              metrics['top_score'] >= min_top_score):
+              metrics['best_distance'] <= max_distance_threshold):
             # Success criteria met
             outcome = "success"
             reasons = [
                 f"{metrics['k_returned']} documents retrieved",
-                f"Top score {metrics['top_score']:.2f}",
+                f"Best distance {metrics['best_distance']:.2f}",
                 f"{metrics['unique_sources']} unique sources"
             ]
         else:
@@ -798,7 +802,7 @@ class RAGRetriever:
             outcome = "failure"
             reasons = [
                 f"Quality below threshold",
-                f"Score {metrics['top_score']:.2f} < {min_top_score} or sources {metrics['unique_sources']} < {min_sources}"
+                f"Distance {metrics['best_distance']:.2f} > {max_distance_threshold} or sources {metrics['unique_sources']} < {min_sources}"
             ]
             ui_response = f"Retrieved {metrics['k_returned']} documents but quality scores are below threshold. Consider refining your query."
 
@@ -1268,7 +1272,7 @@ def rag_config():
         },
         "evidence_gate": {
             "min_sources": 1,
-            "min_top_score": 0.50,
+            "max_distance_threshold": 0.50,
             "max_evidence": 8
         }
     }
@@ -1312,7 +1316,7 @@ def test_retrieval(temp_workspace, rag_config):
     assert result.ok, f"Retrieval failed: {result.errors}"
     assert len(result.data['results']) > 0
     assert result.data['metrics']['k_returned'] > 0
-    assert result.data['metrics']['top_score'] >= 0
+    assert result.data['metrics']['best_distance'] >= 0
 
 
 def test_evidence_gate_success(temp_workspace, rag_config):
@@ -1350,8 +1354,8 @@ def test_evidence_gate_failure(temp_workspace, rag_config):
     if not os.environ.get('GOOGLE_API_KEY'):
         pytest.skip("GOOGLE_API_KEY not set")
 
-    # Set high threshold to trigger failure
-    rag_config['evidence_gate']['min_top_score'] = 0.95
+    # Set low threshold to trigger failure (lower distance = better match)
+    rag_config['evidence_gate']['max_distance_threshold'] = 0.01
 
     retriever = RAGRetriever(rag_config, temp_workspace)
     retriever.ensure_index_ready()

@@ -1,4 +1,9 @@
-Absolutely—here’s a reorganized, **three-part** design that matches your flow and your “first‑step” constraints (single retriever, Gemini embeddings, **no fusion**, **no cross‑encoder re‑rank**, **no compression** in the evidence gate).
+Absolutely—here's a reorganized, **three-part** design that matches your flow and your "first‑step" constraints (single retriever, Gemini embeddings, **no fusion**, **no cross‑encoder re‑rank**, **no compression** in the evidence gate).
+
+> **IMPLEMENTATION NOTE**: The current implementation (mcp_tools/rag.py, mcp_tools/store.py) does NOT use `corpus_id`.
+> This design document shows the original concept with multi-corpus support, but the actual code uses a simpler
+> single-corpus approach with FAISS (not PGVector). All references to `corpus_id` below should be considered
+> as design notes for future multi-corpus support, not the current implementation.
 
 ---
 
@@ -109,7 +114,7 @@ FUNCTION RAG_RETRIEVE(query, corpus_id, k_top=8):
   metrics = {
     "k_requested": k_top,
     "k_returned": len(results),
-    "top_score": max(results.map(score), default=0),
+    "best_distance": min(results.map(score), default=inf),  # L2 distance, lower = better
     "unique_sources": COUNT_UNIQUE(results.map(meta.source))
   }
 
@@ -151,12 +156,12 @@ FUNCTION EVIDENCE_GATE(retrieval_payload, query, corpus_id, retry_count, limits)
 
   # C.1 – fast heuristics to judge quality
   min_sources = limits.get("min_sources", 1)
-  min_top_score = limits.get("min_top_score", 0.50)
+  max_distance_threshold = limits.get("max_distance_threshold", 0.50)
 
   decision = "fail"
   if metrics.k_returned == 0:
       decision = "retry" if retry_count < 2 else "fail"
-  else if (metrics.unique_sources >= min_sources) AND (metrics.top_score >= min_top_score):
+  else if (metrics.unique_sources >= min_sources) AND (metrics.best_distance <= max_distance_threshold):
       decision = "success"
   else:
       decision = "retry" if retry_count < 2 else "fail"
@@ -195,7 +200,7 @@ FUNCTION EVIDENCE_GATE(retrieval_payload, query, corpus_id, retry_count, limits)
 **Human‑readable settings (Part C)**
 
 * Decision logic: **heuristics** (no LLM)
-* Thresholds: **min_sources=1**, **min_top_score=0.50** (tune with evals)
+* Thresholds: **min_sources=1**, **max_distance_threshold=0.50** (L2 distance, lower = better; tune with evals)
 * Retry policy: **increase Top‑K** (e.g., 8 → 16 → 24)
 * Compression: **none** (per your first step)
 * Evidence stored fields: **`key_id` (UUID), summary (extractive), raw_text, score, source, page, doc_id, query, corpus_id, ts`**

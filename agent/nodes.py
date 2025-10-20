@@ -783,11 +783,14 @@ class GateNode(BaseNode):
         # Map (action, interrupt_type) to message templates
         messages = {
             ("proceed", "clarification"): "User skipped clarification and proceeded with assumptions.",
-            ("refine", "clarification"): f"User provided clarification: {feedback}",
+            ("refine", "clarification"): "User provided clarification",
             ("proceed", "tool_approval"): "User approved the proposed tools.",
-            ("refine", "tool_approval"): f"User rejected the tool proposal with feedback: {feedback}",
+            ("refine", "tool_approval"): "User rejected the tool proposal",
+            ("proceed", "evidence_review"): "User accepted retrieved evidence and will proceed with context.",
+            ("refine", "evidence_review"): "User requested evidence retrieval refinement",
+            ("quit", "evidence_review"): "User quit from evidence review.",
             ("proceed", "phase_transition"): "User approved phase transition.",
-            ("refine", "phase_transition"): f"User requested refinement: {feedback}",
+            ("refine", "phase_transition"): "User requested refinement",
             ("back", "phase_transition"): "User requested to go back to previous phase.",
             ("quit", "clarification"): "User quit from clarification.",
             ("quit", "tool_approval"): "User quit from tool approval.",
@@ -808,11 +811,15 @@ class GateNode(BaseNode):
         current_phase = state.get("phase", "PLAN")
         phase_step = state.get("phase_step")
 
-        # Check for approval interrupt - distinguish clarification vs tool approval
+        # Check for approval interrupt - distinguish clarification vs tool approval vs evidence review
         if phase_step == "await_approval":
             # Distinguish by presence of phase_proposed_calls
             has_tools = bool(state.get("phase_proposed_calls"))
             interrupt_type = "tool_approval" if has_tools else "clarification"
+            next_phase = current_phase  # Stay in current phase
+        elif phase_step == "await_evidence_review":
+            # Evidence review interrupt (RAG)
+            interrupt_type = "evidence_review"
             next_phase = current_phase  # Stay in current phase
         elif phase_step == "finalize":
             # Normal phase transition
@@ -831,7 +838,7 @@ class GateNode(BaseNode):
             "current_phase": current_phase,
             "next_phase": next_phase or "END",  # Ensure next_phase is never None
             "ui_response": ui_response,
-            "options": self._get_options(interrupt_type, current_phase, next_phase or "END")
+            "options": self._get_options(state, interrupt_type, current_phase, next_phase or "END")
         })
         
         # Check if it's the interrupt Command or user response
@@ -841,7 +848,7 @@ class GateNode(BaseNode):
         # Use unified _route for all routing
         return self._route(user_response, state, interrupt_type, current_phase, next_phase or "END")
     
-    def _get_options(self, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
+    def _get_options(self, state: AgentState, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Get interrupt-specific options."""
         if interrupt_type == "clarification":
             return {
@@ -854,6 +861,13 @@ class GateNode(BaseNode):
                 "enter": "Approve and execute",
                 "text": "Provide feedback to refine",
                 "q": "More options"  # Consistent with other phases
+            }
+        elif interrupt_type == "evidence_review":
+            # Always allow all 3 options - let user decide
+            return {
+                "enter": "Proceed with current context",
+                "text": "Refine retrieval query",
+                "q": "Quit"
             }
         elif current_phase == "ARCHIVE":
             return {
@@ -955,6 +969,47 @@ class GateNode(BaseNode):
             # quit
             return {"phase": "END"}
 
+        # ===== Evidence Review (RAG) =====
+        if interrupt_type == "evidence_review":
+            # Validate state
+            if phase_step != "await_evidence_review" or has_tools:
+                _fail("Evidence review requires phase_step='await_evidence_review' and no proposed tools.")
+
+            # Validate action
+            if action not in {"proceed", "refine", "quit"}:
+                _fail(f"Unsupported action for evidence_review: {action!r}. Use proceed/refine/quit.")
+
+            # Handle actions
+            if action == "proceed":
+                # User accepts current context (collective summary already in local_messages)
+                logger.info("[GATE] Evidence review: user proceeding with current context")
+                user_action_msg = self._format_user_action_message(action, interrupt_type)
+
+                return {
+                    "phase": current_phase,
+                    "phase_step": None,  # Clear to resume routing
+                    "local_messages": [SystemMessage(content=user_action_msg)]
+                }
+
+            if action == "refine":
+                # User provides guidance for query adjustment
+                feedback = user_response.get("feedback", "")
+                logger.info("[GATE] Evidence review: user requested refinement")
+                user_action_msg = self._format_user_action_message(action, interrupt_type, feedback)
+
+                return {
+                    "phase": current_phase,
+                    "phase_step": None,  # Clear to resume routing
+                    "local_messages": [
+                        SystemMessage(content=user_action_msg),
+                        HumanMessage(content=feedback)
+                    ]
+                }
+
+            # action == "quit"
+            logger.info("[GATE] Evidence review: user quit")
+            return {"phase": "END"}
+
         # ===== Phase transition =====
         if interrupt_type == "phase_transition":
             if phase_step != "finalize":
@@ -1028,7 +1083,26 @@ class PlanNode(BaseNode):
 
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None, workspace_name: str = "default"):
         super().__init__("plan", llm, config, workspace_name)
-    
+
+        # Initialize RAG retriever (lazy loading)
+        self._rag_retriever = None
+
+    def _get_rag_retriever(self, workspace: str):
+        """Lazy initialization of RAG retriever.
+
+        Args:
+            workspace: Workspace directory for evidence storage
+
+        Returns:
+            RAGRetriever instance
+        """
+        if self._rag_retriever is None:
+            from mcp_tools.rag import RAGRetriever
+            rag_config = self._get_config("rag")
+            self._rag_retriever = RAGRetriever(rag_config, workspace)
+
+        return self._rag_retriever
+
     def execute(self, state: AgentState) -> dict:
         """Enhanced plan generation with intelligent routing.
 
@@ -1060,10 +1134,8 @@ class PlanNode(BaseNode):
             return self._handle_clarify(state, router_result, pending_local_msgs)
 
         elif router_result.decision == "query":
-            # Step 2+: RAG retrieval
-            # For Step 1: Fall back to direct plan generation
-            logger.info("[PLAN] Query decision received, but RAG not implemented. Falling back to direct planning.")
-            return self._generate_plan_with_context(state, pending_local_msgs)
+            # RAG retrieval with evidence gate (Step 2+)
+            return self._handle_query(state, router_result, pending_local_msgs)
 
         else:  # decision == "plan"
             # Clear input, generate plan directly
@@ -1180,6 +1252,94 @@ class PlanNode(BaseNode):
         lines.append("\n*Provide answers in your next message*")
 
         return "\n".join(lines)
+
+    def _handle_query(self, state: AgentState, router_result: RouterResult, pending_local_msgs: List) -> dict:
+        """Handle RAG retrieval with evidence gate and user interrupt.
+
+        Binary success/failure flow - no automatic retry.
+        After evidence gate, ALWAYS interrupt for user review.
+
+        Args:
+            state: Current agent state
+            router_result: Router decision (should have decision='query')
+            pending_local_msgs: Local staging area for messages (mutable list)
+
+        Returns:
+            State update dict with interrupt for evidence review
+        """
+        # Get RAG retriever
+        retriever = self._get_rag_retriever(state['workspace'])
+
+        # Use immediate_query from router result
+        query = router_result.immediate_query
+        if not query:
+            raise ValueError("RouterResult with decision='query' must provide immediate_query")
+
+        # Retrieve documents
+        logger.info(f"[PLAN] RAG retrieval for query: {query[:100]}...")
+        retrieval_result = retriever.retrieve(query, k=None)  # Uses default top_k from config
+
+        if not retrieval_result.ok:
+            # Retrieval failed (infrastructure error) - interrupt user with error
+            error_msg = f"RAG retrieval infrastructure error: {', '.join(retrieval_result.errors)}"
+            logger.error(f"[PLAN] {error_msg}")
+
+            # Add error context to pending messages
+            error_context = SystemMessage(
+                content=f"RAG Retrieval Error: {error_msg}. No documentation retrieved."
+            )
+            pending_local_msgs.append(error_context)
+
+            # Prepare user-facing error message
+            ui_response = "Retrieval system error. Check configuration and try again."
+
+            # Trigger interrupt for user decision
+            return {
+                "phase": "PLAN",
+                "phase_step": "await_evidence_review",
+                "ui_response": ui_response,
+                "local_messages": pending_local_msgs,
+                # Will interrupt and wait for user decision
+            }
+
+        # Evaluate with evidence gate (pass LLM for summarization)
+        evidence_result = retriever.evidence_gate(retrieval_result.data, llm=self.llm)
+
+        # Add gate result to logging
+        logger.info(
+            f"[PLAN] Evidence gate: outcome={evidence_result['outcome']}, "
+            f"summary={evidence_result['evidence_summary']}"
+        )
+
+        # Add immediate and deferred queries to local messages for agent awareness
+        if router_result.deferred_queries:
+            deferred_list = "\n".join(f"  - {q}" for q in router_result.deferred_queries)
+            deferred_info = f"\n\nDeferred Queries (to ask later if needed):\n{deferred_list}"
+        else:
+            deferred_info = "\n\nDeferred Queries: None"
+
+        query_msg = HumanMessage(content=f"RAG Immediate Query: {query}{deferred_info}")
+        pending_local_msgs.append(query_msg)
+
+        # Extract collective summary and add to context
+        collective_summary = evidence_result.get('evidence_summary', '')
+        summary_context = SystemMessage(
+            content=f"Retrieved Documentation Summary:\n{collective_summary}"
+        )
+        pending_local_msgs.append(summary_context)
+
+        # Extract user-facing response
+        ui_response = evidence_result.get('response', 'Retrieved documentation context.')
+
+        # Trigger interrupt for user decision (collective summary already in context)
+        # User will see ui_response and decide: proceed/refine/quit
+        return {
+            "phase": "PLAN",
+            "phase_step": "await_evidence_review",
+            "ui_response": ui_response,
+            "local_messages": pending_local_msgs,
+            # Will interrupt and wait for user decision (handled by GateNode)
+        }
 
     def _generate_plan_with_context(self, state: AgentState, pending_local_msgs: List) -> dict:
         """Generate workflow plan from current context.

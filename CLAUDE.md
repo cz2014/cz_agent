@@ -55,6 +55,82 @@ Configuration in `profiles/llm_config.yaml` uses `${VAR}` syntax to reference en
 - **No backward compatibility compromises**: When refactoring, prioritize clean design over backward compatibility. Update all affected code immediately rather than maintaining multiple code paths or fallback mechanisms. If existing code conflicts with the new design, revise the existing code.
 - **No emojis in code**: Do not use emojis in any code files, comments, logging output, or test output. Use plain text descriptions instead (e.g., "ERROR:" instead of "❌", "WARNING:" instead of "⚠️", "DONE" instead of "✅")
 
+### Fail-Fast and Error Handling Principles
+
+Follow these guidelines to ensure clear, debuggable error handling:
+
+**1. Fail-fast on user configuration errors**
+- Missing API keys, configuration values, or required files should raise exceptions immediately at function entry
+- Use `ValueError` or `KeyError` with clear messages identifying the exact missing requirement
+- Example: `raise ValueError("EMBEDDING_API_KEY environment variable not set")`
+- **Why**: User errors should be caught before any expensive operations (API calls, file I/O)
+
+**2. No defensive try-except wrappers**
+- Do NOT wrap entire functions in broad `try-except` blocks that return `ok=False`
+- Errors should propagate naturally to the caller
+- Exception: Keep specific try-except blocks for intentional fallback logic (see #3)
+- **Why**: Broad exception handlers mask real errors and make debugging harder
+
+**3. Hoist shared logic to function tops**
+- Config retrieval, API key validation, and shared setup should happen once at function entry
+- If logic is needed by multiple branches (if/else), move it before the branch point
+- **Why**: Eliminates code duplication, ensures validation happens early, makes control flow clearer
+
+**4. Only catch exceptions for specific fallback behavior**
+- Keep try-except blocks ONLY when you have intentional fallback/retry logic
+- Add comments explaining the fallback strategy
+- Example: Try to load cached index → if fails, rebuild from scratch
+- **Why**: Makes intentional error handling explicit and separates it from bugs
+
+**5. Clear error messages with context**
+- Include the missing key path: `Configuration key 'indexing -> chunk_size' not found`
+- Reference where to fix it: `Please verify your configuration file at profiles/llm_config.yaml`
+- Specify the environment variable: `EMBEDDING_API_KEY environment variable not set`
+- **Why**: Users can immediately identify and fix the issue
+
+**Example from mcp_tools/rag.py:**
+
+```python
+# GOOD: Fail-fast with clear error
+def _build_index(self):
+    # Get API key at function entry (needed by all branches)
+    api_key = resolve_env_var(self._get_config('api_key'))
+    if not api_key:
+        raise ValueError("EMBEDDING_API_KEY environment variable not set")
+
+    embedding_model = self._get_config('indexing', 'embedding_model')
+    output_dim = self._get_config('indexing', 'output_dimensionality')
+
+    # Try to load existing index (specific fallback logic)
+    if self._index_path.exists():
+        try:
+            self._vectorstore = FAISS.load_local(...)
+            return ResultEnvelope(ok=True, ...)
+        except Exception as e:
+            logger.warning(f"Failed to load index: {e}. Rebuilding...")
+            # Fall through to rebuild
+
+    # Build index (no wrapper - let errors propagate)
+    embedder = GoogleGenerativeAIEmbeddings(...)
+    self._vectorstore = FAISS.from_documents(...)
+    return ResultEnvelope(ok=True, ...)
+
+# BAD: Defensive wrapper that masks errors
+def _build_index(self):
+    try:
+        # ... entire function logic
+        return ResultEnvelope(ok=True, ...)
+    except Exception as e:
+        logger.exception("Index building failed")
+        return ResultEnvelope(ok=False, errors=[str(e)])
+```
+
+**Benefits:**
+- Clearer errors: Missing API keys and config issues fail immediately with precise messages
+- Simpler code: Eliminates defensive error handling and code duplication
+- Better debuggability: Errors show exact source instead of being masked by broad exception handlers
+- Faster failure: User errors detected at function entry, not deep in execution
+
 ## LangGraph best practices
 - **State management**: No direct state mutation - build update dictionaries and let LangGraph reducers handle merging. 
 - **State update**: Nodes return partial state updates (dict) instead of full state objects; trust reducers to handle merging

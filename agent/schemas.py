@@ -146,16 +146,27 @@ class RouterResult(BaseModel):
             "- 'query': Request requires looking up latest info, best practices, or examples"
         )
     )
+
     reasons: List[str] = Field(
         description="1-3 concise reasons justifying this routing decision",
         min_length=1,
         max_length=3
     )
-    queries: List[str] = Field(
+
+    immediate_query: Optional[str] = Field(
+        default=None,
+        description=(
+            "The **single, most important query** to execute *now*. "
+            "This field is **required** if decision='query' and must be 'None' otherwise."
+        )
+    )
+
+    deferred_queries: List[str] = Field(
         default=[],
         description=(
-            "Proposed search queries for RAG retrieval (only when decision='query'). "
-            "Leave empty for 'plan' or 'clarify' decisions."
+            "A list of *other* relevant follow-up questions to ask in the *future*, "
+            "after 'immediate_query' is answered. Use this to break down complex "
+            "information needs."
         )
     )
 
@@ -225,3 +236,66 @@ class ToolSelectionReAct(BaseModel):
     thought: str = Field(description="Deliberate reasoning: goal, current facts, safe-batch check")
     act: List[ActItem] = Field(default_factory=list, description="List of tools to run now (can execute in parallel)")
     deferred: List[DeferredItem] = Field(default_factory=list, description="Tools to run later with reasons")
+
+
+class EvidenceRecord(BaseModel):
+    """Single retrieved document with metadata.
+
+    Represents one chunk of text retrieved from the corpus.
+    Used in retrieval pipeline and evidence gate evaluation.
+    """
+    key_id: str = Field(description="Unique identifier (UUID) for this evidence record")
+    doc_id: str = Field(description="Source document identifier")
+    source: str = Field(description="Source URL or file path")
+    chunk_index: int = Field(description="Chunk index within document")
+    score: float = Field(description="Similarity score from vector search (0-1)")
+    summary_text: str = Field(description="LLM-generated one-line summary (<=120 chars)")
+    raw_text: str = Field(description="Full chunk text")
+
+
+class EvidenceSummaries(BaseModel):
+    """LLM-generated summaries for RAG evidence."""
+
+    per_chunk_summaries: List[str] = Field(
+        description="One-line summary for each chunk (<=120 chars), in order"
+    )
+
+    collective_summary: str = Field(
+        description="2-3 sentence synthesis across all chunks"
+    )
+
+
+class EvidenceResult(BaseModel):
+    """Evidence gate decision outcome with binary success/failure.
+
+    After evaluation, system interrupts for user review.
+    User decides next action (proceed/refine/quit).
+    """
+    outcome: Literal["success", "failure"] = Field(
+        description=(
+            "Gate decision:\n"
+            "- 'success': Sufficient quality evidence retrieved\n"
+            "- 'failure': Quality below threshold or no results"
+        )
+    )
+    reasons: List[str] = Field(
+        description="1-3 concise reasons for this outcome",
+        min_length=1,
+        max_length=3
+    )
+    evidence_keys: List[str] = Field(
+        default=[],
+        description="UUIDs of accepted evidence records (populated for 'success' only)"
+    )
+    evidence_summary: str = Field(
+        description=(
+            "Short summary of retrieved evidence for UI display. "
+            "Format: '3 documents: ecutwfc (cutoff energy), k_points (mesh density), ...'"
+        )
+    )
+    ui_response: str = Field(
+        description=(
+            "Message shown to user during interrupt. "
+            "Should be brief, no emojis, no 'you can...' suggestions."
+        )
+    )
