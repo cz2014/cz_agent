@@ -49,14 +49,21 @@ async def test_plan_direct_route_clear_input(temp_workspace):
     session_id = "test_clear_input"
     db_path = str(Path(workspace) / "agent_state.db")
 
-    # Clear, unambiguous input
-    user_input = "I want to carry out a scf calculation for MoS2 monolayer, use PPs in ./, and structure file is 'MoS2.cif'"
+    # Clear, complete input with all necessary parameters
+    user_input = (
+        "I want to carry out a scf calculation for MoS2 monolayer. "
+        "Use PBE pseudopotentials in ./, structure file is 'MoS2.cif'. "
+        "Use ecutwfc=50 Ry, k-spacing=0.03 1/Angstrom."
+    )
 
     print(f"\nUser input: {user_input}")
-    print("Expected: Direct route to plan generation (no clarification)")
+    print("Expected: Direct route to plan generation (bypasses clarification)")
 
-    # Mock: "q" to quit at phase transition, "q" again for options menu
-    with patch('rich.prompt.Prompt.ask', side_effect=["q", "q"]):
+    # Mock inputs:
+    # 1. Evidence review (if RAG triggered): proceed with enter
+    # 2. Plan review: "q" to quit
+    # 3. Options menu: "q" to confirm quit
+    with patch('rich.prompt.Prompt.ask', side_effect=["", "q", "q"]):
         app = CLIApp(workspace, session_id, db_path=db_path)
 
         try:
@@ -146,9 +153,13 @@ async def test_plan_clarify_route_ambiguous_input(temp_workspace):
         assert "mos2" in material["name"].lower(), "Should reference MoS2"
         assert material.get("structure_from") == "from_file", "Should use from_file"
 
-        # Check topology includes scf task
-        tasks = plan.get("topology", {}).get("tasks", [])
-        assert any("scf" in task["id"].lower() or task["engine"] == "pw.scf" for task in tasks), \
+        # Check immediate_task or deferred_tasks include scf task
+        # New schema: ComputationalPlan with immediate_task and deferred_tasks
+        immediate = plan.get("immediate_task", {})
+        deferred = plan.get("deferred_tasks", [])
+        all_tasks = [immediate] + deferred if immediate else deferred
+
+        assert any("scf" in task.get("id", "").lower() or task.get("task_type") == "scf" for task in all_tasks), \
             "Should include SCF task"
 
     print("Clarification answers processed")

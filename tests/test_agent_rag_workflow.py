@@ -217,7 +217,13 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
                 plan_data = json.load(pf)
                 f.write(f"Plan exists: True\n")
                 f.write(f"Materials: {len(plan_data.get('materials', []))}\n")
-                f.write(f"Calculations: {len(plan_data.get('calculations', []))}\n")
+                # New schema: ComputationalPlan with immediate_task and deferred_tasks
+                has_immediate = 'immediate_task' in plan_data
+                deferred_count = len(plan_data.get('deferred_tasks', []))
+                f.write(f"Immediate task: {plan_data.get('immediate_task', {}).get('id', 'N/A') if has_immediate else 'N/A'}\n")
+                f.write(f"Deferred tasks: {deferred_count}\n")
+                if 'model_parameters' in plan_data:
+                    f.write(f"Model parameters: {len(plan_data.get('model_parameters', []))}\n")
         else:
             f.write("Plan not generated\n")
         f.write("\n")

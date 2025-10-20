@@ -13,7 +13,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from .state import AgentState, encode_artifact, decode_artifact
 from .tools import get_tools_for_phase
-from .schemas import PlanAnalysis, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem
+from .schemas import ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -1364,29 +1364,29 @@ class PlanNode(BaseNode):
         )
 
         # Generate plan via LLM (inlined, no wrapper needed)
-        plan_analysis = self._invoke_structured_llm(
-            PlanAnalysis,
+        plan = self._invoke_structured_llm(
+            ComputationalPlan,
             conversation,
             context_info="(phase=PLAN)"
         )
 
         # Extract plan dict and add metadata
-        plan = plan_analysis.plan.model_dump()
-        plan["workspace"] = state["workspace"]
-        plan["timestamp"] = datetime.datetime.now().isoformat()
+        plan_dict = plan.model_dump()
+        plan_dict["workspace"] = state["workspace"]
+        plan_dict["timestamp"] = datetime.datetime.now().isoformat()
 
         # Save plan to file
         plan_path = Path(state["workspace"]) / "plan.json"
         with open(plan_path, 'w') as f:
-            json.dump(plan, f, indent=2)
+            json.dump(plan_dict, f, indent=2)
 
         # Format plan message (used for both UI and conversation history)
-        plan_msg = self._format_plan_with_questions(plan_analysis)
+        plan_msg = self._format_plan(plan)
         pending_local_msgs.append(AIMessage(content=plan_msg))
 
         # Return state update with plan data for gate
         return {
-            "plan": plan,
+            "plan": plan_dict,
             "artifacts": [encode_artifact('plan', str(plan_path))],
             "local_artifacts": [encode_artifact('plan', str(plan_path))],
             "ui_response": plan_msg,  # Same content as local_messages
@@ -1394,26 +1394,32 @@ class PlanNode(BaseNode):
             "phase_step": "finalize"  # Trigger phase transition
         }
 
-    def _format_plan_with_questions(self, plan_analysis: PlanAnalysis) -> str:
-        """Format plan summary with any clarifying questions."""
+    def _format_plan(self, plan: ComputationalPlan) -> str:
+        """Format plan summary for user display."""
         lines = []
-        
+
         # Show analysis
-        lines.append(f"**Analysis:** {plan_analysis.analysis}\n")
-        
-        # Show plan highlights
-        plan = plan_analysis.plan
-        lines.append(f"**Workflow:** {', '.join([t.id for t in plan.topology.tasks])}")
+        lines.append(f"**Analysis:** {plan.analysis}\n")
+
+        # Show immediate task and deferred tasks
+        all_task_ids = [plan.immediate_task.id] + [t.id for t in plan.deferred_tasks]
+        lines.append(f"**Workflow:** {' → '.join(all_task_ids)}")
+
+        # Show materials
         lines.append(f"**Materials:** {', '.join([m.name for m in plan.materials])}")
-        lines.append(f"**Confidence:** {plan_analysis.confidence:.0%}\n")
-        
-        # Show questions if any
-        if plan_analysis.questions:
-            lines.append("**Clarifying Questions:**")
-            for i, q in enumerate(plan_analysis.questions, 1):
-                lines.append(f"  {i}. {q}")
-            lines.append("\n*Consider these questions when providing feedback*")
-        
+
+        # Show immediate task details
+        lines.append(f"\n**Immediate Task:** {plan.immediate_task.id}")
+        lines.append(f"  - Software: {plan.immediate_task.software}")
+        lines.append(f"  - Type: {plan.immediate_task.task_type}")
+
+        # Show deferred tasks count
+        if plan.deferred_tasks:
+            lines.append(f"\n**Deferred Tasks:** {len(plan.deferred_tasks)} tasks planned")
+            for task in plan.deferred_tasks:
+                deps = f" (depends on: {', '.join(task.depends_on)})" if task.depends_on else ""
+                lines.append(f"  - {task.id}: {task.task_type}{deps}")
+
         return "\n".join(lines)
 
 

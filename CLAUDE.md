@@ -144,7 +144,7 @@ project-root/
 │   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── state.py     # LangGraph state schema with reducers and artifact encoding
-│   └── schemas.py   # Pydantic models for structured data (WorkflowPlan, PlanAnalysis, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem)
+│   └── schemas.py   # Pydantic models for structured data (ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem)
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management

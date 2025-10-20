@@ -32,7 +32,7 @@ class Structure(BaseModel):
 class MaterialQuery(BaseModel):
     """Query parameters for Materials Project search."""
     formula: Optional[str] = Field(None, description="Chemical formula e.g. 'MoS2'")
-    material_id: Optional[str] = Field(None, description="MP ID e.g. 'mp-1234', can be found in WorkflowPlan.materials.material_id")
+    material_id: Optional[str] = Field(None, description="MP ID e.g. 'mp-1234', can be found in ComputationalPlan.materials.material_id")
     band_gap: Optional[Tuple[float, float]] = Field(None, description="Band gap range (min, max) in eV")
     energy_above_hull: Optional[Tuple[float, float]] = Field(None, description="Energy above hull range in eV/atom")
     spacegroup_number: Optional[int] = Field(None, description="Space group number")

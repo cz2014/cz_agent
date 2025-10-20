@@ -5,16 +5,6 @@ from typing import List, Optional, Literal
 from pydantic import BaseModel, Field, constr
 
 
-# Define supported QE engines as Literal type
-Engine = Literal["pw.scf", "pw.nscf", "pw.relax", "pw.vc-relax", "pw.bands", "pw.md"]
-
-
-class MetaInfo(BaseModel):
-    """Metadata for workflow identification and versioning."""
-    id: str = Field(description="Unique identifier for this workflow (e.g. 'Si-exp-001')")
-    version: int = Field(default=1, description="Version number")
-
-
 class Resources(BaseModel):
     """Minimal HPC resource requirements for a task."""
     nodes: int = Field(default=1, description="Number of compute nodes")
@@ -22,12 +12,35 @@ class Resources(BaseModel):
     time: str = Field(default="02:00:00", description="Wall time limit (HH:MM:SS or D-HH:MM:SS)")
 
 
+class Materials(BaseModel):
+    """Material specification for calculations."""
+    name: str = Field(description="Material name (e.g. 'silicon', 'MoS2')")
+    structure_from: Literal["materials_project", "from_file", "fallback"] = Field(
+        description="Source of structure data: 'materials_project', 'from_file', 'fallback'"
+    )
+    structure_path: Optional[str] = Field(
+        default=None,
+        description="Path to structure file (if structure_from='from_file')"
+    )
+    material_id: Optional[str] = Field(
+        default=None,
+        description="Materials Project ID (if structure_from='materials_project')"
+    )
+
+
 class Task(BaseModel):
-    """Individual calculation task within workflow topology."""
-    id: str = Field(description="Unique task identifier (e.g. 'scf-mos2', 'rlx-1', 'bands-hse')")
-    engine: Engine = Field(description="QE operation token in the form '<executable>.<calculation>' (e.g., pw.scf means use pw.x with calculation type 'scf)")
-    depends_on: Optional[List[str]] = Field(
-        default=None, 
+    """A single, generalized computational task."""
+    id: str = Field(
+        description="Unique task identifier (e.g., '1-relax', '2-scf', '3-bands')"
+    )
+    software: Literal["QuantumESPRESSO", "VASP", "LAMMPS"] = Field(
+        description="Simulation package to use."
+    )
+    task_type: str = Field(
+        description="Type of calculation (e.g., 'relax', 'scf', 'bands', 'md-nve', 'phonon')"
+    )
+    depends_on: List[str] = Field(
+        default=[],
         description="List of task IDs that must complete before this task can run"
     )
     resources: Resources = Field(
@@ -36,60 +49,35 @@ class Task(BaseModel):
     )
 
 
-class Topology(BaseModel):
-    """Workflow topology defining task dependencies and execution order."""
-    tasks: List[Task] = Field(description="List of calculation tasks with unique IDs (e.g., tasks: [{id: 'rlx', engine: 'pw.x', depends_on: null}, {id: 'scf', engine: 'pw.x', depends_on: ['rlx']}, {id: 'nscf', engine: 'pw.x', depends_on: ['scf']}")
-
-
-class Materials(BaseModel):
-    """Material specification for calculations."""
-    name: str = Field(description="Material name (e.g. 'silicon', 'MoS2')")
-    structure_from: Literal["materials_project", "from_file", "fallback"] = Field(
-        description="Source of structure data: 'materials_project' (download from MP), 'from_file' (read local file), 'fallback' (let LLM decide)"
+class ComputationalPlan(BaseModel):
+    """
+    A high-level computational plan defining the immediate next step
+    and a blueprint for future tasks.
+    """
+    analysis: str = Field(
+        description="Brief summary of the user's scientific goal and key constraints"
     )
-    structure_path: Optional[str] = Field(
-        default=None,
-        description="Path to structure file when structure_from='from_file' (e.g., 'structures/MoS2.cif')"
+    materials: List[Materials] = Field(
+        description="List of material and structure specifications for the workflow"
     )
-    material_id: Optional[str] = Field(
-        default=None,
-        description="Materials Project ID when structure_from='materials_project' (e.g., 'mp-1018809')"
+    immediate_task: Task = Field(
+        description="The single, next calculation task to be prepared and executed."
     )
-
-
-class PPPath(BaseModel):
-    """Pseudopotential directory specification."""
-    path: str = Field(description="Path to directory containing pseudopotential files")
-    description: str = Field(description="Brief description (e.g., 'soc', 'pbe', 'oncv')")
-
-
-class WorkflowPlan(BaseModel):
-    """Structured workflow plan controlling the entire agent lifecycle."""
-    meta: MetaInfo = Field(description="Workflow metadata and identification")
-    objectives: List[str] = Field(description="Crisp end-goals. One objective per list item.")
-    topology: Topology = Field(description="Tasks topology for user's end goals")
-    materials: List[Materials] = Field(description="List of material and structure specifications")
-    pp_paths: Optional[List[PPPath]] = Field(
-        default=None,
-        description="List of pseudopotential directories with descriptions"
+    deferred_tasks: List[Task] = Field(
+        description="A list of all subsequent tasks that will be run in the future."
+    )
+    model_parameters: List[str] = Field(
+        default=[],
+        description=(
+            "List of required model potentials (e.g., 'Use SSSP PBE pseudopotentials', "
+            "'Use EAM force field for Al-Cu', 'VASP PBE_54 PAW potentials')"
+        )
     )
     directives: str = Field(
-        description="Compact free-text calculation guidance. Keep token-light (1–6 short lines). (e.g. 'Compare PBE vs LDA. Also run HSE06 (0.25 EXX). Turn SOC off. k_spacing <= 0.02 Ang-1. NBANDS ≈ 1.4x filled.')"
-    )
-
-
-class PlanAnalysis(BaseModel):
-    """LLM analysis of user request for workflow plan extraction."""
-
-    analysis: str = Field(description="Brief summary of the user's goal and the scientific/technical intent (2–4 sentences")
-    plan: WorkflowPlan = Field(description="Extracted workflow plan")
-    confidence: float = Field(
-        ge=0.0, le=1.0,
-        description="Confidence in the plan extraction (0-1)"
-    )
-    questions: Optional[List[str]] = Field(
-        default=None,
-        description="Clarifying questions if the request is ambiguous"
+        description=(
+            "Compact free-text guidance for calculation setup (1-6 short lines). "
+            "e.g. 'Compare PBE vs LDA. Use 'gate = .TRUE.'. k_spacing <= 0.02 Ang-1.'"
+        )
     )
 
 
