@@ -1,28 +1,39 @@
 """
-Quantum ESPRESSO input generation and output parsing tools.
+I/O tools for computational workflows: structure reading, input generation, and output parsing.
+
+This module provides:
+1. Structured input file generation (make_input) - namelists + cards schema
+2. Structure file reading (read_structure) - CIF, POSCAR, etc.
+3. Pseudopotential scanning (scan_pseudopotentials)
+4. Materials Project integration (search_materials_project)
+5. Output parsing and querying (collect_xml_outputs, query_qe_outputs)
+
+Design: Hybrid approach for input generation - LLM generates structured JSON,
+Python rendering guarantees correct syntax for QE/VASP/LAMMPS.
 """
 import os
 import re
-import yaml
-import numpy as np
-import qeschema  # For computational methods in collect_xml_outputs
-import xmltodict  # For XML to dict conversion
+import qeschema
+import xmltodict
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Union, Tuple
+from typing import Dict, List, Optional, Any, Union, Tuple, Literal
 from pydantic import BaseModel, Field
 
-from .core import ResultEnvelope
-from agent.llm_factory import resolve_config_path
+from .core import ResultEnvelope, resolve_path, validate_workspace_path
 
+
+# ============================================================================
+# SCHEMAS
+# ============================================================================
 
 class Atom(BaseModel):
     """Single atom in the structure."""
     element: str = Field(description="Chemical element symbol (e.g., 'Si', 'Mo', 'S')")
     position: List[float] = Field(description="Atomic position (fractional or cartesian coordinates)")
-    
+
 
 class Structure(BaseModel):
-    """Crystal structure for QE calculations."""
+    """Crystal structure for calculations."""
     atoms: List[Atom] = Field(description="List of atoms in the structure")
     cell_parameters: List[float] = Field(
         description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values)"
@@ -39,6 +50,26 @@ class MaterialQuery(BaseModel):
     crystal_system: Optional[str] = Field(None, description="Crystal system: Triclinic, Monoclinic, Orthorhombic, Tetragonal, Trigonal, Hexagonal, Cubic")
 
 
+class InputCard(BaseModel):
+    """Data block for simulation input files (e.g., ATOMIC_POSITIONS, K_POINTS)."""
+    name: str = Field(..., description="The exact name of the card/block (e.g., 'ATOMIC_POSITIONS').")
+    option: Optional[str] = Field(None, description="An optional setting for the card (e.g., 'crystal').")
+    data: str = Field(..., description="The multi-line, formatted text block for the card (e.g., coordinates).")
+
+
+class MakeInputSchema(BaseModel):
+    """Schema for structured input file generation."""
+    task_id: str = Field(..., description="The unique ID of the task this input is for (e.g., '1-scf-gated').")
+    software: Literal["QuantumESPRESSO", "VASP", "LAMMPS"] = Field(..., description="The simulation package this file is for.")
+    namelists: Dict[str, Dict[str, Any]] = Field(default_factory=dict, description="Key-value parameters, nested by section.")
+    cards: List[InputCard] = Field(default_factory=list, description="A list of all data 'cards' or blocks.")
+    base_path: str = Field(".", description="The base directory (taskspace) to write files into.")
+
+
+# ============================================================================
+# STRUCTURE I/O
+# ============================================================================
+
 def read_structure(file_path: str) -> ResultEnvelope:
     """
     Read crystal structure from file using pymatgen.
@@ -49,11 +80,10 @@ def read_structure(file_path: str) -> ResultEnvelope:
     Returns:
         ResultEnvelope containing Structure model
     """
-    _envelope_base = {"provenance": {"tool": "qe.read_structure", "version": "1.0"}}
+    _envelope_base = {"provenance": {"tool": "io.read_structure", "version": "1.0"}}
 
     try:
         from pymatgen.core import Structure as PymatgenStructure
-        from .core import resolve_path
 
         # Resolve path
         resolved_path = resolve_path(file_path)
@@ -61,7 +91,7 @@ def read_structure(file_path: str) -> ResultEnvelope:
         # Check existence
         if not resolved_path.exists():
             return ResultEnvelope(ok=False, errors=[f"Structure file not found: {file_path} (resolved to: {resolved_path})"], **_envelope_base)
-        
+
         # Read structure
         pmg_struct = PymatgenStructure.from_file(str(resolved_path))
 
@@ -69,7 +99,7 @@ def read_structure(file_path: str) -> ResultEnvelope:
         # Flatten cell parameters for Gemini compatibility
         lattice_matrix = pmg_struct.lattice.matrix
         flattened_cell = [float(val) for row in lattice_matrix for val in row]
-        
+
         structure = Structure(
             atoms=[
                 Atom(element=str(site.specie), position=list(site.frac_coords))
@@ -77,7 +107,7 @@ def read_structure(file_path: str) -> ResultEnvelope:
             ],
             cell_parameters=flattened_cell
         )
-        
+
         return ResultEnvelope(
             ok=True,
             data={
@@ -94,29 +124,27 @@ def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
     """
     Scan directory for QE pseudopotential files and create element mapping.
     Select appropriate PP directory from plan.pp_paths based on task requirements.
-    
+
     Args:
         pp_directory: Directory path containing .upf/.UPF files
-        
+
     Returns:
         ResultEnvelope containing pp_map: Dict[element, filename]
         Example: {"Mo": "Mo_ONCV_PBE-1.2.upf", "S": "S.pbe-n-rrkjus_psl.1.0.0.UPF"}
     """
     try:
-        from .core import resolve_path
-        
         pp_path = resolve_path(pp_directory)
         if not pp_path.exists():
             raise FileNotFoundError(f"Directory {pp_directory} does not exist (resolved to: {pp_path})")
-        
+
         # Find all .upf and .UPF files
         pp_files = list(pp_path.glob("*.upf")) + list(pp_path.glob("*.UPF"))
-        
+
         # Create element → filename mapping
         pp_map = {}
         # Pattern matches element at start: Mo.upf, Mo_ONCV_PBE-1.2.upf, Mo.pbe-spn-rrkjus_psl.1.0.0.UPF
         element_pattern = re.compile(r'^([A-Z][a-z]?)[\._\-]')
-        
+
         for pp_file in pp_files:
             filename = pp_file.name
             match = element_pattern.match(filename)
@@ -125,194 +153,541 @@ def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
                 # If multiple PPs for same element, prefer shorter names (simpler)
                 if element not in pp_map or len(filename) < len(pp_map[element]):
                     pp_map[element] = filename
-        
+
         # Check if any pseudopotentials were found
         if not pp_map:
             return ResultEnvelope(
                 ok=False,
                 errors=[f"No pseudopotential files found in directory: {pp_directory}"],
                 warnings=["Ensure directory contains .upf or .UPF files with element prefixes (e.g., Mo.upf, S_ONCV.UPF)"],
-                provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+                provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
             )
-        
+
         return ResultEnvelope(
             ok=True,
             data={
                 "pp_map": pp_map,
                 "summary": f"Found {len(pp_map)} pseudopotentials"
             },
-            provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+            provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
         )
     except Exception as e:
         return ResultEnvelope(
             ok=False,
             errors=[f"Failed to scan pseudopotentials: {str(e)}"],
-            provenance={"tool": "scan_pseudopotentials", "version": "1.0"}
+            provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
         )
 
 
-def make_input(
-    task: str,
-    structure: Structure,
-    params: Optional[Union[Dict, str]] = None,
-    pp_map: Optional[Union[Dict[str, str], str]] = None,
-    taskspace: str = "./",
-    filename: str = "scf.in"
+def search_materials_project(
+    query: Union[Dict[str, Any], str],
+    output_path: str
 ) -> ResultEnvelope:
     """
-    Generate QE input file for given task and structure.
-    Priority: input params > template file > hardcoded defaults.
-    Mandatory params: prefix (use formula), pseudo_dir (select one from pp_paths), ecutwfc, nat (number of atoms), ntyp (number of species)
+    Search Materials Project and download the most stable structure.
 
     Args:
-        task: Calculation type ('scf', 'bands', 'relax', etc.)
-        structure: Crystal structure for the calculation
-        params: Override default parameters (optional)
-        pp_map: Pseudopotential mapping element->filename (optional)
-        taskspace: Output directory (default: current dir)
-        filename: Output filename (default: 'scf.in')
+        query: Search parameters - Dict or string representation with these fields:
+            - material_id: Direct MP ID lookup (e.g., 'mp-1234', 'mvc-5678')
+            - formula: Chemical formula (e.g., 'MoS2', 'Fe2O3')
+            - band_gap: Band gap range in eV, tuple (min, max)
+            - energy_above_hull: Energy range in eV/atom, tuple (min, max)
+            - spacegroup_number: Space group number (1-230)
+            - crystal_system: Triclinic, Monoclinic, Orthorhombic, Tetragonal,
+                             Trigonal, Hexagonal, or Cubic
+        output_path: Where to save CIF structure file
+
+    Examples:
+        query={'material_id': 'mp-1023924'}
+        query="{'formula': 'MoS2', 'band_gap': (1.0, 2.0)}"
 
     Returns:
-        ResultEnvelope with file path and metadata
+        ResultEnvelope with structure metadata and file path
     """
+    from mp_api.client import MPRester
+    from .core import ensure_dict
+    import yaml
+
     try:
-        from pymatgen.io.pwscf import PWInput
-        from pymatgen.core import Structure as PymatgenStructure
-        from .core import resolve_path, ensure_dict
-        import yaml
-        
         # Handle string representations of dict parameters
-        try:
-            # Handle structure - convert from dict if needed
-            if isinstance(structure, dict):
-                structure = Structure(**structure)
-            
-            # Handle params and pp_map that might be strings
-            params = ensure_dict(params, "params") if params else {}
-            pp_map = ensure_dict(pp_map, "pp_map") if pp_map else None
-        except (ValueError, SyntaxError) as e:
+        query = ensure_dict(query, "query")
+        if query is None:
             return ResultEnvelope(
                 ok=False,
-                errors=[f"Failed to parse parameters: {str(e)}"],
-                provenance={"tool": "qe.make_input", "version": "2.0"}
+                errors=["Invalid query format. Expected dict with MaterialQuery fields."],
+                provenance={"tool": "io.search_materials_project", "version": "1.0"}
             )
-        
-        # Load config to get default template path
-        config_path = Path(resolve_config_path("llm_config.yaml"))
-        if not config_path.exists():
-            raise FileNotFoundError(f"Configuration file {config_path} does not exist")
 
+        # Convert dict to MaterialQuery
+        query = MaterialQuery(**query)
+
+        # Load configuration
+        config_path = Path(__file__).parent.parent / "profiles" / "llm_config.yaml"
         with open(config_path) as f:
             config = yaml.safe_load(f)
-        default_inputs = config.get("default_qe_inputs", {})
-        template_path = default_inputs.get(task, ".ref/scf.in")
-        
-        # Convert our Structure to pymatgen Structure
-        # Validate and reshape flattened cell parameters to 3x3 matrix
-        if len(structure.cell_parameters) != 9:
-            raise ValueError(f"cell_parameters must have exactly 9 values, got {len(structure.cell_parameters)}")
 
-        lattice_matrix = np.array(structure.cell_parameters).reshape(3, 3)
-        pmg_struct = PymatgenStructure(
-            lattice=lattice_matrix,
-            species=[atom.element for atom in structure.atoms],
-            coords=[atom.position for atom in structure.atoms],
-            coords_are_cartesian=False
-        )
-        
-        # Add pseudopotential properties to structure sites
-        for site in pmg_struct:
-            element = str(site.specie)
-            # Use pp_map if provided, otherwise default
-            if pp_map and element in pp_map:
-                site.properties["pseudo"] = pp_map[element]
-            else:
-                site.properties["pseudo"] = f"{element}.UPF"  # Default
-        
-        # Step 1: ALWAYS start with hardcoded defaults (lowest priority)
-        prefix = 'qe'
-        pw_input = PWInput(
-            structure=pmg_struct,
-            control={
-                'calculation': task,
-                'prefix': prefix,
-                'pseudo_dir': './',
-                'outdir': './',
-                'verbosity': 'low'
-            },
-            system={
-                'ecutwfc': 60.0,
-                'occupations': 'smearing',
-                'smearing': 'Gaussian',
-                'degauss': 0.01
-            },
-            kpoints_grid=(12, 12, 1)
-        )
+        # Get API key
+        mp_config = config.get('materials_project', {})
+        api_key_str = mp_config.get('api_key')
+        max_results = mp_config.get('max_results', 5)
 
-        # Step 2: Merge template parameters if template exists (medium priority)
-        if Path(template_path).exists():
-            try:
-                template_input = PWInput.from_file(template_path)
-                # Merge each section from template (template overrides hardcoded)
-                for section in ['control', 'system', 'electrons', 'ions', 'cell']:
-                    if section in template_input.sections and template_input.sections[section]:
-                        pw_input.sections[section].update(template_input.sections[section])
-                # Update k-points if template has them
-                if hasattr(template_input, 'kpoints_grid') and template_input.kpoints_grid:
-                    pw_input.kpoints_grid = template_input.kpoints_grid
-                # Restore task and structure after merge (these should come from function args, not template)
-                pw_input.sections['control']['calculation'] = task
-                pw_input.structure = pmg_struct
-            except Exception:
-                # If template fails to load, keep hardcoded defaults
-                pass
-        
-        # Apply user parameters (priority 3: user params - highest priority)
-        if params:
-            # Update sections with user params
-            for section in ['control', 'system', 'electrons', 'ions', 'cell']:
-                if section in params:
-                    pw_input.sections[section].update(params[section])
-            
-            # Handle k_grid specially
-            if 'k_grid' in params:
-                pw_input.kpoints_grid = params['k_grid']
-            
-            # Single-level params go to system section
-            system_params = {k: v for k, v in params.items() 
-                            if k not in ['control', 'system', 'electrons', 
-                                       'ions', 'cell', 'k_grid', 'prefix']}
-            if system_params:
-                pw_input.sections['system'].update(system_params)
-            
-            # Allow prefix override if explicitly provided by user
-            if 'prefix' in params:
-                pw_input.sections['control']['prefix'] = params['prefix']
-        
-        # Write file
-        taskspace_path = resolve_path(taskspace)
-        input_path = taskspace_path / filename
-        
-        input_path.parent.mkdir(parents=True, exist_ok=True)
-        pw_input.write_file(str(input_path))
-        
+        # Resolve environment variable
+        if api_key_str and api_key_str.startswith('${') and api_key_str.endswith('}'):
+            env_var = api_key_str[2:-1]
+            api_key = os.environ.get(env_var)
+        else:
+            api_key = api_key_str
+
+        # Build search parameters
+        search_params = {}
+
+        # Handle direct material_id lookup
+        if query.material_id:
+            search_params['material_ids'] = [query.material_id]
+        else:
+            # Build search criteria
+            if query.formula:
+                search_params['formula'] = query.formula
+            if query.band_gap:
+                search_params['band_gap'] = query.band_gap
+            if query.energy_above_hull:
+                search_params['energy_above_hull'] = query.energy_above_hull
+            if query.spacegroup_number:
+                search_params['spacegroup_number'] = query.spacegroup_number
+            if query.crystal_system:
+                search_params['crystal_system'] = query.crystal_system
+
+        # Limit results
+        search_params['num_chunks'] = 1
+        search_params['chunk_size'] = max_results
+
+        # Execute search
+        with MPRester(api_key) as mpr:
+            materials = mpr.materials.summary.search(**search_params)
+
+        if not materials:
+            return ResultEnvelope(
+                ok=False,
+                errors=["No structures found matching the search criteria"],
+                provenance={"tool": "io.search_materials_project", "version": "1.0"}
+            )
+
+        # Select most stable structure (lowest energy_above_hull)
+        if len(materials) > 1:
+            materials.sort(key=lambda m: m.energy_above_hull if m.energy_above_hull is not None else float('inf'))
+
+        selected = materials[0]
+        structure = selected.structure
+
+        # Resolve output path using common pattern
+        full_path = resolve_path(output_path)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Save as CIF
+        structure.to(filename=str(full_path), fmt="cif")
+
+        # Return success with metadata (following pattern from other MCP tools)
         return ResultEnvelope(
             ok=True,
             data={
-                "file_path": str(input_path),
-                "file_type": "qe_input",
-                "summary": f"Generated {input_path.name}"
+                "material_id": str(selected.material_id),
+                "formula": selected.formula_pretty,
+                "band_gap": selected.band_gap,
+                "energy_above_hull": selected.energy_above_hull,
+                "is_stable": selected.is_stable,
+                "num_sites": selected.nsites,
+                "file_path": str(output_path),
+                "file_type": "structure",
+                "summary": f"Downloaded {selected.formula_pretty} structure (mp-id: {selected.material_id})"
             },
-            provenance={"tool": "qe.make_input", "version": "2.0"}
+            provenance={"tool": "io.search_materials_project", "version": "1.0"}
         )
-        
+
     except Exception as e:
         return ResultEnvelope(
             ok=False,
-            errors=[f"Failed to generate QE input: {str(e)}"],
-            provenance={"tool": "qe.make_input", "version": "2.0"}
+            errors=[f"API request failed: {str(e)}"],
+            provenance={"tool": "io.search_materials_project", "version": "1.0"}
         )
 
+
+# ============================================================================
+# INPUT FILE GENERATION (STRUCTURED SCHEMA)
+# ============================================================================
+
+def _format_value(val: Any, format_type: str = "fortran") -> Optional[str]:
+    """
+    Format Python values for simulation input files with intelligent type conversion.
+
+    Handles common LLM output issues:
+    - Integer-valued floats (3.0) are formatted as integers (3)
+    - Proper boolean syntax for each software
+    - Proper string quoting for each software
+
+    Args:
+        val: Value to format (bool, int, float, str, None, etc.)
+        format_type: Target format - "fortran" (QE), "vasp", or "lammps"
+
+    Returns:
+        Formatted string, or None if value should be skipped (e.g., None values)
+
+    Examples:
+        _format_value(True, "fortran") → ".true."
+        _format_value(True, "vasp") → "True"
+        _format_value(3.0, "fortran") → "3"
+        _format_value(0.01, "fortran") → "0.01"
+        _format_value("test", "fortran") → "'test'"
+    """
+    # Skip None values
+    if val is None:
+        return None
+
+    # Boolean conversion (format-specific)
+    if isinstance(val, bool):
+        if format_type == "fortran":
+            return ".true." if val else ".false."
+        else:  # VASP and LAMMPS use standard Python boolean syntax
+            return "True" if val else "False"
+
+    # String conversion (format-specific quoting)
+    if isinstance(val, str):
+        if format_type == "fortran":
+            return f"'{val}'"
+        else:  # VASP and LAMMPS don't quote strings
+            return val
+
+    # Numeric conversion with integer detection
+    if isinstance(val, (int, float)):
+        # Convert integer-valued floats to integers
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        else:
+            return str(val)
+
+    # Fallback for other types
+    return str(val)
+
+
+def make_input(input_data: MakeInputSchema) -> ResultEnvelope:
+    """
+    Generates the structured parameters (namelists and cards) for a simulation input file.
+
+    This function renders structured input files for multiple simulation packages
+    by dispatching to package-specific rendering functions. The structured approach
+    ensures correct syntax and prevents common LLM errors (e.g., Fortran boolean
+    syntax, missing commas, quote handling).
+
+    You must infer ALL parameters from the ComputationalPlan and directives,
+    structuring them into 'namelists' (for key-value settings) and
+    'cards' (for multi-line data blocks).
+
+    **CRITICAL:** For `ATOMIC_POSITIONS`, `CELL_PARAMETERS`, and `ATOMIC_SPECIES`,
+    you MUST use the data provided by previous tool calls (like `read_structure`
+    and `scan_pseudopotentials`). Do not invent this data.
+
+    Args:
+        input_data: MakeInputSchema containing task_id, software, namelists, cards, base_path
+
+    Returns:
+        ResultEnvelope with file paths and metadata
+
+    ---
+    ### Example 1: QuantumESPRESSO (Complete Example)
+
+    - `namelists` hold the `&CONTROL`, `&SYSTEM`, etc.
+    - `cards` hold `ATOMIC_POSITIONS`, `CELL_PARAMETERS`, `ATOMIC_SPECIES`, and `K_POINTS`.
+
+    ```python
+    MakeInputSchema(
+        task_id="1-scf-qe",
+        software="QuantumESPRESSO",
+        namelists={
+            "CONTROL": {
+                "calculation": "scf",
+                "prefix": "mos2",
+                "restart_mode": "from_scratch",
+                "outdir": "./tmp"
+            },
+            "SYSTEM": {
+                "ibrav": 0,
+                "nat": 3,
+                "ntyp": 2,
+                "ecutwfc": 60,
+                "ecutrho": 240,
+                "occupations": "smearing",
+                "smearing": "gaussian",
+                "degauss": 0.01
+            },
+            "ELECTRONS": {
+                "conv_thr": 1e-8,
+                "mixing_beta": 0.7
+            }
+        },
+        cards=[
+            InputCard(
+                name="ATOMIC_SPECIES",
+                option=None,
+                data=\"\"\"Mo  95.96  Mo.pbe-n-kjpaw_psl.1.0.0.UPF
+S   32.06  S.pbe-n-kjpaw_psl.1.0.0.UPF\"\"\"
+            ),
+            InputCard(
+                name="ATOMIC_POSITIONS",
+                option="crystal",
+                data=\"\"\"Mo   0.333333333   0.666666667   0.500000000
+S    0.333333333   0.666666667   0.621000000
+S    0.333333333   0.666666667   0.379000000\"\"\"
+            ),
+            InputCard(
+                name="CELL_PARAMETERS",
+                option="angstrom",
+                data=\"\"\" 3.180000000   0.000000000   0.000000000
+-1.590000000   2.753960784   0.000000000
+ 0.000000000   0.000000000  20.000000000\"\"\"
+            ),
+            InputCard(
+                name="K_POINTS",
+                option="automatic",
+                data="12 12 1 0 0 0"
+            )
+        ]
+    )
+    ```
+
+    ---
+    ### Example 2: VASP
+
+    - `namelists` holds all INCAR tags under a single "INCAR" key.
+    - `cards` are used to represent the KPOINTS and POSCAR files.
+
+    ```python
+    MakeInputSchema(
+        task_id="1-scf-vasp",
+        software="VASP",
+        namelists={
+            "INCAR": {
+                "SYSTEM": "MoS2",
+                "ENCUT": 450,
+                "ISMEAR": 0,
+                "SIGMA": 0.05
+            }
+        },
+        cards=[
+            InputCard(
+                name="KPOINTS",
+                option="Monkhorst-Pack",
+                data=\"\"\"Automatic mesh
+0
+Monkhorst-Pack
+12 12 1
+0 0 0\"\"\"
+            ),
+            InputCard(
+                name="POSCAR",
+                option=None,
+                data=\"\"\"MoS2 Monolayer
+1.0
+ 3.180000000   0.000000000   0.000000000
+-1.590000000   2.753960784   0.000000000
+ 0.000000000   0.000000000  20.000000000
+Mo S
+1 2
+Direct
+ 0.333333333   0.666666667   0.500000000
+ 0.333333333   0.666666667   0.621000000
+ 0.333333333   0.666666667   0.379000000\"\"\"
+            )
+        ]
+    )
+    ```
+
+    ---
+    ### Example 3: LAMMPS
+
+    - `namelists` holds simulation variables under a "variables" key.
+    - `cards` holds the main script commands under a "commands" key.
+
+    ```python
+    MakeInputSchema(
+        task_id="1-md-lammps",
+        software="LAMMPS",
+        namelists={
+            "variables": {
+                "temp": 300,
+                "press": 1.0,
+                "timestep": 0.001
+            }
+        },
+        cards=[
+            InputCard(
+                name="commands",
+                option=None,
+                data=\"\"\"units           metal
+neighbor        2.0 bin
+neigh_modify    delay 10
+
+# setup potential
+pair_style      eam/alloy
+pair_coeff      * * Al-Cu.eam.alloy Al Cu
+
+# run
+fix             1 all npt temp ${temp} ${temp} 0.5 iso ${press} ${press} 5.0
+run             10000\"\"\"
+            )
+        ]
+    )
+    ```
+    """
+    _envelope_base = {"provenance": {"tool": "io.make_input", "version": "3.0"}}
+
+    try:
+        # Validate base_path is within workspace
+        resolved_base = resolve_path(input_data.base_path)
+        valid, error = validate_workspace_path(str(resolved_base), "base_path")
+        if not valid:
+            return ResultEnvelope(ok=False, errors=[error or "Base path validation failed"], **_envelope_base)
+
+        # Dispatch to software-specific renderer
+        if input_data.software == "QuantumESPRESSO":
+            files_to_write = _render_qe_input(input_data.namelists, input_data.cards)
+        elif input_data.software == "VASP":
+            files_to_write = _render_vasp_input(input_data.namelists, input_data.cards)
+        elif input_data.software == "LAMMPS":
+            files_to_write = _render_lammps_input(input_data.namelists, input_data.cards)
+        else:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Unsupported software: {input_data.software}"],
+                **_envelope_base
+            )
+
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Error rendering parameters for {input_data.software}: {str(e)}"],
+            **_envelope_base
+        )
+
+    # Write files to disk
+    written_files = []
+    try:
+        resolved_base.mkdir(parents=True, exist_ok=True)
+        for filename, content in files_to_write.items():
+            file_path = resolved_base / filename
+            with open(file_path, "w") as f:
+                f.write(content)
+            written_files.append(filename)
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Error writing files to {resolved_base}: {str(e)}"],
+            **_envelope_base
+        )
+
+    return ResultEnvelope(
+        ok=True,
+        data={
+            "file_paths": [str(resolved_base / f) for f in written_files],
+            "file_type": f"{input_data.software.lower()}_input",
+            "summary": f"Wrote {len(written_files)} input file(s) for task {input_data.task_id}: {', '.join(written_files)}"
+        },
+        **_envelope_base
+    )
+
+
+def _render_qe_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
+    """
+    Renders a single Quantum ESPRESSO input file string.
+
+    Converts Python types to Fortran syntax:
+    - bool → .true./.false.
+    - str → 'quoted'
+    - int or float with integer value (e.g., 3.0) → integer format (e.g., 3)
+    - float with fractional part → float format (e.g., 0.01)
+    - None → skip
+
+    Returns:
+        Dict with single key "pw.in" containing the complete input file
+    """
+    content = []
+
+    # Render namelists (e.g., &SYSTEM ... /)
+    for name, params in namelists.items():
+        content.append(f"&{name.upper()}")
+        for key, val in params.items():
+            val_str = _format_value(val, format_type="fortran")
+            if val_str is not None:  # Skip None values
+                content.append(f"  {key} = {val_str}")
+        content.append("/")
+        content.append("")  # Empty line after each namelist
+
+    # Render cards (e.g., ATOMIC_POSITIONS {crystal} ... data ...)
+    for card in cards:
+        option = f" {{{card.option}}}" if card.option else ""
+        content.append(f"{card.name.upper()}{option}")
+        content.append(card.data)
+        content.append("")  # Empty line after each card
+
+    # QE uses a single input file, conventionally "pw.in"
+    return {"pw.in": "\n".join(content)}
+
+
+def _render_vasp_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
+    """
+    Renders VASP input files (INCAR, KPOINTS, POSCAR).
+
+    Returns:
+        Dict with keys: INCAR, KPOINTS, POSCAR (as available)
+    """
+    files = {}
+
+    # 1. Render INCAR from namelists
+    if "INCAR" in namelists:
+        incar_content = []
+        for key, val in namelists["INCAR"].items():
+            val_str = _format_value(val, format_type="vasp")
+            if val_str is not None:  # Skip None values
+                incar_content.append(f"{key.upper()} = {val_str}")
+        files["INCAR"] = "\n".join(incar_content)
+
+    # 2. Render KPOINTS and POSCAR from cards
+    for card in cards:
+        if card.name.upper() == "KPOINTS":
+            files["KPOINTS"] = card.data
+        elif card.name.upper() == "POSCAR":
+            files["POSCAR"] = card.data
+
+    return files
+
+
+def _render_lammps_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
+    """
+    Renders a single LAMMPS input script.
+
+    Returns:
+        Dict with single key "in.lammps" containing the complete input script
+    """
+    content = []
+
+    # 1. Render variables
+    if "variables" in namelists:
+        for key, val in namelists["variables"].items():
+            val_str = _format_value(val, format_type="lammps")
+            if val_str is not None:  # Skip None values
+                content.append(f"variable {key} equal {val_str}")
+        content.append("")  # Add a newline
+
+    # 2. Render commands (assumes one 'commands' card)
+    for card in cards:
+        if card.name.lower() == "commands":
+            content.append(card.data)
+
+    # LAMMPS uses a single input file, conventionally "in.lammps"
+    return {"in.lammps": "\n".join(content)}
+
+
+# ============================================================================
+# OUTPUT PARSING
+# ============================================================================
 
 def collect_xml_outputs() -> ResultEnvelope:
     """
@@ -325,10 +700,8 @@ def collect_xml_outputs() -> ResultEnvelope:
     Returns:
         ResultEnvelope with collected results and artifacts
     """
-    from .core import resolve_path, ensure_dict
     from .store import QEOutputStore
     import sys
-    import os
     # Import encode_artifact from agent module
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from agent.state import encode_artifact
@@ -353,7 +726,7 @@ def collect_xml_outputs() -> ResultEnvelope:
                 "artifacts": []
             },
             warnings=["No QE XML output files found"],
-            provenance={"tool": "qe.collect_xml_outputs", "version": "2.0"}
+            provenance={"tool": "io.collect_xml_outputs", "version": "2.0"}
         )
 
     artifacts = []
@@ -498,7 +871,7 @@ def collect_xml_outputs() -> ResultEnvelope:
             "summary": f"Collected {len(stored_results)} QE outputs"
         },
         warnings=warnings,
-        provenance={"tool": "qe.collect_xml_outputs", "version": "2.0"}
+        provenance={"tool": "io.collect_xml_outputs", "version": "2.0"}
     )
 
 
@@ -707,7 +1080,7 @@ def query_qe_outputs(
                 errors=[f"Task '{first_task}' not found in database"],
                 warnings=["Check task name or run collect_xml_outputs first"],
                 data={'task_id': first_task},
-                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
             )
 
         # Parse XML using xmltodict
@@ -728,7 +1101,7 @@ def query_qe_outputs(
                 ),
                 'timestamp': latest.get('timestamp')
             },
-            provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+            provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
         )
 
     # Process normal property extraction queries
@@ -749,7 +1122,7 @@ def query_qe_outputs(
                     'task_id': task_id,
                     'available_tasks': store.get_task_list() if hasattr(store, 'get_task_list') else []
                 },
-                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
             )
 
         tasks_found += 1
@@ -777,7 +1150,7 @@ def query_qe_outputs(
                     'requested_key': key,
                     'suggestion': f"query_qe_outputs('{task_id}', key='any', show_fields=True)"
                 },
-                provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
             )
 
     # Only reached when show_fields=False (show_fields returns early)
@@ -791,137 +1164,5 @@ def query_qe_outputs(
             },
             'summary': f"Retrieved '{key}' for {tasks_found} task(s)"
         },
-        provenance={"tool": "qe.query_qe_outputs", "version": "1.0"}
+        provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
     )
-
-
-def search_materials_project(
-    query: Union[Dict[str, Any], str],
-    output_path: str
-) -> ResultEnvelope:
-    """
-    Search Materials Project and download the most stable structure.
-
-    Args:
-        query: Search parameters - Dict or string representation with these fields:
-            - material_id: Direct MP ID lookup (e.g., 'mp-1234', 'mvc-5678')
-            - formula: Chemical formula (e.g., 'MoS2', 'Fe2O3')
-            - band_gap: Band gap range in eV, tuple (min, max)
-            - energy_above_hull: Energy range in eV/atom, tuple (min, max)
-            - spacegroup_number: Space group number (1-230)
-            - crystal_system: Triclinic, Monoclinic, Orthorhombic, Tetragonal,
-                             Trigonal, Hexagonal, or Cubic
-        output_path: Where to save CIF structure file
-
-    Examples:
-        query={'material_id': 'mp-1023924'}
-        query="{'formula': 'MoS2', 'band_gap': (1.0, 2.0)}"
-
-    Returns:
-        ResultEnvelope with structure metadata and file path
-    """
-    from mp_api.client import MPRester
-    from pymatgen.core import Structure as PymatgenStructure
-    from .core import resolve_path, ensure_dict
-
-    try:
-        # Handle string representations of dict parameters
-        query = ensure_dict(query, "query")
-        if query is None:
-            return ResultEnvelope(
-                ok=False,
-                errors=["Invalid query format. Expected dict with MaterialQuery fields."],
-                provenance={"tool": "qe.search_materials_project", "version": "1.0"}
-            )
-
-        # Convert dict to MaterialQuery
-        query = MaterialQuery(**query)
-
-        # Load configuration
-        config_path = Path(__file__).parent.parent / "profiles" / "llm_config.yaml"
-        with open(config_path) as f:
-            config = yaml.safe_load(f)
-
-        # Get API key
-        mp_config = config.get('materials_project', {})
-        api_key_str = mp_config.get('api_key')
-        max_results = mp_config.get('max_results', 5)
-
-        # Resolve environment variable
-        if api_key_str and api_key_str.startswith('${') and api_key_str.endswith('}'):
-            env_var = api_key_str[2:-1]
-            api_key = os.environ.get(env_var)
-        else:
-            api_key = api_key_str
-
-        # Build search parameters
-        search_params = {}
-
-        # Handle direct material_id lookup
-        if query.material_id:
-            search_params['material_ids'] = [query.material_id]
-        else:
-            # Build search criteria
-            if query.formula:
-                search_params['formula'] = query.formula
-            if query.band_gap:
-                search_params['band_gap'] = query.band_gap
-            if query.energy_above_hull:
-                search_params['energy_above_hull'] = query.energy_above_hull
-            if query.spacegroup_number:
-                search_params['spacegroup_number'] = query.spacegroup_number
-            if query.crystal_system:
-                search_params['crystal_system'] = query.crystal_system
-
-        # Limit results
-        search_params['num_chunks'] = 1
-        search_params['chunk_size'] = max_results
-
-        # Execute search
-        with MPRester(api_key) as mpr:
-            materials = mpr.materials.summary.search(**search_params)
-
-        if not materials:
-            return ResultEnvelope(
-                ok=False,
-                errors=["No structures found matching the search criteria"],
-                provenance={"tool": "qe.search_materials_project", "version": "1.0"}
-            )
-
-        # Select most stable structure (lowest energy_above_hull)
-        if len(materials) > 1:
-            materials.sort(key=lambda m: m.energy_above_hull if m.energy_above_hull is not None else float('inf'))
-
-        selected = materials[0]
-        structure = selected.structure
-
-        # Resolve output path using common pattern
-        full_path = resolve_path(output_path)
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Save as CIF
-        structure.to(filename=str(full_path), fmt="cif")
-
-        # Return success with metadata (following pattern from other MCP tools)
-        return ResultEnvelope(
-            ok=True,
-            data={
-                "material_id": str(selected.material_id),
-                "formula": selected.formula_pretty,
-                "band_gap": selected.band_gap,
-                "energy_above_hull": selected.energy_above_hull,
-                "is_stable": selected.is_stable,
-                "num_sites": selected.nsites,
-                "file_path": str(output_path),
-                "file_type": "structure",
-                "summary": f"Downloaded {selected.formula_pretty} structure (mp-id: {selected.material_id})"
-            },
-            provenance={"tool": "qe.search_materials_project", "version": "1.0"}
-        )
-
-    except Exception as e:
-        return ResultEnvelope(
-            ok=False,
-            errors=[f"API request failed: {str(e)}"],
-            provenance={"tool": "qe.search_materials_project", "version": "1.0"}
-        )

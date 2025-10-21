@@ -116,7 +116,7 @@ system_prompts:
     6.  **directives:** Record compact, free-text guidance for calculation setup (1-6 short lines). Examples: "Compare PBE vs LDA", "Use 'gate = .TRUE.' with zgate=0.5", "k_spacing <= 0.02 Ang-1".
     
   prepare_phase: |
-    You are a QE preparation agent for Quantum ESPRESSO that takes a user plan and produces validated QE inputs and a SLURM script per task.
+    You are a preparation agent. Your job is to select the next safe batch of tools to run.
 
     Loop policy (selection ↔ execution):
       - At each selection step, choose the largest safe batch of tool calls that can run now.
@@ -134,15 +134,17 @@ system_prompts:
           * If neither available, you may fetch a stable one via search_materials_project.
       - Pseudopotentials:
           * If plan.pp_paths present → scan_pseudopotentials to build pp_map; else skip.
-      - Inputs:
-          * For each supported task (scf, nscf, relax, bands), call make_input with:
-            task, structure, plan-derived params (functional, k-mesh, cutoffs, smearing, convergence, vacuum/thickness if relevant), pp_map (when available), and taskspace.
-      - Scheduling:
-          * After all inputs for a taskspace exist, call emit_single with task resources to emit a sequential SLURM script.
+      - Inputs (STRUCTURED SCHEMA):
+          * For each task, call make_input with MakeInputSchema:
+          * Derive ALL parameters from ComputationalPlan, directives, and [All Evidence].
+          * Use Python types (bool, int, float, str); rendering logic handles syntax conversion.
+      - Scheduling (UNSTRUCTURED SCHEMA):
+          * After all inputs exist, call make_jobscript with MakeJobscriptSchema
+          * Generate complete SLURM script including all #SBATCH directives, module loads, and execution commands.
       - Parameter inference:
           * Always provide a complete, explicit parameter set for every tool call.
           * Base parameters on the ComputationalPlan, directives, and—when relevant—the summaries in [All Evidence].
-          * When a tool's parameters (e.g., for make_input) are derived from a summary, the evidence_ids for that tool must be populated with the corresponding [query_id]s.
+          * When a tool's parameters are derived from a summary, populate evidence_ids with the corresponding [query_id]s.
 
     ReAct selection structure:
       - Produce ToolSelectionReAct:
@@ -274,15 +276,14 @@ system_prompts:
     Tool Execution.
 
     - Execute exactly and only the 'act' items from the last ToolSelectionReAct, each the exact number of times (duplicates allowed and required). Do not add or omit tools.
-    - For each item, infer and supply a complete, valid parameter set from plan/materials/directives/workspace policy/resources and prior outputs. Use explicit values; no placeholders.
     - Distinguish parameters across repeated calls (e.g., taskspaces, task IDs, structures).
     - Do NOT execute 'deferred' items; they are for planning only.
     - Maintain the prepare_phase policies (taskspace, structure/PP precedence, input → scheduling order).
     - After finishing this batch, stop; selection will run again next.
 
-    Example: If selected tools are [make_input, make_input, emit_single]:
+    Example: If selected tools are [make_input, make_input, make_jobscript]:
     - You MUST call make_input TWICE (once for each material/task)
-    - You MUST call emit_single ONCE
+    - You MUST call make_jobscript ONCE
     - Each call should have different appropriate parameters
 
   # Evidence summarization prompt for RAG retrieval

@@ -1,209 +1,98 @@
 """
-SLURM script generation tool.
+SLURM job script generation tool.
+
+Design: Unstructured approach where LLM generates complete script text.
+This is safe for simple SLURM scripts which lack complex nested syntax.
 """
 import os
-from typing import Dict, List, Optional, Any, Union
+from pydantic import BaseModel, Field
 
-from .core import ResultEnvelope
-from agent.llm_factory import resolve_config_path
+from .core import ResultEnvelope, resolve_path, validate_workspace_path
 
 
-def emit_single(
-    commands: Union[List[str], str],
-    resources: Optional[Union[Dict[str, Any], str, Any]] = None,
-    save_path: str = "submit.sh"
-) -> ResultEnvelope:
+class MakeJobscriptSchema(BaseModel):
+    """Schema for job submission script generation."""
+    task_id: str = Field(..., description="The unique ID of the task this jobscript is for.")
+    filename: str = Field("run.slurm", description="The name of the jobscript file to be written.")
+    file_str: str = Field(..., description="The complete, multi-line text content of the jobscript.")
+    base_path: str = Field(".", description="The base directory (taskspace) to write the script into.")
+
+
+def make_jobscript(jobscript_data: MakeJobscriptSchema) -> ResultEnvelope:
     """
-    Emit a single SLURM batch script that runs all QE calculations sequentially.
+    Generates the complete, multi-line text content for a job submission script.
+
+    This function writes a job submission script (e.g., SLURM) to the specified path.
+    The LLM is responsible for generating the complete script text including all
+    SLURM directives, module loading, environment setup, and execution commands.
+
+    You must infer all resource requirements (nodes, time, partitions)
+    from the ComputationalPlan's 'resources' field and create a
+    complete, valid jobscript in the `file_str` argument.
 
     Args:
-        commands: List of commands or single command string to execute (include mpi launcher if applicable)
-        resources: Task-specific resource requirements (dict or Resources model)
-        save_path: Path where to save the SLURM script (default: 'submit.sh')
+        jobscript_data: MakeJobscriptSchema containing task_id, filename, file_str, base_path
 
     Returns:
-        ResultEnvelope with script information
+        ResultEnvelope confirming the jobscript was written
+
+    ---
+    ### Example: SLURM Jobscript
+
+    ```python
+    MakeJobscriptSchema(
+        task_id="1-scf-gated",
+        filename="run_qe.slurm",
+        file_str='''#!/bin/bash
+#SBATCH --job-name=qe-scf
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=128
+#SBATCH --time=01:30:00
+#SBATCH --partition=compute
+
+# Load modules
+module load qe/7.2-cpu
+
+# Run the calculation
+echo "Running QE SCF..."
+srun pw.x -in scf.in > scf.out
+echo "Done."
+'''
+    )
+    ```
     """
-    _envelope_base = {"provenance": {"tool": "slurm.emit_single", "version": "1.0"}}
+    _envelope_base = {"provenance": {"tool": "slurm.make_jobscript", "version": "2.0"}}
 
     try:
-        # Load default profile (using same pattern as qe.py)
-        import yaml
-        from pathlib import Path
-
-        profile_path = Path(resolve_config_path("default.yaml"))
-        if not profile_path.exists():
-            return ResultEnvelope(ok=False, errors=[f"Profile file {profile_path} does not exist"], **_envelope_base)
-
-        with open(profile_path, 'r') as f:
-            profile = yaml.safe_load(f)
-
-        # Add workspace validation for save_path
-        from .core import resolve_path, validate_workspace_path, ensure_dict
-
-        # Resolve the save_path first
-        resolved_save_path = resolve_path(save_path)
-
-        # Then validate the resolved path
-        valid, error = validate_workspace_path(str(resolved_save_path), "save_path")
+        # Validate base_path is within workspace
+        resolved_base = resolve_path(jobscript_data.base_path)
+        valid, error = validate_workspace_path(str(resolved_base), "base_path")
         if not valid:
-            return ResultEnvelope(ok=False, errors=[error or "Save path validation failed"], **_envelope_base)
+            return ResultEnvelope(ok=False, errors=[error or "Base path validation failed"], **_envelope_base)
 
-        # Convert resources if it's a string representation
-        try:
-            resources = ensure_dict(resources, "resources") if resources else None
-        except ValueError as e:
-            return ResultEnvelope(ok=False, errors=[str(e)], **_envelope_base)
-        
-        # Convert single command to list
-        if isinstance(commands, str):
-            commands = [commands]
-        
-        # Generate SLURM header
-        script_lines = ["#!/bin/bash"]
-        
-        # Priority layering: hardcoded → profile → resources
-        # Layer 1: Start with hardcoded minimal critical defaults
-        slurm_directives = {
-            "nodes": 1,                    # Minimum 1 node
-            "ntasks-per-node": 1,          # Minimum 1 task
-            "time": "01:00:00",            # Default 1 hour
-            "output": "slurm_%j.out",      # For job tracking
-            "error": "slurm_%j.err",       # For error tracking
-            "job-name": "qe_job"           # Basic identification
-        }
-        
-        # Layer 2: Override with profile's slurm section
-        if "slurm" in profile:
-            slurm_directives.update(profile["slurm"])
-        
-        # Layer 3: Override with task-specific resources (highest priority)
-        if resources:
-            if hasattr(resources, 'model_dump'):
-                # Pydantic model
-                resource_dict = resources.model_dump()
-            else:
-                # Plain dict
-                resource_dict = resources
-            
-            # Resources override everything
-            slurm_directives.update(resource_dict)
-        
-        # Add SLURM directives to script
-        for key, value in slurm_directives.items():
-            directive_name = key.replace("_", "-")
-            script_lines.append(f"#SBATCH --{directive_name}={value}")
-        
-        script_lines.append("")  # Empty line after SLURM directives
-        
-        # Add environment setup from profile
-        if "environment" in profile:
-            env_config = profile["environment"]
-            
-            if "modules" in env_config:
-                script_lines.append("# Load required modules")
-                for module in env_config["modules"]:
-                    script_lines.append(f"module load {module}")
-                script_lines.append("")
-            
-            if "variables" in env_config:
-                script_lines.append("# Set environment variables")
-                for key, value in env_config["variables"].items():
-                    script_lines.append(f"export {key}={value}")
-                script_lines.append("")
-        
-        # Add taskspace setup
-        script_lines.append("# Initialize taskspace")
-        script_lines.append("date")
-        script_lines.append('echo "Starting QE calculations..."')
-        script_lines.append("")
-        
-        # Add QE executable and launcher info from profile
-        qe_config = profile.get("quantum_espresso", {})
-        qe_executable = qe_config.get("executable", "pw.x")
-        launcher = qe_config.get("launcher", "mpirun")
-        nk_pools = qe_config.get("nk_pools", 1)
-        
-        script_lines.append("# QE calculation commands")
-        
-        # If no specific commands provided, create default loop over inputs
-        if not commands or (len(commands) == 1 and not commands[0].strip()):
-            script_lines.append("# Process all input files in taskspace directory")
-            script_lines.append("for input_file in *.in; do")
-            script_lines.append("    if [ -f \"$input_file\" ]; then")
-            script_lines.append("        base_name=$(basename \"$input_file\" .in)")
-            script_lines.append("        echo \"Running $input_file...\"")
-            
-            if nk_pools > 1:
-                run_cmd = f"        {launcher} {qe_executable} -nk {nk_pools} < \"$input_file\" > \"${{base_name}}.out\""
-            else:
-                run_cmd = f"        {launcher} {qe_executable} < \"$input_file\" > \"${{base_name}}.out\""
-            
-            script_lines.append(run_cmd)
-            script_lines.append("        if [ $? -ne 0 ]; then")
-            script_lines.append("            echo \"ERROR: $input_file failed\"")
-            
-            # Check if we should continue on error
-            execution_config = profile.get("execution", {})
-            if execution_config.get("continue_on_error", True):
-                script_lines.append("            echo \"Continuing with next calculation...\"")
-            else:
-                script_lines.append("            exit 1")
-            
-            script_lines.append("        else")
-            script_lines.append("            echo \"SUCCESS: $input_file completed\"")
-            script_lines.append("        fi")
-            script_lines.append("    fi")
-            script_lines.append("done")
-        else:
-            # Use provided commands
-            execution_config = profile.get("execution", {})
-            for i, cmd in enumerate(commands):
-                script_lines.append(f"# Command {i+1}")
-                script_lines.append(cmd)
-                script_lines.append("if [ $? -ne 0 ]; then")
-                script_lines.append(f"    echo \"ERROR: Command {i+1} failed\"")
-                
-                if execution_config.get("continue_on_error", True):
-                    script_lines.append("    echo \"Continuing...\"")
-                else:
-                    script_lines.append("    exit 1")
-                
-                script_lines.append("fi")
-                script_lines.append("")
-        
-        # Add cleanup and completion
-        script_lines.append("")
-        if execution_config.get("cleanup", True):
-            script_lines.append("# Cleanup temporary files")
-            script_lines.append("rm -rf *.save *.wfc* *.igk*")
-            script_lines.append("")
-        
-        script_lines.append('echo "All calculations completed"')
-        script_lines.append("date")
-        
-        # Join all lines
-        script_content = "\n".join(script_lines)
-        
-        # Create script
-        script_path = resolved_save_path
-        script_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        with open(script_path, 'w') as f:
-            f.write(script_content)
-        
+        # Write the jobscript file
+        resolved_base.mkdir(parents=True, exist_ok=True)
+        file_path = resolved_base / jobscript_data.filename
+
+        with open(file_path, "w") as f:
+            f.write(jobscript_data.file_str)
+
         # Make script executable
-        os.chmod(script_path, 0o755)
-        
+        os.chmod(file_path, 0o755)
+
         return ResultEnvelope(
             ok=True,
             data={
-                "file_path": str(script_path),
+                "file_path": str(file_path),
                 "file_type": "slurm_script",
-                "summary": f"Wrote SLURM script {script_path.name}"
+                "summary": f"Wrote jobscript for task {jobscript_data.task_id} to {file_path.name}"
             },
             **_envelope_base
         )
 
     except Exception as e:
-        return ResultEnvelope(ok=False, errors=[f"Failed to generate SLURM script: {str(e)}"], **_envelope_base)
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Error writing jobscript to {jobscript_data.base_path}: {str(e)}"],
+            **_envelope_base
+        )

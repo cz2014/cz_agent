@@ -233,7 +233,7 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
             tool_proposal_count["count"] += 1
             print(f"  → Tool proposal #{tool_proposal_count['count']}")
 
-            if tool_proposal_count["count"] >= 2:
+            if tool_proposal_count["count"] >= 4:
                 print(f"  → Quitting after {tool_proposal_count['count']} tool proposals (exceeded limit of 2)")
                 return "q"
             else:
