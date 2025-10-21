@@ -140,7 +140,9 @@ system_prompts:
       - Scheduling:
           * After all inputs for a taskspace exist, call emit_single with task resources to emit a sequential SLURM script.
       - Parameter inference:
-          * Always provide a complete, explicit parameter set for every tool call using plan/materials/directives/resources and sensible QE defaults. No placeholders.
+          * Always provide a complete, explicit parameter set for every tool call.
+          * Base parameters on the ComputationalPlan, directives, and—when relevant—the summaries in [All Evidence].
+          * When a tool's parameters (e.g., for make_input) are derived from a summary, the evidence_ids for that tool must be populated with the corresponding [query_id]s.
 
     ReAct selection structure:
       - Produce ToolSelectionReAct:
@@ -250,20 +252,22 @@ system_prompts:
 
     1.  **Reason (`thought`):**
         * First, state your immediate goal.
-        * Then, review the available facts and outputs.
-        * Identify the "safe frontier": what tools have all their dependencies met and can run *now*? What tools *must wait*?
+        * Then, review the available facts, plan, and the `[All Evidence]` section.
+        * Identify the "safe frontier" of tools that can run *now*.
+        * **Crucially, identify which evidence (`query_id`) from `[All Evidence]` will be needed for future, deferred tools (especially `make_input`).**
         * Keep this reasoning to 1-2 concise sentences.
 
     2.  **Select Action Batch (`act`):**
-        * Create a list of *all* tools from the "safe frontier" that can run *now*. This batch will be executed in parallel.
-        * For each tool, provide a very brief reason (max 12 words).
-        * **Crucially**: If *nothing* is safe to run now (e.g., you are waiting for a deferred tool), output an empty list `[]` for `act`.
-        * If a tool needs to run multiple times, include a separate duplicate entry for each run.
+        * Create a list of all tools from the "safe frontier" that can run *now*.
+        * For each tool, provide a brief reason (max 12 words).
+        * **Evidence Binding:** If a tool *directly* uses information from `[All Evidence]` for its parameters, populate its `evidence_ids` list with the relevant `[query_id]`(s).
+        * **(This will be `[]` for tools like `fs_taskspace` or `read_structure`).**
+        * If *nothing* is safe to run now... output an empty list `[]`...
 
     3.  **List Deferred Tools (`deferred`):**
         * List all other tools that are *not* in the `act` batch.
-        * For each deferred tool, you *must* specify the `wait_for` preconditions (e.g., 'structure', 'inputs', 'taskspace_ready').
-        * Provide a brief reason why it is being deferred (max 12 words).
+        * For each deferred tool, specify `wait_for` preconditions... and a brief reason.
+        * **Evidence Binding (CRITICAL):** For any deferred tool that will *eventually* need parameters or guidance from the `[All Evidence]` section (especially `make_input`), you **must** populate its `evidence_ids` list with the relevant `[query_id]`(s). This signals that the evidence is "reserved" for that future tool.
 
   # Tool execution prompt - injected before LLM parameter inference
   tool_execution_prompt: |

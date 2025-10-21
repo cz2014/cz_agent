@@ -287,6 +287,48 @@ Two-tier system prevents token explosion:
 - **Local Messages**: Tool execution context (system prompts, tool calls, intermediate steps), cleared after phase transitions to prevent pollution
 - **Phase Summaries**: GateNode generates structured summaries: `=== HISTORICAL PHASE TRANSITION: {CURRENT} → {TARGET} ===` with PhaseSummary JSON
 
+## XML Format for Large Message Blocks
+
+When adding large blocks of structured data to LLM conversations (evidence, database records, configuration):
+
+**Always use XML format instead of custom text formats:**
+- Better LLM comprehension (standard format widely understood by models)
+- Automatic conversion with `xmltodict.unparse()`
+- Clear hierarchical structure
+- Easier to parse programmatically if needed
+
+**Implementation pattern:**
+```python
+import xmltodict
+
+# Convert dict to XML
+data = {"evidence": [{"query_id": "...", "query": "...", "summary": "..."}]}
+xml_str = xmltodict.unparse({"all_evidence": data}, pretty=True)
+message = SystemMessage(content=xml_str)
+```
+
+**When to use XML:**
+- Evidence context (tool selection, parameter inference)
+- Database record listings
+- Multi-item structured data
+- Any content > 5 lines or with nested structure
+
+**When NOT to use XML:**
+- Short single values or simple strings
+- Error messages (use plain text)
+- User-facing display text (use plain text or markdown)
+- JSON is already the natural format (e.g., plan.json artifacts)
+
+**Example from evidence flow:**
+```python
+# Good: XML for structured evidence
+all_summaries = [{"query_id": "abc", "query": "...", "summary": "..."}]
+xml_content = xmltodict.unparse({"all_evidence": {"evidence": all_summaries}}, pretty=True)
+
+# Bad: Custom text format
+lines = ["[All Evidence]", f"[query_id]: {id}", ...]  # Harder for LLM to parse
+```
+
 ## Compute/Gate Routing Pattern
 
 Efficient interrupt/resume with two node types:

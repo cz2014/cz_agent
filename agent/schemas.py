@@ -200,6 +200,10 @@ class ActItem(BaseModel):
         default=None,
         description="≤12 words: why this tool is in the current safe batch"
     )
+    evidence_ids: List[str] = Field(
+        default=[],
+        description="Evidence query IDs (query_id) supporting this tool call"
+    )
 
 
 class DeferredItem(BaseModel):
@@ -211,6 +215,10 @@ class DeferredItem(BaseModel):
     reason: Optional[str] = Field(
         default=None,
         description="≤12 words: why it's not safe/runnable in this batch"
+    )
+    evidence_ids: List[str] = Field(
+        default=[],
+        description="Evidence query IDs (query_id) supporting this tool call"
     )
 
 

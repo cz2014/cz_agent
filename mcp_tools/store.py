@@ -360,19 +360,66 @@ class EvidenceStore:
             ''', (run_id,)).fetchall()
             return [dict(row) for row in rows]
 
-    def get_collective_summary(self, run_id: str) -> Optional[str]:
-        """Fetch collective summary for a specific run.
+    def get_collective_summary(self, run_id: str) -> Optional[Dict]:
+        """Fetch collective summary with complete metadata for a specific run.
 
         Args:
             run_id: Unique run identifier
 
         Returns:
-            Collective summary text, or None if not found
+            Dict with query_id, query, summary keys, or None if not found
         """
         with self._get_connection() as conn:
             row = conn.execute('''
-                SELECT summary_text
+                SELECT run_id, query, summary_text
                 FROM rag_collective_summary
                 WHERE run_id = ?
             ''', (run_id,)).fetchone()
-            return row['summary_text'] if row else None
+            if row:
+                return {
+                    'query_id': row['run_id'],
+                    'query': row['query'],
+                    'summary': row['summary_text']
+                }
+            return None
+
+    def list_all_collective_summaries(self) -> List[Dict]:
+        """Fetch all collective summaries from database with XML-friendly keys.
+
+        Returns:
+            List of dicts with query_id, query, summary keys (suitable for XML conversion)
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute('''
+                SELECT run_id, query, summary_text
+                FROM rag_collective_summary
+                ORDER BY created_at DESC
+            ''').fetchall()
+            return [{
+                'query_id': row['run_id'],
+                'query': row['query'],
+                'summary': row['summary_text']
+            } for row in rows]
+
+    def get_evidence_by_keys(self, key_ids: List[str]) -> List[Dict]:
+        """Fetch evidence records by key_id list.
+
+        Args:
+            key_ids: List of evidence key_ids to fetch
+
+        Returns:
+            List of dicts with key_id, summary_text, raw_text, source, score, doc_id, chunk_index, run_id
+        """
+        if not key_ids:
+            return []
+
+        with self._get_connection() as conn:
+            # Build placeholders for SQL IN clause
+            placeholders = ','.join('?' * len(key_ids))
+            query = f'''
+                SELECT key_id, summary_text, raw_text, source, score, doc_id, chunk_index, run_id, query
+                FROM rag_evidence
+                WHERE key_id IN ({placeholders})
+            '''
+            rows = conn.execute(query, key_ids).fetchall()
+            return [dict(row) for row in rows]
