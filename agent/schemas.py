@@ -112,8 +112,8 @@ class PhaseSummary(BaseModel):
     transition_advice: TransitionAdvice = Field(
         description="Routing decision and rationale for the next phase"
     )
-    notes: constr(max_length=300) = Field(
-        description=("Optional short remarks or uncertainties (e.g., 'kpath not chosen; need user input'). "
+    notes: str = Field(
+        description=("Optional remarks or uncertainties (e.g., 'kpath not chosen; need user input'). "
                      "Leave empty if not needed.")
     )
 
@@ -257,7 +257,7 @@ class EvidenceSummaries(BaseModel):
     )
 
     collective_summary: str = Field(
-        description="2-3 sentence synthesis across all chunks"
+        description="3-5 sentence synthesis across all chunks"
     )
 
 

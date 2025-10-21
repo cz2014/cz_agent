@@ -91,8 +91,9 @@ async def test_rag_prepare_evidence_flow(temp_workspace):
         "I want to calculate a charged MoS2 monolayer in a gated DFT scheme. "
         "Related QE parameter is 'gate', find all related parameters, "
         "find how to arrange the relative positions of gate, barrier and 2D materials in the references. "
+        "We will need to relax the MoS2 structure with gate so a barrier potential is necessary "
         "The total charge of MoS2 is -0.1e, use the structure file in './MoS2.cif', "
-        "no relaxation, and use the PPs is under './'"
+        "and use the PPs is under './'"
     )
 
     print(f"\nConfiguration")

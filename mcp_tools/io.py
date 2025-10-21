@@ -50,19 +50,11 @@ class MaterialQuery(BaseModel):
     crystal_system: Optional[str] = Field(None, description="Crystal system: Triclinic, Monoclinic, Orthorhombic, Tetragonal, Trigonal, Hexagonal, Cubic")
 
 
-class InputCard(BaseModel):
-    """Data block for simulation input files (e.g., ATOMIC_POSITIONS, K_POINTS)."""
-    name: str = Field(..., description="The exact name of the card/block (e.g., 'ATOMIC_POSITIONS').")
-    option: Optional[str] = Field(None, description="An optional setting for the card (e.g., 'crystal').")
-    data: str = Field(..., description="The multi-line, formatted text block for the card (e.g., coordinates).")
-
-
 class MakeInputSchema(BaseModel):
-    """Schema for structured input file generation."""
+    """Schema for writing simulation input files."""
     task_id: str = Field(..., description="The unique ID of the task this input is for (e.g., '1-scf-gated').")
-    software: Literal["QuantumESPRESSO", "VASP", "LAMMPS"] = Field(..., description="The simulation package this file is for.")
-    namelists: Dict[str, Dict[str, Any]] = Field(default_factory=dict, description="Key-value parameters, nested by section.")
-    cards: List[InputCard] = Field(default_factory=list, description="A list of all data 'cards' or blocks.")
+    software: Literal["QuantumESPRESSO", "VASP", "LAMMPS"] = Field(..., description="The simulation package this file is for. This helps validate the input.")
+    files: Dict[str, str] = Field(..., description="A dictionary where each key is the filename (e.g., 'pw.in', 'INCAR') and the corresponding value is the *full, exact* string content to be written to that file.")
     base_path: str = Field(".", description="The base directory (taskspace) to write files into.")
 
 
@@ -312,179 +304,109 @@ def search_materials_project(
 
 
 # ============================================================================
-# INPUT FILE GENERATION (STRUCTURED SCHEMA)
+# INPUT FILE GENERATION
 # ============================================================================
-
-def _format_value(val: Any, format_type: str = "fortran") -> Optional[str]:
-    """
-    Format Python values for simulation input files with intelligent type conversion.
-
-    Handles common LLM output issues:
-    - Integer-valued floats (3.0) are formatted as integers (3)
-    - Proper boolean syntax for each software
-    - Proper string quoting for each software
-
-    Args:
-        val: Value to format (bool, int, float, str, None, etc.)
-        format_type: Target format - "fortran" (QE), "vasp", or "lammps"
-
-    Returns:
-        Formatted string, or None if value should be skipped (e.g., None values)
-
-    Examples:
-        _format_value(True, "fortran") → ".true."
-        _format_value(True, "vasp") → "True"
-        _format_value(3.0, "fortran") → "3"
-        _format_value(0.01, "fortran") → "0.01"
-        _format_value("test", "fortran") → "'test'"
-    """
-    # Skip None values
-    if val is None:
-        return None
-
-    # Boolean conversion (format-specific)
-    if isinstance(val, bool):
-        if format_type == "fortran":
-            return ".true." if val else ".false."
-        else:  # VASP and LAMMPS use standard Python boolean syntax
-            return "True" if val else "False"
-
-    # String conversion (format-specific quoting)
-    if isinstance(val, str):
-        if format_type == "fortran":
-            return f"'{val}'"
-        else:  # VASP and LAMMPS don't quote strings
-            return val
-
-    # Numeric conversion with integer detection
-    if isinstance(val, (int, float)):
-        # Convert integer-valued floats to integers
-        if isinstance(val, float) and val.is_integer():
-            return str(int(val))
-        else:
-            return str(val)
-
-    # Fallback for other types
-    return str(val)
 
 
 def make_input(input_data: MakeInputSchema) -> ResultEnvelope:
     """
-    Generates the structured parameters (namelists and cards) for a simulation input file.
+    Writes one or more simulation input files to the task directory.
 
-    This function renders structured input files for multiple simulation packages
-    by dispatching to package-specific rendering functions. The structured approach
-    ensures correct syntax and prevents common LLM errors (e.g., Fortran boolean
-    syntax, missing commas, quote handling).
+    This function takes a dictionary of filenames and their complete string
+    content and writes them to disk in the specified `base_path`.
 
-    You must infer ALL parameters from the ComputationalPlan and directives,
-    structuring them into 'namelists' (for key-value settings) and
-    'cards' (for multi-line data blocks).
+    You are responsible for generating the *full, exact, and syntactically
+    correct* content for each file required by the specified `software`.
+    All parameters must be inferred from the ComputationalPlan and directives.
 
-    **CRITICAL:** For `ATOMIC_POSITIONS`, `CELL_PARAMETERS`, and `ATOMIC_SPECIES`,
-    you MUST use the data provided by previous tool calls (like `read_structure`
-    and `scan_pseudopotentials`). Do not invent this data.
+    **CRITICAL:** For structural data (e.g., `ATOMIC_POSITIONS`,
+    `CELL_PARAMETERS`, `ATOMIC_SPECIES`, `POSCAR` data) and
+    pseudopotential information, you MUST use the data provided by
+    previous tool calls (like `read_structure` and `scan_pseudopotentials`).
+    Do not invent this data; embed it directly into the file strings.
 
     Args:
-        input_data: MakeInputSchema containing task_id, software, namelists, cards, base_path
+        input_data: MakeInputSchema containing task_id, software, base_path,
+                    and the 'files' dictionary.
 
     Returns:
-        ResultEnvelope with file paths and metadata
+        ResultEnvelope with the paths of the files that were written.
 
     ---
-    ### Example 1: QuantumESPRESSO (Complete Example)
+    ### Example 1: QuantumESPRESSO (Single File)
 
-    - `namelists` hold the `&CONTROL`, `&SYSTEM`, etc.
-    - `cards` hold `ATOMIC_POSITIONS`, `CELL_PARAMETERS`, `ATOMIC_SPECIES`, and `K_POINTS`.
+    - All namelists (`&CONTROL`, `&SYSTEM`, etc.) and cards
+      (`ATOMIC_POSITIONS`, etc.) are formatted into a single string
+      for the `pw.in` file.
 
     ```python
     MakeInputSchema(
         task_id="1-scf-qe",
         software="QuantumESPRESSO",
-        namelists={
-            "CONTROL": {
-                "calculation": "scf",
-                "prefix": "mos2",
-                "restart_mode": "from_scratch",
-                "outdir": "./tmp"
-            },
-            "SYSTEM": {
-                "ibrav": 0,
-                "nat": 3,
-                "ntyp": 2,
-                "ecutwfc": 60,
-                "ecutrho": 240,
-                "occupations": "smearing",
-                "smearing": "gaussian",
-                "degauss": 0.01
-            },
-            "ELECTRONS": {
-                "conv_thr": 1e-8,
-                "mixing_beta": 0.7
-            }
-        },
-        cards=[
-            InputCard(
-                name="ATOMIC_SPECIES",
-                option=None,
-                data=\"\"\"Mo  95.96  Mo.pbe-n-kjpaw_psl.1.0.0.UPF
-S   32.06  S.pbe-n-kjpaw_psl.1.0.0.UPF\"\"\"
-            ),
-            InputCard(
-                name="ATOMIC_POSITIONS",
-                option="crystal",
-                data=\"\"\"Mo   0.333333333   0.666666667   0.500000000
+        base_path="tasks/1-scf-qe",
+        files={
+            "pw.in": \"\"\"&CONTROL
+  calculation = 'scf'
+  prefix = 'mos2'
+  restart_mode = 'from_scratch'
+  outdir = './tmp'
+/
+&SYSTEM
+  ibrav = 0
+  nat = 3
+  ntyp = 2
+  ecutwfc = 60
+  ecutrho = 240
+  occupations = 'smearing'
+  smearing = 'gaussian'
+  degauss = 0.01
+/
+&ELECTRONS
+  conv_thr = 1e-8
+  mixing_beta = 0.7
+/
+ATOMIC_SPECIES
+Mo  95.96  Mo.pbe-n-kjpaw_psl.1.0.0.UPF
+S   32.06  S.pbe-n-kjpaw_psl.1.0.0.UPF
+ATOMIC_POSITIONS crystal
+Mo   0.333333333   0.666666667   0.500000000
 S    0.333333333   0.666666667   0.621000000
-S    0.333333333   0.666666667   0.379000000\"\"\"
-            ),
-            InputCard(
-                name="CELL_PARAMETERS",
-                option="angstrom",
-                data=\"\"\" 3.180000000   0.000000000   0.000000000
+S    0.333333333   0.666666667   0.379000000
+CELL_PARAMETERS angstrom
+ 3.180000000   0.000000000   0.000000000
 -1.590000000   2.753960784   0.000000000
- 0.000000000   0.000000000  20.000000000\"\"\"
-            ),
-            InputCard(
-                name="K_POINTS",
-                option="automatic",
-                data="12 12 1 0 0 0"
-            )
-        ]
+ 0.000000000   0.000000000  20.000000000
+K_POINTS automatic
+12 12 1 0 0 0
+\"\"\"
+        }
     )
     ```
 
     ---
-    ### Example 2: VASP
+    ### Example 2: VASP (Multiple Files)
 
-    - `namelists` holds all INCAR tags under a single "INCAR" key.
-    - `cards` are used to represent the KPOINTS and POSCAR files.
+    - The `files` dictionary contains separate entries for `INCAR`,
+      `KPOINTS`, and `POSCAR`.
 
     ```python
     MakeInputSchema(
         task_id="1-scf-vasp",
         software="VASP",
-        namelists={
-            "INCAR": {
-                "SYSTEM": "MoS2",
-                "ENCUT": 450,
-                "ISMEAR": 0,
-                "SIGMA": 0.05
-            }
-        },
-        cards=[
-            InputCard(
-                name="KPOINTS",
-                option="Monkhorst-Pack",
-                data=\"\"\"Automatic mesh
+        base_path="tasks/1-scf-vasp",
+        files={
+            "INCAR": \"\"\"SYSTEM = MoS2
+ENCUT = 450
+ISMEAR = 0
+SIGMA = 0.05
+\"\"\",
+            "KPOINTS": \"\"\"Automatic mesh
 0
 Monkhorst-Pack
 12 12 1
-0 0 0\"\"\"
-            ),
-            InputCard(
-                name="POSCAR",
-                option=None,
-                data=\"\"\"MoS2 Monolayer
+0 0 0
+\"\"\",
+            "POSCAR": \"\"\"MoS2 Monolayer
 1.0
  3.180000000   0.000000000   0.000000000
 -1.590000000   2.753960784   0.000000000
@@ -494,50 +416,48 @@ Mo S
 Direct
  0.333333333   0.666666667   0.500000000
  0.333333333   0.666666667   0.621000000
- 0.333333333   0.666666667   0.379000000\"\"\"
-            )
-        ]
+ 0.333333333   0.666666667   0.379000000
+\"\"\"
+        }
     )
     ```
 
     ---
-    ### Example 3: LAMMPS
+    ### Example 3: LAMMPS (Single Script File)
 
-    - `namelists` holds simulation variables under a "variables" key.
-    - `cards` holds the main script commands under a "commands" key.
+    - Variables and commands are combined into one script file
+      (e.g., `in.run`).
 
     ```python
     MakeInputSchema(
         task_id="1-md-lammps",
         software="LAMMPS",
-        namelists={
-            "variables": {
-                "temp": 300,
-                "press": 1.0,
-                "timestep": 0.001
-            }
-        },
-        cards=[
-            InputCard(
-                name="commands",
-                option=None,
-                data=\"\"\"units           metal
+        base_path="tasks/1-md-lammps",
+        files={
+            "in.run": \"\"\"# Simulation variables
+variable temp equal 300
+variable press equal 1.0
+variable timestep_val equal 0.001
+
+# Setup
+units           metal
 neighbor        2.0 bin
 neigh_modify    delay 10
 
-# setup potential
+# Setup potential
 pair_style      eam/alloy
 pair_coeff      * * Al-Cu.eam.alloy Al Cu
 
-# run
+# Run
+timestep        ${timestep_val}
 fix             1 all npt temp ${temp} ${temp} 0.5 iso ${press} ${press} 5.0
-run             10000\"\"\"
-            )
-        ]
+run             10000
+\"\"\"
+        }
     )
     ```
     """
-    _envelope_base = {"provenance": {"tool": "io.make_input", "version": "3.0"}}
+    _envelope_base = {"provenance": {"tool": "io.make_input", "version": "4.0"}}
 
     try:
         # Validate base_path is within workspace
@@ -546,143 +466,32 @@ run             10000\"\"\"
         if not valid:
             return ResultEnvelope(ok=False, errors=[error or "Base path validation failed"], **_envelope_base)
 
-        # Dispatch to software-specific renderer
-        if input_data.software == "QuantumESPRESSO":
-            files_to_write = _render_qe_input(input_data.namelists, input_data.cards)
-        elif input_data.software == "VASP":
-            files_to_write = _render_vasp_input(input_data.namelists, input_data.cards)
-        elif input_data.software == "LAMMPS":
-            files_to_write = _render_lammps_input(input_data.namelists, input_data.cards)
-        else:
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Unsupported software: {input_data.software}"],
-                **_envelope_base
-            )
-
-    except Exception as e:
-        return ResultEnvelope(
-            ok=False,
-            errors=[f"Error rendering parameters for {input_data.software}: {str(e)}"],
-            **_envelope_base
-        )
-
-    # Write files to disk
-    written_files = []
-    try:
+        # Write files to disk
+        written_files = []
         resolved_base.mkdir(parents=True, exist_ok=True)
-        for filename, content in files_to_write.items():
+
+        for filename, content in input_data.files.items():
             file_path = resolved_base / filename
             with open(file_path, "w") as f:
                 f.write(content)
             written_files.append(filename)
-    except Exception as e:
+
         return ResultEnvelope(
-            ok=False,
-            errors=[f"Error writing files to {resolved_base}: {str(e)}"],
+            ok=True,
+            data={
+                "file_paths": [str(resolved_base / f) for f in written_files],
+                "file_type": f"{input_data.software.lower()}_input",
+                "summary": f"Wrote {len(written_files)} input file(s) for task {input_data.task_id}: {', '.join(written_files)}"
+            },
             **_envelope_base
         )
 
-    return ResultEnvelope(
-        ok=True,
-        data={
-            "file_paths": [str(resolved_base / f) for f in written_files],
-            "file_type": f"{input_data.software.lower()}_input",
-            "summary": f"Wrote {len(written_files)} input file(s) for task {input_data.task_id}: {', '.join(written_files)}"
-        },
-        **_envelope_base
-    )
-
-
-def _render_qe_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
-    """
-    Renders a single Quantum ESPRESSO input file string.
-
-    Converts Python types to Fortran syntax:
-    - bool → .true./.false.
-    - str → 'quoted'
-    - int or float with integer value (e.g., 3.0) → integer format (e.g., 3)
-    - float with fractional part → float format (e.g., 0.01)
-    - None → skip
-
-    Returns:
-        Dict with single key "pw.in" containing the complete input file
-    """
-    content = []
-
-    # Render namelists (e.g., &SYSTEM ... /)
-    for name, params in namelists.items():
-        content.append(f"&{name.upper()}")
-        for key, val in params.items():
-            val_str = _format_value(val, format_type="fortran")
-            if val_str is not None:  # Skip None values
-                content.append(f"  {key} = {val_str}")
-        content.append("/")
-        content.append("")  # Empty line after each namelist
-
-    # Render cards (e.g., ATOMIC_POSITIONS {crystal} ... data ...)
-    for card in cards:
-        option = f" {{{card.option}}}" if card.option else ""
-        content.append(f"{card.name.upper()}{option}")
-        content.append(card.data)
-        content.append("")  # Empty line after each card
-
-    # QE uses a single input file, conventionally "pw.in"
-    return {"pw.in": "\n".join(content)}
-
-
-def _render_vasp_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
-    """
-    Renders VASP input files (INCAR, KPOINTS, POSCAR).
-
-    Returns:
-        Dict with keys: INCAR, KPOINTS, POSCAR (as available)
-    """
-    files = {}
-
-    # 1. Render INCAR from namelists
-    if "INCAR" in namelists:
-        incar_content = []
-        for key, val in namelists["INCAR"].items():
-            val_str = _format_value(val, format_type="vasp")
-            if val_str is not None:  # Skip None values
-                incar_content.append(f"{key.upper()} = {val_str}")
-        files["INCAR"] = "\n".join(incar_content)
-
-    # 2. Render KPOINTS and POSCAR from cards
-    for card in cards:
-        if card.name.upper() == "KPOINTS":
-            files["KPOINTS"] = card.data
-        elif card.name.upper() == "POSCAR":
-            files["POSCAR"] = card.data
-
-    return files
-
-
-def _render_lammps_input(namelists: Dict[str, Dict[str, Any]], cards: List[InputCard]) -> Dict[str, str]:
-    """
-    Renders a single LAMMPS input script.
-
-    Returns:
-        Dict with single key "in.lammps" containing the complete input script
-    """
-    content = []
-
-    # 1. Render variables
-    if "variables" in namelists:
-        for key, val in namelists["variables"].items():
-            val_str = _format_value(val, format_type="lammps")
-            if val_str is not None:  # Skip None values
-                content.append(f"variable {key} equal {val_str}")
-        content.append("")  # Add a newline
-
-    # 2. Render commands (assumes one 'commands' card)
-    for card in cards:
-        if card.name.lower() == "commands":
-            content.append(card.data)
-
-    # LAMMPS uses a single input file, conventionally "in.lammps"
-    return {"in.lammps": "\n".join(content)}
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Error writing files to {input_data.base_path}: {str(e)}"],
+            **_envelope_base
+        )
 
 
 # ============================================================================

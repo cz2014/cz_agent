@@ -98,9 +98,8 @@ def ensure_dict(value: Any, param_name: str = "parameter") -> Any:
 
 def fs_taskspace(task_id: str) -> ResultEnvelope:
     """
-    Creates a subdirectory for organizing task-specific files.
+    Creates a subdirectory for organizing task-specific files. (If exactly one supported task, do NOT call this function!)
     Always creates subdirectory under AGENT_WORKSPACE.
-    If exactly one supported task, do NOT call this function!
 
     Args:
         task_id: Required subdirectory name for task organization
