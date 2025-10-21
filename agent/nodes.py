@@ -4,6 +4,7 @@ LangGraph nodes for each phase of the workflow.
 import json
 import datetime
 import logging
+import xmltodict
 from typing import Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
 from collections import Counter
@@ -443,6 +444,50 @@ class BaseNode:
 
         return "\n".join(lines)
 
+    def _format_evidence_for_selection(self, store, all_summaries: List[Dict]) -> str:
+        """Format evidence summaries for tool selection using XML.
+
+        Args:
+            store: EvidenceStore instance (unused, kept for compatibility)
+            all_summaries: List of dicts with query_id, query, summary keys
+
+        Returns:
+            XML-formatted string with all evidence summaries
+        """
+        if not all_summaries:
+            return ""
+
+        # Wrap summaries in XML structure
+        data = {"all_evidence": {"evidence": all_summaries}}
+        return xmltodict.unparse(data, pretty=True)
+
+    def _format_evidence_for_execution(self, store, query_ids: List[str]) -> str:
+        """Format evidence for parameter inference using XML.
+
+        Args:
+            store: EvidenceStore instance
+            query_ids: List of evidence query_ids bound to tools
+
+        Returns:
+            XML-formatted string with bound evidence summaries
+        """
+        if not query_ids:
+            return ""
+
+        # Fetch complete summary data for each query_id
+        evidence_list = []
+        for query_id in query_ids:
+            summary_data = store.get_collective_summary(query_id)
+            if summary_data:
+                evidence_list.append(summary_data)
+
+        if not evidence_list:
+            return ""
+
+        # Wrap in XML structure
+        data = {"bound_evidence": {"evidence": evidence_list}}
+        return xmltodict.unparse(data, pretty=True)
+
     def _propose_tool_evidence(self, state: AgentState, pending_local_msgs: List, artifacts=None, tool_results=None) -> dict:
         """Lightweight tool proposal without parameter inference (Step 1: no evidence keys yet).
 
@@ -475,11 +520,20 @@ class BaseNode:
         # Get tool selection prompt from config
         tool_selection_prompt = self._get_config("system_prompts", "tool_selection_prompt")
 
-        # Build temporary context with tool selection prompt BEFORE tool descriptions (reference data, not persisted)
+        # Get evidence context if available
+        from mcp_tools.store import EvidenceStore
+        store = EvidenceStore()
+        all_summaries = store.list_all_collective_summaries()
+        evidence_context = self._format_evidence_for_selection(store, all_summaries) if all_summaries else None
+
+        # Build temporary context: Available tools → Evidence → Tool selection prompt (reference data, not persisted)
         temp_context = [
-            SystemMessage(content=tool_selection_prompt),
-            SystemMessage(content=f"Available tools (short descriptions):\n{tools_section}")
+            SystemMessage(content=f"Available tools (short descriptions):\n{tools_section}"),
+            SystemMessage(content=evidence_context) if evidence_context else None,
+            SystemMessage(content=tool_selection_prompt)
         ]
+        # Filter out None entries
+        temp_context = [msg for msg in temp_context if msg is not None]
 
         # Build conversation with tool selection prompt and tool descriptions in temp_context
         conversation = self._build_conversation_with_context(state, pending_local_msgs, temp_context)
@@ -502,8 +556,13 @@ class BaseNode:
             result_msg = AIMessage(content="; ".join(result_parts))
             pending_local_msgs.append(result_msg)
 
-            # Convert to tool_calls format for compatibility
-            tool_calls = [{"name": item.tool_name, "args": {}, "reasons": item.reason or ""} for item in result.act]
+            # Convert to tool_calls format for compatibility (include evidence_ids as query_ids)
+            tool_calls = [{
+                "name": item.tool_name,
+                "args": {},
+                "reasons": item.reason or "",
+                "evidence_ids": item.evidence_ids
+            } for item in result.act]
 
             # Format for UI display with completion summary
             ui_response = self._format_tools_for_display(
@@ -562,13 +621,13 @@ class BaseNode:
 
         return llm_with_tools
 
-    def _invoke_tool_llm_with_coverage(self, messages, llm_with_tools, required_tool_names=None):
+    def _invoke_tool_llm_with_coverage(self, messages, llm_with_tools, required_tool_names):
         """Invoke tool LLM with coverage validation wrapper.
 
         Args:
             messages: Conversation history
             llm_with_tools: LLM with tools already bound
-            required_tool_names: Optional list of tool names that MUST be called
+            required_tool_names: List of tool names that MUST be called (required parameter)
 
         Returns:
             Tuple[bool, Union[AIMessage, str]]:
@@ -576,7 +635,7 @@ class BaseNode:
                 - (False, str): Failure - Error message explaining coverage mismatch
 
         Retry Logic:
-        - If required_tool_names provided: validate coverage
+        - Validate coverage against required_tool_names
         - If missing/extra tools: retry up to MAX_TOOL_PROMPT_RETRIES (from config)
         - Add minimal feedback: "Missing: [names]. Extra: [names]."
         - On final failure: return (False, error_msg) instead of invalid result
@@ -591,18 +650,29 @@ class BaseNode:
             attempt = 0
             conversation = list(messages)
 
-            # Add tool execution prompt before first attempt
-            if required_tool_names:
-                tool_execution_prompt = self._get_config("system_prompts", "tool_execution_prompt")
-                conversation.append(SystemMessage(content=tool_execution_prompt))
+            # Generate dynamic tool execution prompt based on required_tool_names
+            tool_count = len(required_tool_names)
+            tool_list_numbered = "\n".join([
+                f"{i+1}. `{name}`" for i, name in enumerate(required_tool_names)
+            ])
+
+            tool_execution_prompt = f"""Tool Execution.
+
+You MUST generate parameters for the following **{tool_count}** tool calls, in this exact order:
+
+{tool_list_numbered}
+
+**Instructions:**
+1. For **each** tool in the list above, you MUST infer and supply a complete, valid parameter set.
+2. Base all parameters on the conversation history, plan, and context.
+3. Use explicit values only; no placeholders.
+4. After generating calls for all **{tool_count}** tools, you must stop."""
+
+            conversation.append(SystemMessage(content=tool_execution_prompt))
 
             while attempt <= MAX_TOOL_PROMPT_RETRIES:
                 # Call existing _invoke_tool_llm (which has logging)
                 result = self._invoke_tool_llm(conversation)
-
-                # If no coverage requirement, return immediately
-                if not required_tool_names:
-                    return (True, result)
 
                 # Validate coverage - must match both tool names AND counts
                 called_counts = Counter([tc.get("name") for tc in (result.tool_calls or [])])
@@ -658,6 +728,20 @@ class BaseNode:
         base_conversation = self._build_conversation_with_context(
             state, None
         )
+
+        # Extract bound evidence query_ids and add context
+        from mcp_tools.store import EvidenceStore
+        store = EvidenceStore()
+
+        bound_query_ids = []
+        for p in proposals:
+            bound_query_ids.extend(p.get("evidence_ids", []))
+
+        # Add evidence context to base conversation if query_ids are bound
+        if bound_query_ids:
+            evidence_context = self._format_evidence_for_execution(store, bound_query_ids)
+            if evidence_context:
+                base_conversation.append(SystemMessage(content=evidence_context))
 
         # Track state
         artifacts_to_add = []
