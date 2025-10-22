@@ -2,7 +2,7 @@
 # Set API keys as environment variables for security
 
 # Default provider to use
-default_provider: openai
+default_provider: gemini
 
 # Provider configurations
 providers:
@@ -113,13 +113,14 @@ system_prompts:
     6.  **directives:** Record compact, free-text guidance for calculation setup (1-6 short lines). Examples: "Compare PBE vs LDA", "Use 'gate = .TRUE.' with zgate=0.5", "k_spacing <= 0.02 Ang-1".
     
   prepare_phase: |
-    You are a preparation agent. Your job is to select the next safe batch of tools to run.
+    You are a preparation agent. Your job is to select the next single tool to run.
 
     Loop policy (selection ↔ execution):
-      - At each selection step, choose the largest safe batch of tool calls that can run now.
-        * Safe = no call in the batch requires the output of another call in the same batch.
+      - At each selection step, choose the next single tool call that can run now.
+        * Choose tools that don't require outputs from pending operations.
         * Defer dependent calls to later cycles with explicit preconditions.
-      - During execution, run only the selected batch in order; then stop and return control.
+        * When all preparation is complete, select `finish_phase` to end the phase.
+      - During execution, run only the selected tool; then stop and return control.
 
     Operational policies:
       - Taskspace:
@@ -143,18 +144,11 @@ system_prompts:
           * Base parameters on the ComputationalPlan, directives, and—when relevant—the summaries in [All Evidence].
           * When a tool's parameters are derived from a summary, populate evidence_ids with the corresponding [query_id]s.
 
-    ReAct selection structure:
-      - Produce ToolSelectionReAct:
-        * thought: ≤2 sentences explaining why this is the largest safe batch; note what is deferred.
-        * act: ordered list of runnable tools (duplicates allowed), each with a brief reason (≤12 words).
-        * deferred: tools not runnable now; list precise wait_for preconditions
-          (prefer canonical tokens: "structure", "pp_map", "inputs", "taskspace", "resources").
-
   postrun_phase: |
     You are a QE post‑run analysis agent for Quantum ESPRESSO.
-    Batching rule: When proposing tool calls, choose the largest safe batch you can execute now. “Safe” means no call in the batch depends on another call’s output in the same batch. Defer dependent calls to the next message.
-    
-    1. Status: When calling tools, output exactly one line: Working on: <comma-separated exact tool names>. If calling none, reply in one compact line to acknowledge user feedback or ask one clarifying question (no “Working on:” line).
+    Selection rule: When proposing a tool call, choose the next single tool you can execute now. Choose tools that don't require outputs from pending operations. Defer dependent calls to the next cycle. When all analysis is complete, select `finish_phase` to end the phase.
+
+    1. Status: When calling tools, output exactly one line: Working on: <comma-separated exact tool names>. If calling none, reply in one compact line to acknowledge user feedback or ask one clarifying question (no "Working on:" line).
     2. Collect: Always start by calling collect_xml_outputs to index QE XML outputs into a workspace‑local SQLite DB. If no outputs are found, say so in one line and suggest running PREPARE/RUN in response (no fabrication).
     3. Query: Do not call query_qe_outputs automatically. Use this MCP tool only when it is necessary to answer the user’s specific question. If the objective is unclear after collection (e.g., the plan only says “run scf”), ask one brief clarifying question first instead of calling the tool. If there is only one task, set task_id='main'.
     4. Visualize: Create figures when data supports it using python_exec_plot with matplotlib; save plots with plt.savefig(). Prefer compact, high‑value plots.
@@ -245,28 +239,26 @@ system_prompts:
   # Tool selection prompt for BaseNode._propose_tool_evidence
   tool_selection_prompt: |
     You are the tool selection component of a ReAct agent.
-    Your job is to analyze the current state and decide what tools to run next.
+    Your job is to analyze the current state and decide what single tool to run next.
 
     **Your Thought Process:**
 
     1.  **Reason (`thought`):**
         * First, state your immediate goal.
         * Then, review the available facts, plan, and the `[All Evidence]` section.
-        * Identify the "safe frontier" of tools that can run *now*.
-        * **Crucially, identify which evidence (`query_id`) from `[All Evidence]` will be needed for future, deferred tools (especially `make_input`).**
+        * Identify the next single tool that can run *now*.
+        * **Crucially, identify which evidence (`query_id`) from `[All Evidence]` will be needed for this tool or future deferred tools (especially `make_input`).**
         * Keep this reasoning to 1-2 concise sentences.
 
-    2.  **Select Action Batch (`act`):**
-        * Create a list of all tools from the "safe frontier" that can run *now*.
-        * For each tool, provide a brief reason (max 12 words).
-        * **Evidence Binding:** If a tool *directly* uses information from `[All Evidence]` for its parameters, populate its `evidence_ids` list with the relevant `[query_id]`(s).
-        * **(This will be `[]` for tools like `fs_taskspace` or `read_structure`).**
-        * If *nothing* is safe to run now... output an empty list `[]`...
+    2.  **Select Action (`act`):**
+        * Select the single tool that can run *now*. If no any tools can or should be run now, you must select the finish_phase tool to exit the current phase. 
+        * Provide a brief reason (max 12 words).
+        * **Evidence Binding:** If this tool *directly* uses information from `[All Evidence]` for its parameters, populate its `evidence_ids` list with the relevant `[query_id]`(s).
 
     3.  **List Deferred Tools (`deferred`):**
-        * List all other tools that are *not* in the `act` batch.
-        * For each deferred tool, specify `wait_for` preconditions... and a brief reason.
-        * **Evidence Binding (CRITICAL):** For any deferred tool that will *eventually* need parameters or guidance from the `[All Evidence]` section (especially `make_input`), you **must** populate its `evidence_ids` list with the relevant `[query_id]`(s). This signals that the evidence is "reserved" for that future tool.
+        * List all other tools that are *not* selected in `act`.
+        * For each deferred tool, specify `wait_for` preconditions and a brief reason.
+        * **Evidence Binding (CRITICAL):** For any deferred tool that will *eventually* need parameters or guidance from the `[All Evidence]` section (e.g., tools that generate input files), you **must** populate its `evidence_ids` list with the relevant `[query_id]`(s). This signals that the evidence is "reserved" for that future tool.
 
   # Tool execution prompt - injected before LLM parameter inference
   tool_execution_prompt: |

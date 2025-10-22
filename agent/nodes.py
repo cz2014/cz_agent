@@ -541,14 +541,31 @@ class BaseNode:
         # Use structured output to get tool selections (ReAct style)
         result = self._invoke_structured_llm(ToolSelectionReAct, conversation, context_info="(tool_selection)")
 
-        if result.act:
+        # Check if selected tool is finish_phase (signals phase completion)
+        if result.act.tool_name == "finish_phase":
+            # No real tools needed - finalize phase
+            result_msg = AIMessage(
+                content=f"Tool selection (ReAct): Thought: {result.thought}; Act: finish_phase - No more tools needed for this phase."
+            )
+            pending_local_msgs.append(result_msg)
+
+            ui_response = self._format_phase_finalization(state)
+            return {
+                "phase_step": "finalize",
+                "ui_response": ui_response,
+                "artifacts": artifacts or [],
+                "local_artifacts": artifacts or [],
+                "local_messages": pending_local_msgs
+            }
+        else:
+            # Real tool selected - propose it
             # Add LLM result to pending_local_msgs (will be persisted)
-            tool_names = [item.tool_name for item in result.act]
+            tool_names = [result.act.tool_name]
 
             # Build comprehensive result message including thought, act, and deferred
             result_parts = [f"Tool selection (ReAct):"]
             result_parts.append(f"Thought: {result.thought}")
-            result_parts.append(f"Act: {tool_names}")
+            result_parts.append(f"Act: {tool_names[0]}")
             if result.deferred:
                 deferred_summary = [f"{item.tool_name} (wait_for: {', '.join(item.wait_for)})" for item in result.deferred]
                 result_parts.append(f"Deferred: {deferred_summary}")
@@ -558,11 +575,11 @@ class BaseNode:
 
             # Convert to tool_calls format for compatibility (include evidence_ids as query_ids)
             tool_calls = [{
-                "name": item.tool_name,
+                "name": result.act.tool_name,
                 "args": {},
-                "reasons": item.reason or "",
-                "evidence_ids": item.evidence_ids
-            } for item in result.act]
+                "reasons": result.act.reason or "",
+                "evidence_ids": result.act.evidence_ids
+            }]
 
             # Format for UI display with completion summary
             ui_response = self._format_tools_for_display(
@@ -578,21 +595,6 @@ class BaseNode:
                 "artifacts": artifacts or [],
                 "local_artifacts": artifacts or [],
                 "local_messages": pending_local_msgs,  # Transfer staging area
-            }
-        else:
-            # No tools needed - add result to pending_local_msgs and finalize
-            result_msg = AIMessage(
-                content=f"Tool selection (ReAct): Thought: {result.thought}; Act: No tools needed for this phase."
-            )
-            pending_local_msgs.append(result_msg)
-
-            ui_response = self._format_phase_finalization(state)
-            return {
-                "phase_step": "finalize",
-                "ui_response": ui_response,
-                "artifacts": artifacts or [],
-                "local_artifacts": artifacts or [],
-                "local_messages": pending_local_msgs
             }
 
     def _dynamical_binding_tools(self, selected_tool_names: List[str]):

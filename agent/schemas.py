@@ -189,7 +189,7 @@ ToolName = Literal[
     "make_input", "read_structure", "scan_pseudopotentials",
     "search_materials_project", "make_jobscript", "fs_taskspace",
     "python_exec_structure", "collect_xml_outputs",
-    "query_qe_outputs", "python_exec_plot"
+    "query_qe_outputs", "python_exec_plot", "finish_phase"
 ]
 
 
@@ -226,11 +226,11 @@ class ToolSelectionReAct(BaseModel):
     """
     ReAct-style selection:
     - thought: deliberate reasoning
-    - act: the largest safe batch of tool calls to execute now (can run in parallel)
+    - act: single tool to execute now (mandatory - use 'finish_phase' to end phase)
     - deferred: tools deliberately postponed with explicit dependencies
     """
-    thought: str = Field(description="Deliberate reasoning: goal, current facts, safe-batch check")
-    act: List[ActItem] = Field(default_factory=list, description="List of tools to run now (can execute in parallel)")
+    thought: str = Field(description="Deliberate reasoning: goal, current facts, next tool selection")
+    act: ActItem = Field(description="Single tool to execute now (use 'finish_phase' when all tasks complete)")
     deferred: List[DeferredItem] = Field(default_factory=list, description="Tools to run later with reasons")
 
 

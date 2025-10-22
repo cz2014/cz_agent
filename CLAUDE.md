@@ -380,13 +380,13 @@ Tool execution uses a two-stage flow to minimize token usage and improve reliabi
 
 **Stage 1: Tool Selection (Lightweight)**
 - Uses ToolSelectionReAct schema with ReAct pattern: thought → act → deferred
-- ActItem: Tools to run now (can execute in parallel)
+- ActItem: Single tool to run now (sequential execution)
 - DeferredItem: Tools postponed with explicit dependencies (wait_for)
 - LLM sees only tool names + short descriptions (no full schemas)
 
 **Stage 2: Parameter Inference (Focused)**
-- Dynamic binding: `_dynamical_binding_tools()` binds only selected tools
-- Coverage validation: `_invoke_tool_llm_with_coverage()` ensures all tools called
+- Dynamic binding: `_dynamical_binding_tools()` binds only selected tool
+- Coverage validation: `_invoke_tool_llm_with_coverage()` ensures tool is called
 - Retry logic: Up to MAX_TOOL_PROMPT_RETRIES (from config) with minimal feedback
 - Failure handling: Returns to await_approval on retry exhaustion
 
@@ -394,6 +394,7 @@ Tool execution uses a two-stage flow to minimize token usage and improve reliabi
 - Reduced context size (no unused tool schemas)
 - Better parameter inference (focused context)
 - Explicit dependency tracking (deferred items)
+- Simpler execution flow with sequential tool calls
 
 ## Streamlined Logging System
 
