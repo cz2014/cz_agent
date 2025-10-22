@@ -272,16 +272,15 @@ system_prompts:
   tool_execution_prompt: |
     Tool Execution.
 
-    - Execute exactly and only the 'act' items from the last ToolSelectionReAct, each the exact number of times (duplicates allowed and required). Do not add or omit tools.
-    - Distinguish parameters across repeated calls (e.g., taskspaces, task IDs, structures).
-    - Do NOT execute 'deferred' items; they are for planning only.
-    - Maintain the prepare_phase policies (taskspace, structure/PP precedence, input → scheduling order).
-    - After finishing this batch, stop; selection will run again next.
+    You MUST generate parameters for the following **{tool_count}** tool calls, in this exact order:
 
-    Example: If selected tools are [make_input, make_input, make_jobscript]:
-    - You MUST call make_input TWICE (once for each material/task)
-    - You MUST call make_jobscript ONCE
-    - Each call should have different appropriate parameters
+    {tool_list_numbered}
+
+    **Instructions:**
+    1. For **each** tool in the list above, you MUST infer and supply a complete, valid parameter set.
+    2. Base all parameters on the conversation history, plan, and context.
+    3. Use explicit values only; no placeholders.
+    4. After generating calls for all **{tool_count}** tools, you must stop.
 
   # Evidence summarization prompt for RAG retrieval
   evidence_summarization_prompt: |

@@ -656,17 +656,12 @@ class BaseNode:
                 f"{i+1}. `{name}`" for i, name in enumerate(required_tool_names)
             ])
 
-            tool_execution_prompt = f"""Tool Execution.
-
-You MUST generate parameters for the following **{tool_count}** tool calls, in this exact order:
-
-{tool_list_numbered}
-
-**Instructions:**
-1. For **each** tool in the list above, you MUST infer and supply a complete, valid parameter set.
-2. Base all parameters on the conversation history, plan, and context.
-3. Use explicit values only; no placeholders.
-4. After generating calls for all **{tool_count}** tools, you must stop."""
+            # Read prompt from config and format with dynamic values
+            prompt_template = self._get_config("system_prompts", "tool_execution_prompt")
+            tool_execution_prompt = prompt_template.format(
+                tool_count=tool_count,
+                tool_list_numbered=tool_list_numbered
+            )
 
             conversation.append(SystemMessage(content=tool_execution_prompt))
 
