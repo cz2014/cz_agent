@@ -2,7 +2,7 @@
 # Set API keys as environment variables for security
 
 # Default provider to use
-default_provider: gemini
+default_provider: openai
 
 # Provider configurations
 providers:
@@ -15,7 +15,7 @@ providers:
   # OpenAI
   openai:
     api_key: ${OPENAI_API_KEY}
-    model: gpt-5
+    model: gpt-5-mini
     
   # Local models (Ollama or custom endpoint)
   local:
@@ -83,13 +83,13 @@ rag:
 
   # Retrieval parameters
   retrieval:
-    top_k: 12                   # Number of documents to retrieve
+    top_k: 8                   # Number of documents to retrieve
 
   # Evidence gate thresholds (binary decision: success or failure)
   evidence_gate:
     min_sources: 1             # Minimum unique sources for success
-    max_distance_threshold: 0.60  # Maximum L2 distance for best match (lower = better, 0 = identical)
-    max_evidence: 12            # Maximum evidence records to save
+    max_distance_threshold: 0.55  # Maximum L2 distance for best match (lower = better, 0 = identical)
+    max_evidence: 8            # Maximum evidence records to save
 
 # System prompts for different workflow phases
 system_prompts:
