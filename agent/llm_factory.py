@@ -121,7 +121,7 @@ def get_llm(provider: str = "gemini", config_path: str = "profiles/llm_config.ya
     avoiding multiple API connections for the same configuration.
     
     Args:
-        provider: LLM provider name (gemini, deepseek, local)
+        provider: LLM provider name (gemini, openai, local)
         config_path: Path to configuration file
         
     Returns:
@@ -150,16 +150,14 @@ def get_llm(provider: str = "gemini", config_path: str = "profiles/llm_config.ya
                 temperature=provider_config.get("temperature", 0.7)
             )
             
-        elif provider == "deepseek":
+        elif provider == "openai":
             if not api_key:
                 logger.warning(f"No API key found for provider {provider}")
                 return None
-                
+
             return ChatOpenAI(
                 api_key=SecretStr(api_key),  # Wrap with SecretStr
-                base_url=provider_config.get("base_url", "https://api.deepseek.com/v1"),
-                model=provider_config.get("model", "deepseek-chat"),
-                temperature=provider_config.get("temperature", 0.7)
+                model=provider_config.get("model", "gpt-5")
             )
             
         elif provider == "local":

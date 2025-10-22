@@ -146,7 +146,7 @@ class AgentGraph:
         """Initialize graph with dependency injection support.
         
         Args:
-            llm_provider: Provider name (gemini, deepseek, local)
+            llm_provider: Provider name (gemini, openai, local)
             config_path: Path to config file
             llm: Optional pre-built LLM for testing (dependency injection)
         """
@@ -508,7 +508,7 @@ def create_agent_graph(
     """Create and configure the agent graph with dependency injection support.
 
     Args:
-        llm_provider: Provider name (gemini, deepseek, local)
+        llm_provider: Provider name (gemini, openai, local)
         config_path: Path to config file
         llm: Optional pre-built LLM for testing
         db_path: Database path for checkpoints (use 'in_memory' for RAM-only)

@@ -75,7 +75,7 @@ async def test_cli_plan_phase_with_restart(temp_workspace):
     print("📋 PHASE 1: Initial Run (Ask Question → Quit)")
     print("="*60)
 
-    user_message = "I want to carry out a scf calculation for MoS2 monolayer, use PPs in ./, use the structure file I provide"
+    user_message = "I want to carry out a scf calculation for MoS2 monolayer, use PPs in ./, use the structure file I provide; do not use any other structure, stick to my structure file"
     print(f"User input: '{user_message}'")
     print("Expected: Agent asks for structure file path, then we quit")
 

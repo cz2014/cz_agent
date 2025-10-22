@@ -34,7 +34,12 @@ class CLIApp:
 
         # Create agent graph with database path
         try:
-            self.agent_graph = create_agent_graph(db_path=db_path)
+            # Load config to get default provider
+            from agent.llm_factory import load_config
+            config = load_config()
+            llm_provider = config.get('default_provider', 'gemini')
+
+            self.agent_graph = create_agent_graph(llm_provider=llm_provider, db_path=db_path)
         except Exception as e:
             self.console.print(f"[red]Error setting up agent: {e}[/red]")
             self.agent_graph = None

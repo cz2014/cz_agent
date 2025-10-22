@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a single-agent, chat-style CLI system powered by **LangGraph** for running first-principles studies with Quantum ESPRESSO (QE). The agent uses configurable LLM providers (Gemini, DeepSeek, local models) to help users through a natural language interface to plan calculations, generate inputs, and analyze results after HPC job execution.
+This is a single-agent, chat-style CLI system powered by **LangGraph** for running first-principles studies with Quantum ESPRESSO (QE). The agent uses configurable LLM providers (Gemini, OpenAI, local models) to help users through a natural language interface to plan calculations, generate inputs, and analyze results after HPC job execution.
 
 ## Project Schedule Summary
 
@@ -18,7 +18,7 @@ The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a
 Key features:
 - **LangGraph state machine and interactive** nonlinear state transition, unified phase transitions for user interaction, refine the plan and prepare the input, then can return to the plan if input not fit
 - **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
-- **Multi-LLM support**: Gemini (default), DeepSeek, and local models
+- **Multi-LLM support**: Gemini, OpenAI, and local models
 - **Automatic tool calling**: PREPARE phase determines tools from structured plan
 - **Node-specific tool access**: Different phases access different tool subsets
 
@@ -38,7 +38,7 @@ Required environment variables for operation:
 
 - **AGENT_WORKSPACE**: Root directory for all file operations (auto-set by CLI to workspace path)
 - **GOOGLE_API_KEY**: API key for Gemini LLM provider
-- **DEEPSEEK_API_KEY**: API key for DeepSeek LLM provider (optional, only if using DeepSeek)
+- **OPENAI_API_KEY**: API key for OpenAI LLM provider
 - **MATERIALS_PROJECT_API_KEY**: API key for Materials Project structure downloads (optional, only if using MP)
 
 Configuration in `profiles/llm_config.yaml` uses `${VAR}` syntax to reference environment variables.

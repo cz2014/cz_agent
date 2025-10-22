@@ -2,7 +2,7 @@
 # Set API keys as environment variables for security
 
 # Default provider to use
-default_provider: gemini
+default_provider: openai
 
 # Provider configurations
 providers:
@@ -12,13 +12,10 @@ providers:
     model: gemini-2.5-flash-preview-09-2025
     temperature: 0.1
     
-  # DeepSeek (OpenAI-compatible API)
-  deepseek:
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    model: deepseek-chat
-    temperature: 0.7
-    max_tokens: 4096
+  # OpenAI
+  openai:
+    api_key: ${OPENAI_API_KEY}
+    model: gpt-5
     
   # Local models (Ollama or custom endpoint)
   local:
@@ -31,7 +28,7 @@ providers:
 # Fallback chain - if primary provider fails, try these in order
 fallback_order:
   - gemini
-  - deepseek
+  - openai
   - local
 
 # Request settings

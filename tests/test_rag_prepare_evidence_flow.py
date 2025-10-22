@@ -88,12 +88,16 @@ async def test_rag_prepare_evidence_flow(temp_workspace):
 
     # Query designed to trigger router decision="query" for RAG retrieval
     user_query = (
-        "I want to calculate a charged MoS2 monolayer in a gated DFT scheme. "
-        "Related QE parameter is 'gate', find all related parameters, "
-        "find how to arrange the relative positions of gate, barrier and 2D materials in the references. "
-        "We will need to relax the MoS2 structure with gate so a barrier potential is necessary "
-        "The total charge of MoS2 is -0.1e, use the structure file in './MoS2.cif', "
-        "and use the PPs is under './'"
+        "I need to perform a structural relaxation of a charged MoS2 monolayer "
+        "using the Gated DFT scheme in Quantum ESPRESSO. "
+        "The total charge is -0.1e. "
+        "Before you make the plan, you should use RAG (query) to determine: "
+        "- The specific QE parameters for the potential, the correct physical setup and especially how to arrange the relative positions of gate, barrier and 2D materials. "
+        "Below are requirements for calculation: "
+        "1. Use PPs located in './' "
+        "2. Energy cutoff should be 60 Ry "
+        "3. Use strcture file in './MoS2.cif' "
+        "4. Only do relaxation, do not do any other calculations like scf or dos "
     )
 
     print(f"\nConfiguration")
