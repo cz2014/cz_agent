@@ -8,15 +8,13 @@ This is a single-agent, chat-style CLI system powered by **LangGraph** for runni
 
 ## Project Schedule Summary
 
-The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
+The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 2-phase loop workflow:
 
 1. **PLAN** - User request intake, structured plan generation, and approval with unified phase transition
 2. **PREPARE** - Determine required tools from plan, generate QE inputs and emit a single sbatch script with interrupt-based HPC wait and unified phase transition
-3. **POSTRUN** - Parse outputs, analyze, and visualize results with unified phase transition
-4. **ARCHIVE** - Optional bundling and cleanup
 
 Key features:
-- **LangGraph state machine and interactive** nonlinear state transition, unified phase transitions for user interaction, refine the plan and prepare the input, then can return to the plan if input not fit
+- **LangGraph state machine and interactive** looping phase transition (PLAN ↔ PREPARE), unified phase transitions for user interaction, allowing continuous refinement between planning and preparation
 - **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
 - **Multi-LLM support**: Gemini, OpenAI, and local models
 - **Automatic tool calling**: PREPARE phase determines tools from structured plan
@@ -144,7 +142,7 @@ project-root/
 │   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── state.py     # LangGraph state schema with reducers and artifact encoding
-│   └── schemas.py   # Pydantic models for structured data (ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem)
+│   └── schemas.py   # Pydantic models: Task, DeferredTask, ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem, PhaseSummary
 ├── cli/             # Streaming natural language interactive loop
 │   ├── app.py       # Main CLI with LangGraph integration
 │   └── context.py   # Context management
@@ -187,10 +185,6 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
   - Available plugin: `plugin_supercell_make(structure, reps)`
   - **data_keys**: Optional binding map to fetch database values by reference (see schema below)
 
-- **python_exec_plot(code, work_dir, data_keys)**: Execute code for custom plots/analysis (POSTRUN phase)
-  - No automatic validation
-  - Convention: Save plots with `plt.savefig()` to create artifacts
-  - **data_keys**: Optional binding map to fetch QE outputs from database
 
 #### Data Keys Schema
 Pass keys instead of full data to avoid token bloat:
@@ -267,18 +261,7 @@ All python execution tools (`python_exec_structure`, `python_exec_plot`) follow 
 ### Phase-Specific Tool Access
 - **PLAN**: No tools (structured LLM output only)
 - **PREPARE**: read_structure, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_structure
-- **POSTRUN**: collect_xml_outputs, query_qe_outputs, python_exec_plot
-- **ARCHIVE**: fs_taskspace
 
-## Database Storage Infrastructure
-
-**QEOutputStore** (`mcp_tools/store.py`) provides workspace-local SQLite database for parsed QE outputs:
-
-- **Location**: `{workspace}/.store/qe_outputs.db`
-- **Purpose**: Enables efficient querying of calculation results without re-parsing XML
-- **Schema**: Scalar fields (total_energy, converged, fermi_energy, pressure) + JSON fields (forces, stress, k_points, eigenvalues, cell_parameters)
-- **Usage**: `collect_xml_outputs()` writes parsed data; `query_qe_outputs()` reads with natural language queries
-- **Benefits**: Fast queries, preserves full XML, supports task-based retrieval
 
 ## Message Management Architecture
 
@@ -332,12 +315,12 @@ lines = ["[All Evidence]", f"[query_id]: {id}", ...]  # Harder for LLM to parse
 ## Compute/Gate Routing Pattern
 
 Efficient interrupt/resume with two node types:
-- **Compute Nodes** (PlanNode, PrepareNode, PostrunNode, ArchiveNode): Execute heavy LLM calls and tools, store pending updates
-- **Single GateNode**: Handles all phase transitions (PLAN→PREPARE→POSTRUN→ARCHIVE), generates summaries, processes user responses, supports back navigation
+- **Compute Nodes** (PlanNode, PrepareNode): Execute heavy LLM calls and tools, store pending updates
+- **Single GateNode**: Handles all phase transitions (PLAN ↔ PREPARE loop), generates summaries, processes user responses
 
 ## Unified Tool Execution Pattern
 
-All tool-using phases (PREPARE, POSTRUN, ARCHIVE) share a unified execution flow implemented in BaseNode.
+The PREPARE phase uses a unified execution flow implemented in BaseNode.
 
 ### Three-Action State Machine
 
@@ -369,10 +352,6 @@ PlanNode uses a router-first approach to handle ambiguous or incomplete user req
 - Interrupt type: "clarification" (distinguished by absence of phase_proposed_calls)
 - After user responds, router re-evaluates (not direct to plan generation)
 
-**Database Awareness:**
-- PREPARE/POSTRUN phases receive database context via system message
-- Lists available calc_ids to prevent invalid data_keys usage
-- Uses QEOutputStore.list_available_calculations()
 
 ## Two-Stage Tool Execution
 

@@ -12,8 +12,7 @@ from langchain_core.outputs import LLMResult
 
 from .state import AgentState
 from .nodes import (
-    PlanNode, PrepareNode, 
-    PostrunNode, ArchiveNode,
+    PlanNode, PrepareNode,
     GateNode  # Single universal gate class
 )
 from .llm_factory import get_llm, load_config, resolve_config_path
@@ -156,7 +155,7 @@ class AgentGraph:
         # Load config once and cache it
         self.config = load_config(self.config_path)
 
-        # Load plugin definitions once for PREPARE and POSTRUN phases
+        # Load plugin definitions for PREPARE phase
         try:
             with open(resolve_config_path("plugins.yaml"), 'r') as f:
                 self.config['plugins_yaml'] = f.read()
@@ -178,8 +177,6 @@ class AgentGraph:
         # Initialize nodes with default workspace_name (will be updated later)
         self.plan_node = PlanNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
         self.prepare_node = PrepareNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
-        self.postrun_node = PostrunNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
-        self.archive_node = ArchiveNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
 
         # Initialize single universal gate node with LLM and config
         self.gate_node = GateNode(llm=self.llm, config=self.config, workspace_name=self.workspace_name)
@@ -212,24 +209,16 @@ class AgentGraph:
         # Add all compute/gate node pairs
         workflow.add_node("plan_compute", self.plan_node.execute)
         workflow.add_node("plan_gate", self.gate_node.execute)
-        
+
         workflow.add_node("prepare_compute", self.prepare_node.execute)
         workflow.add_node("prepare_gate", self.gate_node.execute)
-        
-        workflow.add_node("postrun_compute", self.postrun_node.execute)
-        workflow.add_node("postrun_gate", self.gate_node.execute)
-        
-        workflow.add_node("archive_compute", self.archive_node.execute)
-        workflow.add_node("archive_gate", self.gate_node.execute)
-        
+
         # Define entry point - start with plan compute
         workflow.set_entry_point("plan_compute")
-        
+
         # Add unconditional edges (compute always goes to gate)
         workflow.add_edge("plan_compute", "plan_gate")
         workflow.add_edge("prepare_compute", "prepare_gate")
-        workflow.add_edge("postrun_compute", "postrun_gate")
-        workflow.add_edge("archive_compute", "archive_gate")
         
         # Conditional edges from plan_gate
         workflow.add_conditional_edges(
@@ -248,32 +237,8 @@ class AgentGraph:
             self._route_from_prepare_gate,
             {
                 "prepare_compute": "prepare_compute",   # Refine
-                "postrun_compute": "postrun_compute",   # Proceed
-                "plan_compute": "plan_compute",         # Return to plan
+                "plan_compute": "plan_compute",         # Proceed (loop back)
                 "end": END                              # Quit
-            }
-        )
-        
-        # Conditional edges from postrun_gate
-        workflow.add_conditional_edges(
-            "postrun_gate",
-            self._route_from_postrun_gate,
-            {
-                "postrun_compute": "postrun_compute",   # Refine
-                "archive_compute": "archive_compute",   # Proceed
-                "plan_compute": "plan_compute",         # Return to plan
-                "end": END                              # Quit
-            }
-        )
-        
-        # Conditional edges from archive_gate
-        workflow.add_conditional_edges(
-            "archive_gate",
-            self._route_from_archive_gate,
-            {
-                "archive_compute": "archive_compute",   # Refine (rare)
-                "plan_compute": "plan_compute",         # Return to plan
-                "end": END                              # Complete
             }
         )
         
@@ -294,42 +259,14 @@ class AgentGraph:
     def _route_from_prepare_gate(self, state: AgentState) -> str:
         """Route from prepare gate based on phase."""
         phase = state.get("phase", "PREPARE")
-        
-        if phase == "POSTRUN":
-            return "postrun_compute"
-        elif phase == "PLAN":
+
+        if phase == "PLAN":
             return "plan_compute"
         elif phase == "END":
             return "end"
         else:
             # phase == "PREPARE" means refine
             return "prepare_compute"
-    
-    def _route_from_postrun_gate(self, state: AgentState) -> str:
-        """Route from postrun gate based on phase."""
-        phase = state.get("phase", "POSTRUN")
-        
-        if phase == "ARCHIVE":
-            return "archive_compute"
-        elif phase == "PLAN":
-            return "plan_compute"
-        elif phase == "END":
-            return "end"
-        else:
-            # phase == "POSTRUN" means refine
-            return "postrun_compute"
-    
-    def _route_from_archive_gate(self, state: AgentState) -> str:
-        """Route from archive gate based on phase."""
-        phase = state.get("phase", "ARCHIVE")
-        
-        if phase == "PLAN":
-            return "plan_compute"
-        elif phase == "END":
-            return "end"
-        else:
-            # phase == "ARCHIVE" means refine (rare)
-            return "archive_compute"
 
     async def _ensure_compiled(self):
         """Lazily compile graph with async checkpointer if needed."""
@@ -374,8 +311,6 @@ class AgentGraph:
             self.workspace_name = workspace_name
             self.plan_node.workspace_name = workspace_name
             self.prepare_node.workspace_name = workspace_name
-            self.postrun_node.workspace_name = workspace_name
-            self.archive_node.workspace_name = workspace_name
             self.gate_node.workspace_name = workspace_name
 
         # Setup session callback handler for LLM I/O logging if not already set

@@ -13,8 +13,6 @@ Python rendering guarantees correct syntax for QE/VASP/LAMMPS.
 """
 import os
 import re
-import qeschema
-import xmltodict
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Union, Tuple, Literal
 from pydantic import BaseModel, Field
@@ -48,6 +46,12 @@ class MaterialQuery(BaseModel):
     energy_above_hull: Optional[Tuple[float, float]] = Field(None, description="Energy above hull range in eV/atom")
     spacegroup_number: Optional[int] = Field(None, description="Space group number")
     crystal_system: Optional[str] = Field(None, description="Crystal system: Triclinic, Monoclinic, Orthorhombic, Tetragonal, Trigonal, Hexagonal, Cubic")
+
+
+class ScanPseudopotentialsSchema(BaseModel):
+    """Schema for scanning pseudopotential files."""
+    pp_directory: str = Field(..., description="Root directory path containing pseudopotential files")
+    element_list: List[str] = Field(..., description="List of chemical element symbols to search for (e.g., ['Mo', 'S'])")
 
 
 class MakeInputSchema(BaseModel):
@@ -112,62 +116,128 @@ def read_structure(file_path: str) -> ResultEnvelope:
         return ResultEnvelope(ok=False, errors=[f"Failed to read structure: {str(e)}"], **_envelope_base)
 
 
-def scan_pseudopotentials(pp_directory: str) -> ResultEnvelope:
+def scan_pseudopotentials(query: Union[Dict[str, Any], str]) -> ResultEnvelope:
     """
-    Scan directory for QE pseudopotential files and create element mapping.
-    Select appropriate PP directory from plan.pp_paths based on task requirements.
+    Scan directory recursively for QE and VASP pseudopotential files.
+
+    Searches for pseudopotentials matching the requested element list:
+    - QE format: *.upf, *.UPF files with element prefix (e.g., Mo_ONCV_PBE.upf, S.pbe.UPF)
+    - VASP format: POTCAR or POTCAR.Z files in element-named subdirectories (e.g., Mo/POTCAR.Z)
+
+    Returns all matching files for each element (no priority filtering).
 
     Args:
-        pp_directory: Directory path containing .upf/.UPF files
+        query: Search parameters - Dict or string representation with these fields:
+            - pp_directory: Root directory path containing pseudopotential files
+            - element_list: List of chemical element symbols (e.g., ['Mo', 'S'])
 
     Returns:
-        ResultEnvelope containing pp_map: Dict[element, filename]
-        Example: {"Mo": "Mo_ONCV_PBE-1.2.upf", "S": "S.pbe-n-rrkjus_psl.1.0.0.UPF"}
+        ResultEnvelope containing:
+            - pp_files: Dict mapping element to list of absolute path strings
+            - summary: Description of found files
+
+    Examples:
+        query={'pp_directory': '/path/to/pps', 'element_list': ['Mo', 'S']}
+        Result: pp_files={'Mo': ['/path/to/pps/Mo_ONCV.upf'], 'S': ['/path/to/pps/S.pbe.UPF']}
+
+        query={'pp_directory': '/vasp/pps', 'element_list': ['Mo', 'S']}
+        Result: pp_files={'Mo': ['/vasp/pps/Mo/POTCAR.Z'], 'S': ['/vasp/pps/S/POTCAR.Z']}
+
+        Multiple matches per element:
+        Result: pp_files={'Mo': ['/path/Mo.upf', '/path/Mo/POTCAR.Z'], 'S': ['/path/S.upf']}
     """
+    from .core import ensure_dict
+
+    _envelope_base = {"provenance": {"tool": "io.scan_pseudopotentials", "version": "2.0"}}
+
     try:
-        pp_path = resolve_path(pp_directory)
-        if not pp_path.exists():
-            raise FileNotFoundError(f"Directory {pp_directory} does not exist (resolved to: {pp_path})")
-
-        # Find all .upf and .UPF files
-        pp_files = list(pp_path.glob("*.upf")) + list(pp_path.glob("*.UPF"))
-
-        # Create element → filename mapping
-        pp_map = {}
-        # Pattern matches element at start: Mo.upf, Mo_ONCV_PBE-1.2.upf, Mo.pbe-spn-rrkjus_psl.1.0.0.UPF
-        element_pattern = re.compile(r'^([A-Z][a-z]?)[\._\-]')
-
-        for pp_file in pp_files:
-            filename = pp_file.name
-            match = element_pattern.match(filename)
-            if match:
-                element = match.group(1)
-                # If multiple PPs for same element, prefer shorter names (simpler)
-                if element not in pp_map or len(filename) < len(pp_map[element]):
-                    pp_map[element] = filename
-
-        # Check if any pseudopotentials were found
-        if not pp_map:
+        # Convert query to schema
+        query_dict = ensure_dict(query, "query")
+        if query_dict is None:
             return ResultEnvelope(
                 ok=False,
-                errors=[f"No pseudopotential files found in directory: {pp_directory}"],
-                warnings=["Ensure directory contains .upf or .UPF files with element prefixes (e.g., Mo.upf, S_ONCV.UPF)"],
-                provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
+                errors=["Invalid query format. Expected dict with ScanPseudopotentialsSchema fields."],
+                **_envelope_base
+            )
+
+        scan_query = ScanPseudopotentialsSchema(**query_dict)
+
+        # Resolve and validate directory
+        pp_path = resolve_path(scan_query.pp_directory)
+        if not pp_path.exists():
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"Directory {scan_query.pp_directory} does not exist (resolved to: {pp_path})"],
+                **_envelope_base
+            )
+
+        # Build regex pattern for element matching (e.g., "Mo|S")
+        elements_pattern = '|'.join(re.escape(el) for el in scan_query.element_list)
+        qe_pattern = re.compile(rf'^({elements_pattern})[\._\-].*\.(upf|UPF)$')
+
+        # Store all matching files: element → list of absolute paths
+        pp_files_dict = {el: [] for el in scan_query.element_list}
+
+        # Search for QE pseudopotentials recursively
+        for pp_file in pp_path.rglob("*"):
+            if not pp_file.is_file():
+                continue
+            match = qe_pattern.match(pp_file.name)
+            if match:
+                element = match.group(1)
+                pp_files_dict[element].append(str(pp_file.resolve()))
+
+        # Search for VASP pseudopotentials in element subdirectories
+        for element in scan_query.element_list:
+            # Look for directories matching element name
+            for elem_dir in pp_path.rglob(element):
+                if not elem_dir.is_dir():
+                    continue
+                # Check for POTCAR.Z (compressed)
+                potcar_z = elem_dir / "POTCAR.Z"
+                if potcar_z.is_file():
+                    pp_files_dict[element].append(str(potcar_z.resolve()))
+                # Check for POTCAR (uncompressed)
+                potcar = elem_dir / "POTCAR"
+                if potcar.is_file():
+                    pp_files_dict[element].append(str(potcar.resolve()))
+
+        # Check for missing elements
+        missing_elements = []
+        total_files = 0
+
+        for element in scan_query.element_list:
+            if not pp_files_dict[element]:
+                missing_elements.append(element)
+            else:
+                total_files += len(pp_files_dict[element])
+
+        # Check if all elements were found
+        if missing_elements:
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"No pseudopotentials found for elements: {', '.join(missing_elements)}"],
+                warnings=[
+                    f"Searched recursively in: {pp_path}",
+                    "Expected formats: Element*.upf/UPF (QE) or Element/POTCAR[.Z] (VASP)"
+                ],
+                **_envelope_base
             )
 
         return ResultEnvelope(
             ok=True,
             data={
-                "pp_map": pp_map,
-                "summary": f"Found {len(pp_map)} pseudopotentials"
+                "pp_files": pp_files_dict,
+                "summary": f"Found {total_files} pseudopotential file(s) for {len(scan_query.element_list)} element(s)"
             },
-            provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
+            **_envelope_base
         )
+
     except Exception as e:
         return ResultEnvelope(
             ok=False,
             errors=[f"Failed to scan pseudopotentials: {str(e)}"],
-            provenance={"tool": "io.scan_pseudopotentials", "version": "1.0"}
+            **_envelope_base
         )
 
 
@@ -387,7 +457,9 @@ K_POINTS automatic
     ### Example 2: VASP (Multiple Files)
 
     - The `files` dictionary contains separate entries for `INCAR`,
-      `KPOINTS`, and `POSCAR`.
+      `KPOINTS`, `POSCAR`, and a shell script to generate POTCAR.
+    - POTCAR files must be concatenated from individual element
+      pseudopotential files using the provided script.
 
     ```python
     MakeInputSchema(
@@ -417,6 +489,14 @@ Direct
  0.333333333   0.666666667   0.500000000
  0.333333333   0.666666667   0.621000000
  0.333333333   0.666666667   0.379000000
+\"\"\",
+            "get_potcar.sh": \"\"\"#!/bin/bash
+# Generate POTCAR from pseudopotential files
+# For compressed POTCAR files:
+zcat /path/to/pp/Mo/POTCAR.Z /path/to/pp/S/POTCAR.Z > POTCAR
+
+# OR for uncompressed POTCAR files:
+# cat /path/to/pp/Mo/POTCAR /path/to/pp/S/POTCAR > POTCAR
 \"\"\"
         }
     )
@@ -492,486 +572,3 @@ run             10000
             errors=[f"Error writing files to {input_data.base_path}: {str(e)}"],
             **_envelope_base
         )
-
-
-# ============================================================================
-# OUTPUT PARSING
-# ============================================================================
-
-def collect_xml_outputs() -> ResultEnvelope:
-    """
-    Collect QE XML outputs and store in workspace-local SQLite database.
-    Database location: workspace/.store/qe_outputs.db
-
-    Args:
-        None - automatically searches in AGENT_WORKSPACE
-
-    Returns:
-        ResultEnvelope with collected results and artifacts
-    """
-    from .store import QEOutputStore
-    import sys
-    # Import encode_artifact from agent module
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from agent.state import encode_artifact
-
-    # qeschema is required for this function
-    # (imports are at module level now)
-
-    # Initialize workspace-local store (uses AGENT_WORKSPACE automatically)
-    workspace_path = resolve_path(".")
-    store = QEOutputStore()
-
-    # Find all data-file-schema.xml files
-    xml_files = list(workspace_path.glob("**/*.save/data-file-schema.xml"))
-
-    if not xml_files:
-        return ResultEnvelope(
-            ok=True,
-            data={
-                "collected": [],
-                "total_stored": 0,
-                "database": str(store.db_path),
-                "artifacts": []
-            },
-            warnings=["No QE XML output files found"],
-            provenance={"tool": "io.collect_xml_outputs", "version": "2.0"}
-        )
-
-    artifacts = []
-    stored_results = []
-    warnings = []
-
-    for xml_path in xml_files:
-        try:
-            # Read raw XML text
-            with open(xml_path, 'r', encoding='utf-8') as f:
-                raw_xml = f.read()
-
-            # Parse with qeschema (skip validation for compatibility with all QE versions)
-            pw_document = qeschema.PwDocument()
-            pw_document.read(str(xml_path), validation='skip')
-
-            # Extract task name from path structure
-            # Examples:
-            # workspace/scf/MoS2.save/data-file-schema.xml -> task_name = "scf"
-            # workspace/MoS2.save/data-file-schema.xml -> task_name = "main"
-            try:
-                relative = xml_path.relative_to(workspace_path)
-                parts = relative.parts
-                if len(parts) > 2:  # Has subdirectory
-                    task_name = parts[0]
-                else:  # Direct in workspace
-                    task_name = "main"
-            except:
-                task_name = "unknown"
-
-            # Extract computational results using PwDocument built-in methods
-            parsed_data = {}
-
-            # Get total energy (in Hartree units)
-            try:
-                parsed_data['total_energy'] = pw_document.get_total_energy()
-            except:
-                parsed_data['total_energy'] = None
-
-            # Get atomic positions and symbols
-            try:
-                symbols, positions = pw_document.get_atomic_positions()
-                parsed_data['atomic_symbols'] = symbols
-                parsed_data['atomic_positions'] = positions
-            except:
-                parsed_data['atomic_symbols'] = None
-                parsed_data['atomic_positions'] = None
-
-            # Get cell parameters (in Bohr units)
-            try:
-                parsed_data['cell_parameters'] = pw_document.get_cell_parameters()
-            except:
-                parsed_data['cell_parameters'] = None
-
-            # Get stress tensor
-            try:
-                stress = pw_document.get_stress()
-                parsed_data['stress'] = stress
-                # Calculate pressure from stress tensor (pressure = -trace(stress)/3) in kbar
-                if stress is not None:
-                    # Stress is a 3x3 matrix, calculate trace
-                    trace = stress[0][0] + stress[1][1] + stress[2][2]
-                    parsed_data['pressure'] = -trace / 3.0
-                else:
-                    parsed_data['pressure'] = None
-            except:
-                parsed_data['stress'] = None
-                parsed_data['pressure'] = None
-
-            # Get forces
-            try:
-                symbols_f, forces = pw_document.get_forces()
-                parsed_data['forces'] = forces
-                # Update symbols if not already set
-                if not parsed_data['atomic_symbols']:
-                    parsed_data['atomic_symbols'] = symbols_f
-            except:
-                parsed_data['forces'] = None
-
-            # Get k-points
-            try:
-                parsed_data['k_points'] = pw_document.get_k_points()
-            except:
-                parsed_data['k_points'] = None
-
-            # Get KS eigenvalues (in Hartree units)
-            try:
-                parsed_data['eigenvalues'] = pw_document.get_ks_eigenvalues()
-            except:
-                parsed_data['eigenvalues'] = None
-
-            # Extract convergence status and Fermi energy
-            # These properties don't have built-in methods in PwDocument
-            try:
-                parsed_dict = pw_document.to_dict(validation='skip')
-                output = parsed_dict.get('qes:espresso', {}).get('output', {})
-
-                # Get SCF convergence status
-                conv_info = output.get('convergence_info', {})
-                scf_conv = conv_info.get('scf_conv', {})
-                parsed_data['converged'] = scf_conv.get('convergence_achieved', False)
-
-                # Get Fermi energy (in eV)
-                band_structure = output.get('band_structure', {})
-                parsed_data['fermi_energy'] = band_structure.get('fermi_energy')
-
-                # Note: pressure can be calculated from stress tensor if needed (pressure = -trace(stress)/3)
-                # The stress tensor is already extracted via get_stress() method above
-            except Exception as e:
-                # Fallback if XML structure is different or parsing fails
-                parsed_data['converged'] = None  # Use None instead of False to indicate unknown
-                parsed_data['fermi_energy'] = None
-
-            # Store in SQLite
-            record_id = store.store_output(
-                task_name=task_name,
-                file_path=str(xml_path),
-                raw_xml=raw_xml,
-                parsed_data=parsed_data
-            )
-
-            # Add to results
-            artifacts.append(encode_artifact("qe_xml", str(xml_path)))
-            stored_results.append({
-                'task': task_name,
-                'converged': parsed_data['converged'],
-                'energy': parsed_data['total_energy'],
-                'stored_id': record_id
-            })
-
-        except Exception as e:
-            warnings.append(f"Failed to process {xml_path}: {str(e)}")
-            continue
-
-    return ResultEnvelope(
-        ok=True,
-        data={
-            "collected": stored_results,
-            "total_stored": len(stored_results),
-            "database": str(store.db_path),
-            "artifacts": artifacts,
-            "summary": f"Collected {len(stored_results)} QE outputs"
-        },
-        warnings=warnings,
-        provenance={"tool": "io.collect_xml_outputs", "version": "2.0"}
-    )
-
-
-def extract_field_paths(obj, prefix=""):
-    """Extract all navigable field paths from nested dict/list structure.
-
-    Returns sorted unique paths with markers:
-    - '[]' for list elements that can be indexed
-    - '$' for XML text content
-    - '@name' for XML attributes
-    """
-    paths = []
-
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            current_path = f"{prefix}.{key}" if prefix else key
-
-            if isinstance(value, (list, tuple)) and value:
-                paths.append(f"{current_path}[]")
-                if isinstance(value[0], (dict, list)):
-                    paths.extend(extract_field_paths(value[0], f"{current_path}[]"))
-            elif isinstance(value, dict):
-                paths.extend(extract_field_paths(value, current_path))
-            else:
-                paths.append(current_path)
-
-    return paths
-
-
-def query_qe_outputs(
-    task_ids: Union[str, List[str]],
-    key: str,
-    show_fields: bool = False
-) -> ResultEnvelope:
-    """
-    Query stored QE outputs from workspace database with intelligent extraction.
-
-    This function implements a 2-tier extraction strategy:
-    1. Database lookup: Try to retrieve from SQLite columns (for predefined properties)
-    2. Path-based XML extraction: Extract from parsed XML using dot-notation paths (for custom properties)
-
-    When show_fields=True, returns all available field paths instead of extracting a specific key
-
-    Available predefined properties (stored in database):
-    PROPERTY_MAP = {
-        'total_energy': 'Total energy (hartree) - scalar float',
-        'atomic_positions': 'Atomic positions (crystal) - (symbols, positions) tuple, Nx3 array',
-        'atomic_symbols': 'Element symbols - list of N strings',
-        'cell_parameters': 'Cell vectors (bohr) - 3x3 array [a1, a2, a3]',
-        'stress': 'Stress tensor (kbar) - 3x3 symmetric matrix',
-        'forces': 'Forces on atoms (Ry/bohr) - (symbols, forces) tuple, Nx3 array',
-        'k_points': 'K-point coordinates (crystal) - Mx3 array',
-        'eigenvalues': 'KS eigenvalues (hartree) - MxN array (M k-points, N bands)',
-        'converged': 'SCF convergence status (boolean)',
-        'fermi_energy': 'Fermi level (eV) - scalar or None',
-        'pressure': 'Pressure from stress (kbar) - scalar'
-    }
-
-    Custom path examples (extracted from XML):
-    - 'qes:espresso.output.band_structure.nbnd': Number of bands
-    - 'qes:espresso.output.band_structure.nbnd_up': Spin-up bands (if magnetic)
-    - 'qes:espresso.output.basis_set.ecutwfc': Wavefunction cutoff (Ry)
-    - 'qes:espresso.output.magnetization.total': Total magnetization
-
-    Path navigation supports:
-    - Dot notation for nested dicts: 'output.parallel_info.nprocs'
-    - Numeric indices for arrays: 'eigenvalues.0.5' (6th eigenvalue of 1st k-point)
-    - Mixed paths: 'output.atomic_species.species.1.mass' (mass of 2nd species)
-
-    Args:
-        task_ids: Single task ID or list of task IDs to query
-        key: Property key (predefined) or dot-notation path (custom)
-        show_fields: If True, return list of all available field paths instead of extracting key
-
-    Examples:
-        # Predefined property query
-        query_qe_outputs("scf", "total_energy")
-        # Returns: {"scf": {"value": -152.34, "description": "Total energy (hartree) - scalar float", ...}}
-
-        # Custom path query for parallel info
-        query_qe_outputs("scf", "qes:espresso.output.parallel_info.nprocs")
-        # Returns: {"scf": {"value": 24, "description": "Custom property: ...", "source": "xml_path", ...}}
-
-        # Array indexing example
-        query_qe_outputs("bands", "qes:espresso.output.band_structure.ks_energies.k_point.0.vector")
-        # Returns k-point vector for first k-point
-
-        # Discover available fields
-        query_qe_outputs("scf", "any_key", show_fields=True)
-        # Returns: {"scf": {"field_paths": [...], "usage": "...", ...}}
-    """
-    from .store import QEOutputStore
-    import numpy as np
-
-    # Property mappings with descriptions (unit included in description)
-    PROPERTY_MAP = {
-        'total_energy': 'Total energy (hartree) - scalar float',
-        'atomic_positions': 'Atomic positions (crystal) - (symbols, positions) tuple, Nx3 array',
-        'atomic_symbols': 'Element symbols - list of N strings',
-        'cell_parameters': 'Cell vectors (bohr) - 3x3 array [a1, a2, a3]',
-        'stress': 'Stress tensor (kbar) - 3x3 symmetric matrix',
-        'forces': 'Forces on atoms (Ry/bohr) - (symbols, forces) tuple, Nx3 array',
-        'k_points': 'K-point coordinates (crystal) - Mx3 array',
-        'eigenvalues': 'KS eigenvalues (hartree) - MxN array (M k-points, N bands)',
-        'converged': 'SCF convergence status (boolean)',
-        'fermi_energy': 'Fermi level (eV) - scalar or None',
-        'pressure': 'Pressure from stress (kbar) - scalar'
-    }
-
-    def navigate_dict_path(data: Dict, path: str) -> Any:
-        """Navigate dict using dot notation path.
-
-        Examples:
-            'parallel_info.nprocs' → data['parallel_info']['nprocs']
-            'bands.0.eigenvalues' → data['bands'][0]['eigenvalues']
-            'qes:espresso.output.timing_info.total.wall' → nested dict navigation
-
-        Args:
-            data: Dictionary to navigate
-            path: Dot-separated path with optional array indices
-
-        Returns:
-            Value at path or None if not found
-        """
-        try:
-            parts = path.split('.')
-            current = data
-
-            for part in parts:
-                if part.isdigit():
-                    # Array index
-                    current = current[int(part)]
-                else:
-                    # Dict key
-                    current = current[part]
-
-            return current
-        except (KeyError, IndexError, TypeError):
-            return None
-
-    def extract_property(row_data, prop_key, property_info):
-        """Extract property from database or XML using path-based access."""
-        # Tier 1: Database column lookup (for predefined properties)
-        value = row_data.get(prop_key)  # Use prop_key directly
-        if value is not None:
-            result = {
-                'value': value,
-                'description': property_info if isinstance(property_info, str) else f'Property: {prop_key}'
-            }
-            # Add shape info for arrays
-            if isinstance(value, (list, np.ndarray)):
-                try:
-                    shape = np.array(value).shape
-                    result['shape'] = list(shape)
-                except:
-                    pass
-            return result
-
-        # Tier 2: Path-based extraction from parsed XML (for custom paths)
-        # Always have raw_xml from collect_xml_outputs, let it fail naturally if not
-        try:
-            # Parse XML to dict using xmltodict (no validation issues)
-            parsed_dict = xmltodict.parse(row_data['raw_xml'])
-
-            # Navigate using dot-notation path
-            value = navigate_dict_path(parsed_dict, prop_key)
-
-            if value is not None:
-                result = {
-                    'value': value,
-                    'description': f'Custom property: {prop_key}',
-                    'source': 'xml_path'
-                }
-
-                # Add shape info for arrays
-                if isinstance(value, (list, np.ndarray)):
-                    try:
-                        shape = np.array(value).shape
-                        result['shape'] = list(shape)
-                    except:
-                        pass
-
-                return result
-        except Exception:
-            # XML parsing or path navigation failed
-            pass
-
-        # Extraction failed
-        return None
-
-    # Initialize store
-    store = QEOutputStore()
-
-    # Ensure task_ids is a list
-    if isinstance(task_ids, str):
-        task_ids = [task_ids]
-
-    # Handle field discovery request (only for first task)
-    if show_fields:
-        first_task = task_ids[0]
-        latest = store.get_latest(first_task)
-
-        if not latest:
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Task '{first_task}' not found in database"],
-                warnings=["Check task name or run collect_xml_outputs first"],
-                data={'task_id': first_task},
-                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
-            )
-
-        # Parse XML using xmltodict
-        parsed_dict = xmltodict.parse(latest.get('raw_xml'))
-        field_paths = sorted(set(extract_field_paths(parsed_dict)))
-
-        # Return immediately with field paths
-        return ResultEnvelope(
-            ok=True,
-            data={
-                'task_id': first_task,
-                'field_paths': field_paths,
-                'total_fields': len(field_paths),
-                'usage': (
-                    "Field paths for QE XML navigation: use dot notation to traverse nested structure. "
-                    "Markers: '[]'=list (use index), '#text'=XML text content, '@name'=XML attribute. "
-                    "Example: 'output.atoms[].position' → data['output']['atoms'][0]['position']"
-                ),
-                'timestamp': latest.get('timestamp')
-            },
-            provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
-        )
-
-    # Process normal property extraction queries
-    results = {}
-    tasks_found = 0
-
-    for task_id in task_ids:
-        # Get latest entry for task
-        latest = store.get_latest(task_id)
-
-        if not latest:
-                # Task not found in database
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Task '{task_id}' not found in database"],
-                warnings=["Check task name or run collect_xml_outputs first"],
-                data={
-                    'task_id': task_id,
-                    'available_tasks': store.get_task_list() if hasattr(store, 'get_task_list') else []
-                },
-                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
-            )
-
-        tasks_found += 1
-
-        # Get property description (simple string now)
-        property_info = PROPERTY_MAP.get(key, f'Custom property: {key}')
-
-        # Extract the property using 2-tier strategy
-        extracted = extract_property(latest, key, property_info)
-
-        if extracted:
-            extracted['timestamp'] = latest.get('timestamp')
-            results[task_id] = extracted
-        else:
-            # Extraction failed from both database and XML path - return immediately
-            return ResultEnvelope(
-                ok=False,
-                errors=[f"Unable to extract '{key}' from task '{task_id}'"],
-                warnings=[
-                    "The requested field could not be found in database or XML.",
-                    "Use show_fields=True to see all available field paths."
-                ],
-                data={
-                    'task_id': task_id,
-                    'requested_key': key,
-                    'suggestion': f"query_qe_outputs('{task_id}', key='any', show_fields=True)"
-                },
-                provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
-            )
-
-    # Only reached when show_fields=False (show_fields returns early)
-    return ResultEnvelope(
-        ok=True,
-        data={
-            'results': results,
-            'query': {
-                'key': key,
-                'tasks_found': tasks_found
-            },
-            'summary': f"Retrieved '{key}' for {tasks_found} task(s)"
-        },
-        provenance={"tool": "io.query_qe_outputs", "version": "1.0"}
-    )

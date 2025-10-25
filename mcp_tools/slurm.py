@@ -26,9 +26,13 @@ def make_jobscript(jobscript_data: MakeJobscriptSchema) -> ResultEnvelope:
     The LLM is responsible for generating the complete script text including all
     SLURM directives, module loading, environment setup, and execution commands.
 
-    You must infer all resource requirements (nodes, time, partitions)
-    from the ComputationalPlan's 'resources' field and create a
-    complete, valid jobscript in the `file_str` argument.
+    Default resource recommendations:
+    - nodes: 1 (single node for most QE calculations)
+    - ntasks-per-node: 48-128 (adjust based on HPC partition, typical range)
+    - time: 02:00:00 (2 hours default; increase for large systems or complex calculations)
+    - partition: consult HPC documentation (e.g., 'compute', 'skx', 'skx-dev', 'spr')
+
+    You must create a complete, valid jobscript in the `file_str` argument.
 
     Args:
         jobscript_data: MakeJobscriptSchema containing task_id, filename, file_str, base_path

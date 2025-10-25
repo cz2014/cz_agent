@@ -21,9 +21,9 @@ from cli.app import CLIApp
 
 
 @pytest.fixture
-def temp_workspace_db():
+def temp_workspace():
     """Create temporary workspace with database support for testing."""
-    workspace_name = "temp_workspace_db"
+    workspace_name = "temp_workspace"
     workspace = Path(workspace_name)
 
     # Clean workspace completely for fresh test
@@ -68,7 +68,7 @@ def temp_workspace_db():
 
 
 @pytest.mark.asyncio
-async def test_cli_multi_phase_quit_resume(temp_workspace_db):
+async def test_cli_multi_phase_quit_resume(temp_workspace):
     """Test workflow with multiple quit-resume cycles across phases."""
 
     print("\n" + "="*60)
@@ -76,10 +76,10 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     print("="*60)
 
     # Common configuration for all phases
-    workspace = str(temp_workspace_db)
+    workspace = str(temp_workspace)
     session_id = "test_multi_phase_session"  # SAME session across all phases
-    db_path = str(temp_workspace_db / "agent_state.db")
-    session_log = temp_workspace_db / "session.log"
+    db_path = str(temp_workspace / "agent_state.db")
+    session_log = temp_workspace / "session.log"
 
     user_message = "I want to carry out a scf calculation for MoS2 monolayer (use the structure file './MoS2.cif', use PPs in ./)"
 
@@ -249,10 +249,6 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
             print(f"  → Quitting at PREPARE completion, before POSTRUN")
             return "q"  # Enter quit menu
 
-        # Safety checks for phases we shouldn't reach - fail fast
-        elif prompt_str in ["[bold blue]POSTRUN[/bold blue]", "[bold blue]EXECUTE[/bold blue]", "[bold blue]ARCHIVE[/bold blue]"]:
-            raise ValueError(f"Phase 3: Reached unexpected phase '{prompt_str}' - test should have stopped at PREPARE")
-
         # Choose option prompt (in submenu)
         elif prompt_str == "[bold]Choose option[/bold]":
             print(f"  → Confirming quit from submenu")
@@ -292,21 +288,21 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     files_found = []
 
     # Check for generated files
-    qe_files = list(temp_workspace_db.rglob("*.in"))
+    qe_files = list(temp_workspace.rglob("*.in"))
     if qe_files:
         print(f"QE input found: {qe_files[0].name}")
         files_found.append(f"QE input: {qe_files[0]}")
     else:
         print("ERROR: No QE input files found")
 
-    script_files = list(temp_workspace_db.rglob("*.sbatch")) + list(temp_workspace_db.rglob("*.sh"))
+    script_files = list(temp_workspace.rglob("*.sbatch")) + list(temp_workspace.rglob("*.sh"))
     if script_files:
         print(f"SLURM script found: {script_files[0].name}")
         files_found.append(f"SLURM script: {script_files[0]}")
     else:
         print("ERROR: No SLURM script files found")
 
-    plan_files = list(temp_workspace_db.rglob("plan.json"))
+    plan_files = list(temp_workspace.rglob("plan.json"))
     if plan_files:
         print(f"Plan manifest found: plan.json")
         files_found.append(f"Plan manifest: {plan_files[0]}")
@@ -360,7 +356,7 @@ async def test_cli_multi_phase_quit_resume(temp_workspace_db):
     print(f"  Natural quit points working")
 
     # Assertions
-    assert temp_workspace_db.exists(), "Workspace should exist"
+    assert temp_workspace.exists(), "Workspace should exist"
     assert db_file.exists(), "Database should exist"
     assert session_log.exists(), "Session log should exist"
 

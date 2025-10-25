@@ -23,7 +23,7 @@ from cli.app import CLIApp
 @pytest.fixture
 def temp_workspace():
     """Create temporary workspace in project directory for testing."""
-    workspace_name = "temp_workspace_db"
+    workspace_name = "temp_workspace"
     workspace = Path(workspace_name)
 
     # Create workspace directory directly

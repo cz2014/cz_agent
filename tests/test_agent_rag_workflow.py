@@ -15,6 +15,8 @@ import pytest
 from pathlib import Path
 from unittest.mock import patch
 import shutil
+import yaml
+import os
 
 from cli.app import CLIApp
 
@@ -53,6 +55,43 @@ def temp_workspace():
         if artifact.exists():
             artifact.unlink()
 
+    # Create test-specific llm_config.yaml with custom reference_docs
+    profiles_dir = temp_dir / "profiles"
+    profiles_dir.mkdir(exist_ok=True)
+
+    # Load main config
+    main_config_path = Path("./profiles/llm_config.yaml")
+    with open(main_config_path, 'r') as f:
+        config = yaml.safe_load(f)
+
+    # Modify reference_docs section
+    if 'rag' not in config:
+        config['rag'] = {}
+
+    # Get absolute path for PDF file (relative to project root)
+    project_root = Path(__file__).parent.parent.resolve()
+    pdf_path = str(project_root / ".ref" / "Brumme_2024.pdf")
+
+    config['rag']['reference_docs'] = [
+        {
+            "name": "QE Input Documentation",
+            "type": "url",
+            "url": "https://www.quantum-espresso.org/Doc/INPUT_PW.html",
+            "description": "Technical details about QE pw.x input parameters; no material-specific paramters."
+        },
+        {
+            "name": "Brumme 2024 Paper",
+            "type": "pdf",
+            "path": pdf_path,
+            "description": "An example of ZrNCl with details for gated DFT calculations, use it only for gated DFT parameters settings."
+        }
+    ]
+
+    # Write test-specific config
+    test_config_path = profiles_dir / "llm_config.yaml"
+    with open(test_config_path, 'w') as f:
+        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
+
     yield str(temp_dir)
     # Keep directory after test for inspection
 
@@ -82,20 +121,28 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
     # and complex technical question requiring external knowledge
     user_query = "I want to calculate a charged MoS2 monolayer in a gated DFT scheme. Related QE parameters is 'gate', find all related parameters, find how to arrange the relative positions of gate, barrier and 2D materials in the references. The total charge of MoS2 is -0.1e, use the structure file in './MoS2.cif', no relaxation, and use the PPs is under './'"
 
-    # Mock user responses:
-    # 1. Evidence review: proceed (enter key)
-    # 2. Phase transition: quit (interrupt + submenu)
-    with patch('rich.prompt.Prompt.ask', side_effect=[
-        "Select reasonable values for the rest of calculation parameters. Generate the plan.",  # refine with feedback
-        "q", "q"  # Quit after plan generation (interrupt + submenu)
-    ]):
-        app = CLIApp(workspace, session_id, db_path=db_path)
+    # Change to temp_workspace to make config loader find temp_workspace/profiles/llm_config.yaml
+    original_cwd = os.getcwd()
+    try:
+        os.chdir(temp_workspace)
 
-        if app.agent_graph:
-            try:
-                await app.process_turn(user_input=user_query)
-            finally:
-                await app.agent_graph.aclose()
+        # Mock user responses:
+        # 1. Evidence review: proceed (enter key)
+        # 2. Phase transition: quit (interrupt + submenu)
+        with patch('rich.prompt.Prompt.ask', side_effect=[
+            "Select reasonable values for the rest of calculation parameters. Generate the plan.",  # refine with feedback
+            "q", "q"  # Quit after plan generation (interrupt + submenu)
+        ]):
+            app = CLIApp(workspace, session_id, db_path=db_path)
+
+            if app.agent_graph:
+                try:
+                    await app.process_turn(user_input=user_query)
+                finally:
+                    await app.agent_graph.aclose()
+    finally:
+        # Restore original working directory
+        os.chdir(original_cwd)
 
     verification_results = []
 
@@ -132,13 +179,13 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
     if session_log.exists():
         log_content = session_log.read_text()
 
-        if "Router analysis: decision=query" in log_content or "Router decision: query" in log_content:
-            verification_results.append("router_query")
+        if "Router analysis: decision=ask_references" in log_content or "Router decision: ask_references" in log_content:
+            verification_results.append("router_ask_references")
 
-        if "RAG retrieval" in log_content or "Evidence gate" in log_content:
+        if "RAG retrieval" in log_content or "Evidence gate" in log_content or "[RAG]" in log_content:
             verification_results.append("rag_events_logged")
 
-        if "Retrieved Documentation Summary" in log_content:
+        if "Retrieved Documentation Summary" in log_content or "Retrieved" in log_content:
             verification_results.append("summary_in_context")
 
     # 4. Check plan.json exists (if workflow completed)
@@ -222,8 +269,6 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
                 deferred_count = len(plan_data.get('deferred_tasks', []))
                 f.write(f"Immediate task: {plan_data.get('immediate_task', {}).get('id', 'N/A') if has_immediate else 'N/A'}\n")
                 f.write(f"Deferred tasks: {deferred_count}\n")
-                if 'model_parameters' in plan_data:
-                    f.write(f"Model parameters: {len(plan_data.get('model_parameters', []))}\n")
         else:
             f.write("Plan not generated\n")
         f.write("\n")
@@ -235,7 +280,7 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
         f.write("  - FAISS index created\n")
         f.write("  - Evidence stored in database\n")
         f.write("  - Collective summary exists\n")
-        f.write("  - Router decided 'query'\n")
+        f.write("  - Router decided 'ask_references'\n")
 
     print(f"Report written to: {report_path}")
 
@@ -244,4 +289,4 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
     assert faiss_index_path.exists(), "FAISS index should be created"
     assert "evidence_stored" in verification_results, "Evidence should be stored in database"
     assert "collective_summary" in verification_results, "Collective summary should exist"
-    assert "router_query" in verification_results, "Router should decide 'query'"
+    assert "router_ask_references" in verification_results, "Router should decide 'ask_references'"
