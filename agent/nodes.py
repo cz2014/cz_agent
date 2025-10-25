@@ -818,7 +818,7 @@ class GateNode(BaseNode):
 
         Args:
             action: User action (proceed, refine, quit)
-            interrupt_type: Type of interrupt (approval, finalize)
+            interrupt_type: Type of interrupt (tool_approval, finalize)
             feedback: Optional user feedback text
 
         Returns:
@@ -826,9 +826,9 @@ class GateNode(BaseNode):
         """
         # Map (action, interrupt_type) to message templates
         messages = {
-            ("proceed", "approval"): "User proceeded (skipped additional interaction).",
-            ("refine", "approval"): "User provided feedback",
-            ("quit", "approval"): "User quit.",
+            ("proceed", "tool_approval"): "User proceeded (skipped additional interaction).",
+            ("refine", "tool_approval"): "User provided feedback",
+            ("quit", "tool_approval"): "User quit.",
             ("proceed", "finalize"): "User approved phase transition.",
             ("refine", "finalize"): "User requested refinement",
             ("quit", "finalize"): "User quit from phase transition.",
@@ -848,10 +848,10 @@ class GateNode(BaseNode):
         current_phase = state.get("phase", "PLAN")
         phase_step = state.get("phase_step")
 
-        # Check for interrupt - 2 types: approval (mid-phase) vs finalize (phase transition)
+        # Check for interrupt - 2 types: tool_approval (mid-phase) vs finalize (phase transition)
         if phase_step in ["await_approval", "await_evidence_review"]:
             # Mid-phase interrupts (clarification, tool approval, evidence review)
-            interrupt_type = "approval"
+            interrupt_type = "tool_approval"
             next_phase = current_phase  # Stay in current phase
         elif phase_step == "finalize":
             # Phase transition interrupt
@@ -882,7 +882,7 @@ class GateNode(BaseNode):
     
     def _get_options(self, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Get interrupt-specific options."""
-        if interrupt_type == "approval":
+        if interrupt_type == "tool_approval":
             # Mid-phase interrupts (clarification, tool approval, evidence review)
             return {
                 "enter": "Proceed",
@@ -908,7 +908,7 @@ class GateNode(BaseNode):
         """Route user action for a known interrupt type.
 
         Valid entry pairs (enforced; otherwise raises):
-          - approval : phase_step in ['await_approval', 'await_evidence_review']
+          - tool_approval : phase_step in ['await_approval', 'await_evidence_review']
           - finalize : phase_step == 'finalize'
         """
         action = user_response.get("action")
@@ -918,11 +918,11 @@ class GateNode(BaseNode):
         def _fail(msg: str) -> None:
             raise RuntimeError(f"[GateNode] {msg}")
 
-        # ===== Approval (mid-phase interrupts) =====
-        if interrupt_type == "approval":
+        # ===== Tool Approval (mid-phase interrupts) =====
+        if interrupt_type == "tool_approval":
             # Validate state - must be one of the approval phase_steps
             if phase_step not in ["await_approval", "await_evidence_review"]:
-                _fail(f"Approval interrupt requires phase_step in ['await_approval', 'await_evidence_review'], got {phase_step!r}")
+                _fail(f"Tool approval interrupt requires phase_step in ['await_approval', 'await_evidence_review'], got {phase_step!r}")
 
             # Validate action
             if action not in {"proceed", "refine", "quit"}:
