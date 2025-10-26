@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cli.app import CLIApp
+from tests_fin._utils import mock_prompt_ask
 
 # User query for SCF calculation (easy to modify)
 USER_QUERY = "I want to carry out a scf calculation for MoS2 monolayer with QE (use the structure file './MoS2.cif', use PPs in ./)"
@@ -63,7 +64,7 @@ async def test_qe_mos2_scf(temp_workspace):
 
     # Fixed mock for Phase 1: Evidence refinement → Approve plan → Quit at tool approval
     with patch('rich.prompt.Prompt.ask', side_effect=[
-        "Select reasonable values for the rest of calculation parameters. Generate the plan.",  # Evidence refinement
+        "Select reasonable values for the rest of calculation parameters. Generate the plan immediately.",  # Evidence refinement
         "",   # Approve PLAN→PREPARE transition
         "q",  # Quit at first tool approval prompt
         "q"   # Confirm quit from submenu
@@ -100,33 +101,8 @@ async def test_qe_mos2_scf(temp_workspace):
     # Track tool proposals to prevent infinite loops
     tool_proposal_count = {"count": 0}
 
-    def mock_prompt_ask(prompt_text):
-        """Dynamic mock for PREPARE phase - explicit pattern matching."""
-        prompt_str = str(prompt_text)
-
-        # Tool proposal interrupt (await_approval state)
-        if prompt_str == "Your choice":
-            tool_proposal_count["count"] += 1
-
-            if tool_proposal_count["count"] > 4:
-                return "q"
-            else:
-                return ""
-
-        # PREPARE phase completion - quit here
-        elif prompt_str == "[bold blue]PREPARE[/bold blue]":
-            return "q"
-
-        # Submenu confirmation
-        elif prompt_str == "[bold]Choose option[/bold]":
-            return "q"
-
-        # Fail fast on unexpected prompts
-        else:
-            raise ValueError(f"Phase 2: Unexpected prompt received: '{prompt_str}'")
-
     # Apply dynamic mock for PREPARE phase
-    with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask):
+    with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask(tool_proposal_count)):
         app2 = CLIApp(workspace, session_id, db_path=db_path)
 
         if not app2.agent_graph:

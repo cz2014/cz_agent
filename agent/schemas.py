@@ -175,8 +175,7 @@ class ClarifyResult(BaseModel):
 ToolName = Literal[
     "make_input", "read_structure", "scan_pseudopotentials",
     "search_materials_project", "make_jobscript", "fs_taskspace",
-    "python_exec_structure", "collect_xml_outputs",
-    "query_qe_outputs", "python_exec_plot", "finish_phase"
+    "python_exec_structure", "finish_phase"
 ]
 
 
@@ -245,6 +244,10 @@ class EvidenceSummaries(BaseModel):
 
     collective_summary: str = Field(
         description="3-5 sentence synthesis across all chunks"
+    )
+
+    has_relevant_info: bool = Field(
+        description="True if retrieved chunks contain information relevant to the query, False if all chunks are irrelevant"
     )
 
 

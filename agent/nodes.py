@@ -1266,11 +1266,21 @@ class PlanNode(BaseNode):
         query_msg = HumanMessage(content=f"RAG Immediate Query: {query}{deferred_info}")
         pending_local_msgs.append(query_msg)
 
-        # Extract collective summary and add to context
+        # Check if evidence is relevant and add appropriate context
+        outcome = evidence_result.get('outcome', 'success')
         collective_summary = evidence_result.get('evidence_summary', '')
-        summary_context = SystemMessage(
-            content=f"Retrieved Documentation Summary:\n{collective_summary}"
-        )
+
+        if outcome == 'failure' or not collective_summary:
+            # Evidence is irrelevant - add placeholder message with query
+            summary_context = SystemMessage(
+                content=f"Retrieved documentation for query '{query}' contained no information relevant to your question. Do not query with the same question again."
+            )
+        else:
+            # Evidence is relevant - add collective summary
+            summary_context = SystemMessage(
+                content=f"Retrieved Documentation Summary:\n{collective_summary}"
+            )
+
         pending_local_msgs.append(summary_context)
 
         # Extract user-facing response

@@ -401,6 +401,7 @@ class RAGRetriever:
 
         # Log collective summary for debugging
         self.logger.info(f"[RAG] Collective summary: {summaries.collective_summary}")
+        self.logger.info(f"[RAG] Relevance decision: has_relevant_info={summaries.has_relevant_info}")
 
         # Validate summary count
         if len(summaries.per_chunk_summaries) != len(top_results):
@@ -408,6 +409,16 @@ class RAGRetriever:
                 f"Summary count mismatch: expected {len(top_results)} summaries, "
                 f"got {len(summaries.per_chunk_summaries)}"
             )
+
+        # Check if evidence is actually relevant
+        if not summaries.has_relevant_info:
+            self.logger.info("[RAG] Evidence marked as irrelevant by LLM. Skipping storage.")
+            return {
+                "outcome": "failure",
+                "evidence_keys": [],
+                "evidence_summary": "",
+                "response": f"Retrieved documentation for query '{query}' contained no information relevant to your question. Do not query with the same question again."
+            }
 
         # Store evidence records with LLM-generated summaries
         evidence_keys = []

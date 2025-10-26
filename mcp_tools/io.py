@@ -490,7 +490,7 @@ Direct
  0.333333333   0.666666667   0.621000000
  0.333333333   0.666666667   0.379000000
 \"\"\",
-            "get_potcar.sh": \"\"\"#!/bin/bash
+            "POTCAR.sh": \"\"\"#!/bin/bash
 # Generate POTCAR from pseudopotential files
 # For compressed POTCAR files:
 zcat /path/to/pp/Mo/POTCAR.Z /path/to/pp/S/POTCAR.Z > POTCAR

@@ -231,6 +231,10 @@ system_prompts:
     * Preserve all essential terminology (parameter names, values, concepts) found.
     * If **no relevant information** was found across all chunks, state this clearly.
 
+    **Relevance Decision (has_relevant_info field):**
+    * Set has_relevant_info=True if chunks directly address the user's query
+    * Set has_relevant_info=False if all chunks are irrelevant 
+
     **DO NOT** include generic phrases like "this section discusses."
     **DO NOT** summarize information just because it is present in the chunks. **ONLY** summarize what is **relevant** to the user query.
 
