@@ -2,7 +2,7 @@
 Pydantic schemas for structured LLM outputs.
 """
 from typing import List, Optional, Literal
-from pydantic import BaseModel, Field, constr
+from pydantic import BaseModel, Field
 
 
 class Materials(BaseModel):
@@ -70,10 +70,22 @@ class ComputationalPlan(BaseModel):
     deferred_tasks: List[DeferredTask] = Field(
         description="A list of all subsequent tasks that will be run in the future."
     )
-    directives: str = Field(
+    task_specifications: str = Field(
         description=(
-            "Compact free-text guidance for calculation setup (1-6 short lines). "
-            "e.g. 'Compare PBE vs LDA. Use 'gate = .TRUE.'. k_spacing <= 0.02 Ang-1.'"
+            "A detailed, structured list of ALL specific user requirements and "
+            "derived parameters needed for the 'prepare' phase. This field is the "
+            "'single source of truth' for input generation. It MUST capture every "
+            "concrete detail from the user's request, such as: "
+            "- **Structural parameters:** modifications, dimensions, layer counts, separations, angles, etc. "
+            "- **Initial conditions:** specific velocities, atom positions, temperatures, constraints, etc. "
+            "- **Calculation settings:** specific file paths, simulation types, or explicit parameters mentioned."
+        )
+    )
+    general_guidance: str = Field(
+        description=(
+            "Compact, high-level advice or *inferred* best practices for the calculation. "
+            "This guides the *setup* but does not list hard constraints. "
+            "e.g. 'Use a time step of ~1 fs.' or 'Ensure k-point convergence.'"
         )
     )
 
@@ -235,15 +247,11 @@ class EvidenceRecord(BaseModel):
     raw_text: str = Field(description="Full chunk text")
 
 
-class EvidenceSummaries(BaseModel):
-    """LLM-generated summaries for RAG evidence."""
-
-    per_chunk_summaries: List[str] = Field(
-        description="One-line summary for each chunk (<=120 chars), in order"
-    )
+class EvidenceSummary(BaseModel):
+    """LLM-generated summary for RAG evidence."""
 
     collective_summary: str = Field(
-        description="3-5 sentence synthesis across all chunks"
+        description="2-20 sentences synthesis across all chunks"
     )
 
     has_relevant_info: bool = Field(

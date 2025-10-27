@@ -68,7 +68,7 @@ rag:
   reference_docs:
     - name: "QE pw.x input documentation"
       type: "url"
-      url: "https://www.quantum-espresso.org/Doc/INPUT_PW.html"
+      path: "https://www.quantum-espresso.org/Doc/INPUT_PW.html"
       description: "Technical details about QE pw.x input parameters; use when you need specific parameter definitions, data types, or allowed values."
 
   # Indexing parameters
@@ -77,24 +77,34 @@ rag:
     chunk_overlap: 200         # Overlap between chunks
     embedding_model: "models/gemini-embedding-001"
     output_dimensionality: 1536  # Gemini embedding vector dimensions (3072/1536/768)
-    batch_size: 500             # Hard limit: only embed first 60 chunks per document
+    batch_size: 2000            # Hard limit: only embed first batch_size chunks per document
 
   # Retrieval parameters
   retrieval:
-    top_k: 8                   # Number of documents to retrieve
+    top_k: 12                   # Number of documents to retrieve
 
   # Evidence gate thresholds (binary decision: success or failure)
   evidence_gate:
     min_sources: 1             # Minimum unique sources for success
-    max_distance_threshold: 0.55  # Maximum L2 distance for best match (lower = better, 0 = identical)
-    max_evidence: 8            # Maximum evidence records to save
+    max_distance_threshold: 0.60  # Maximum L2 distance for best match (lower = better, 0 = identical)
+    max_evidence: 12            # Maximum evidence records to save
 
 # System prompts for different workflow phases
 system_prompts:
   plan_phase: |
-    You are an expert computational planning agent. Your role is to analyze the user's request and the provided context (like RAG summaries) to create a high-level computational plan.
+    You are an expert computational planning agent.
+    Your role is to analyze the user's scientific request, and clarify ambiguities (ask references or ask user).
+    Your ultimate goal is to help user to generate a complete, executable computational plan.
 
-    Your goal is to define the **next step** (`immediate_task`) and a **blueprint for the future** (`deferred_tasks`).
+  plan_generation_prompt: |
+    You are an expert computational planning agent. Your task is to synthesize all the information from the user's request and context into a final, structured computational plan.
+
+    The 'prepare' agent, which runs next, will *only* see your plan, not the original request. Therefore, you must create a "single source of truth" by meticulously extracting every concrete detail, constraint, and parameter.
+
+    Follow this structure:
+    * **`analysis` / `final_target`**: Write a brief, high-level summary of the user's goal.
+    * **`task_specifications`**: This is the most critical field. You MUST copy and structure **every single specific requirement** from the user here. Do not summarize or omit any values, numbers, or details related to geometry, initial conditions, or settings.
+    * **`general_guidance`**: Use this field for *inferred* best practices or general advice (e.g., 'Choose a reasonable time step').
     
   prepare_phase: |
     You are a preparation agent. Your job is to select the next single tool to run.
@@ -220,11 +230,6 @@ system_prompts:
     You are a highly-focused technical documentation summarizer for a RAG system.
 
     Given a [USER QUERY] and a set of [RETRIEVED CHUNKS] below, your **sole purpose** is to extract and synthesize the information from the chunks that **directly answers** the user's query.
-
-    **Relevance Filtering:**
-    * Read the [USER QUERY] first. Your entire focus must be on finding information that answers this query.
-    * Actively **ignore and exclude** all information in the chunks that is not directly relevant to the [USER QUERY], even if it is technically related to the same general topic (e.g., if the query is about 'gate' parameters, ignore 'convergence' parameters unless they are *explicitly* linked to the 'gate' functionality in the text).
-    * If a chunk contains **zero relevant information**, output: `N/A - No information relevant to query.`
 
     **Summary Quality:**
     * Start collective summary by directly addressing the query. Example: "For [user query topic], the key parameters are..."

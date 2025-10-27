@@ -161,11 +161,6 @@ async def test_agent_rag_query_and_evidence_review(temp_workspace):
         if all_evidence:
             verification_results.append("evidence_stored")
 
-            # Check for per-chunk summaries
-            has_summaries = all(record.get('summary_text') for record in all_evidence)
-            if has_summaries:
-                verification_results.append("per_chunk_summaries")
-
             # Get collective summary for first run_id
             run_ids = list(set(record.get('run_id') for record in all_evidence))
             if run_ids:
