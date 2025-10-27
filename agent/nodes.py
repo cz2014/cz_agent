@@ -517,6 +517,16 @@ class BaseNode:
         # Use structured output to get tool selections (ReAct style)
         result = self._invoke_structured_llm(ToolSelectionReAct, conversation, context_info="(tool_selection)")
 
+        # Validate structured output - handle empty LLM responses
+        if result is None:
+            error_msg = "LLM failed to generate valid tool selection (returned empty response). This may be due to provider limitations."
+            logger.error(f"[PREPARE] {error_msg}")
+            return {
+                "phase_step": "await_approval",
+                "ui_response": error_msg,
+                "local_messages": pending_local_msgs,
+            }
+
         # Check if selected tool is finish_phase (signals phase completion)
         if result.act.tool_name == "finish_phase":
             # No real tools needed - finalize phase
@@ -665,7 +675,7 @@ class BaseNode:
                 # Simple feedback: show expected vs actual
                 called_names = [tc.get("name") for tc in (result.tool_calls or [])]
                 feedback = f"Tool call mismatch. Expected: {required_tool_names}. Called: {called_names}. Call each required tool the exact number of times specified."
-                conversation.append(AIMessage(content=feedback))
+                conversation.append(HumanMessage(content=feedback))
         finally:
             # Restore original
             self._llm_with_tools = original_llm
@@ -1247,8 +1257,15 @@ class PlanNode(BaseNode):
                 # Will interrupt and wait for user decision
             }
 
-        # Evaluate with evidence gate (pass LLM for summarization)
-        evidence_result = retriever.evidence_gate(retrieval_result.data, llm=self.llm)
+        # Build background context for better LLM summarization
+        background = self._build_conversation_with_context(state, pending_local_msgs)
+
+        # Evaluate with evidence gate (pass LLM and background for summarization)
+        evidence_result = retriever.evidence_gate(
+            retrieval_result.data,
+            llm=self.llm,
+            background_messages=background
+        )
 
         # Add gate result to logging
         logger.info(
@@ -1312,10 +1329,15 @@ class PlanNode(BaseNode):
         Returns:
             State update dict with plan, artifacts, ui_response
         """
-        # Build conversation using shared helper
+        # Get plan generation prompt from config
+        plan_generation_prompt = self._get_config("system_prompts", "plan_generation_prompt")
+
+        # Build conversation using shared helper with plan generation prompt in temp_context
         # Router msg already in pending_local_msgs, so it's automatically included
         conversation = self._build_conversation_with_context(
-            state, pending_local_msgs
+            state,
+            pending_local_msgs,
+            temp_context=SystemMessage(content=plan_generation_prompt)
         )
 
         # Generate plan via LLM (inlined, no wrapper needed)

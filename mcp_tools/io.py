@@ -345,8 +345,12 @@ def search_materials_project(
         full_path = resolve_path(output_path)
         full_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Save as CIF
-        structure.to(filename=str(full_path), fmt="cif")
+        # Generate CIF content as string
+        cif_content = structure.to(fmt="cif")
+
+        # Save CIF to file
+        with open(full_path, 'w') as f:
+            f.write(cif_content)
 
         # Return success with metadata (following pattern from other MCP tools)
         return ResultEnvelope(
@@ -360,6 +364,7 @@ def search_materials_project(
                 "num_sites": selected.nsites,
                 "file_path": str(output_path),
                 "file_type": "structure",
+                "cif_content": cif_content,
                 "summary": f"Downloaded {selected.formula_pretty} structure (mp-id: {selected.material_id})"
             },
             provenance={"tool": "io.search_materials_project", "version": "1.0"}
