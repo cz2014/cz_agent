@@ -13,10 +13,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cli.app import CLIApp
-from tests_fin._utils import mock_prompt_ask
+from tests_fin._utils import mock_prompt_ask, configure_references
 
 # User query for SCF calculation (easy to modify)
-USER_QUERY = "I want to carry out a scf calculation for MoS2 monolayer with VASP (use the structure file './MoS2.cif', use PPs in ./pp/)"
+USER_QUERY = "I want to carry out a scf calculation for MoS2 monolayer with VASP (use the structure file './MoS2.cif', use PPs in ./pp/), use parameters that lead to high precision calculations."
 
 
 @pytest.fixture
@@ -54,6 +54,9 @@ def temp_workspace():
     if not src.exists():
         raise FileNotFoundError(f"Required structure file not found: {src}")
     shutil.copy2(src, dst)
+
+    # Copy pre-built RAG reference (llm_config.yaml and .store/)
+    configure_references(str(workspace), 'vasp')
 
     yield workspace
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cli.app import CLIApp
-from tests_fin._utils import mock_prompt_ask
+from tests_fin._utils import mock_prompt_ask, configure_references
 
 # User query for SCF calculation (easy to modify)
 USER_QUERY = "I want to carry out a scf calculation for MoS2 monolayer with QE (use the structure file './MoS2.cif', use PPs in ./)"
@@ -41,6 +41,9 @@ def temp_workspace():
         if not src.exists():
             raise FileNotFoundError(f"Required file not found: {src}")
         shutil.copy2(src, dst)
+
+    # Copy pre-built RAG reference (llm_config.yaml and .store/)
+    configure_references(str(workspace), 'qe')
 
     yield workspace
 

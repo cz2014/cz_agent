@@ -6,10 +6,10 @@ This module provides reusable helper functions for test setup and mocking.
 """
 
 from pathlib import Path
-import yaml
+import shutil
 
 
-def mock_prompt_ask(tool_proposal_count: dict) -> callable:
+def mock_prompt_ask(tool_proposal_count: dict, max_tools: int = 4) -> callable:
     """Create a dynamic mock for PREPARE phase prompt responses.
 
     This mock handles three types of prompts during the PREPARE phase:
@@ -20,13 +20,14 @@ def mock_prompt_ask(tool_proposal_count: dict) -> callable:
     Args:
         tool_proposal_count: Dict with 'count' key to track tool proposals
                             across multiple calls (mutable state)
+        max_tools: Maximum number of tool proposals to approve before quitting (default: 4)
 
     Returns:
         Callable that takes prompt_text and returns appropriate response
 
     Example:
         tool_count = {"count": 0}
-        mock_fn = mock_prompt_ask(tool_count)
+        mock_fn = mock_prompt_ask(tool_count, max_tools=6)
         with patch('rich.prompt.Prompt.ask', side_effect=mock_fn):
             # Run test
     """
@@ -38,7 +39,7 @@ def mock_prompt_ask(tool_proposal_count: dict) -> callable:
         if prompt_str == "Your choice":
             tool_proposal_count["count"] += 1
 
-            if tool_proposal_count["count"] > 4:
+            if tool_proposal_count["count"] > max_tools:
                 return "q"
             else:
                 return ""
@@ -58,70 +59,67 @@ def mock_prompt_ask(tool_proposal_count: dict) -> callable:
     return _mock_prompt_ask
 
 
-def configure_llm_calculators(calculator_type: str, workspace_path: str, base_config_path: str = "profiles/llm_config.yaml") -> None:
-    """Generate a calculator-specific llm_config.yaml in the workspace.
+def configure_references(workspace_path: str, reference: str) -> None:
+    """Copy pre-built RAG reference configuration and index to workspace.
 
-    This function creates a new llm_config.yaml in the workspace with the
-    reference_docs section replaced to match the specified calculator type.
+    This function copies llm_config.yaml and .store/ directory from a pre-built
+    reference location to the test workspace, avoiding the need to rebuild
+    FAISS indices during test execution.
 
     Args:
-        calculator_type: Calculator type to configure ('qe' or 'vasp')
-        workspace_path: Workspace directory where new config will be written
-        base_config_path: Path to base llm_config.yaml template (default: profiles/llm_config.yaml)
+        workspace_path: Workspace directory where files will be copied
+        reference: Reference type to use ('qe' or 'vasp')
+
+    Raises:
+        ValueError: If reference is not 'qe' or 'vasp'
+        FileNotFoundError: If reference path, config, or .store directory not found
 
     Example:
-        configure_llm_calculators('qe', workspace_path='temp_workspace_fin')
-        configure_llm_calculators('vasp', workspace_path='temp_workspace_fin')
+        configure_references('temp_workspace_fin', 'qe')
+        configure_references('temp_workspace_fin', 'vasp')
     """
-    config_file = Path(base_config_path)
+    # Hardcoded reference paths
+    reference_paths = {
+        "qe": "/Users/cz/Work/cz_agent/.ref/QEPWinput",
+        "vasp": "/Users/cz/Work/cz_agent/.ref/vaspwiki",
+        "vasp_U": "/Users/cz/Work/cz_agent/.ref/vaspwiki_U",
+        "vasp_sg": "/Users/cz/Work/cz_agent/.ref/vaspwiki_sg"
+    }
+
+    # Validate reference parameter
+    if reference not in reference_paths:
+        raise ValueError(f"Unknown reference type: {reference}. Supported: {list(reference_paths.keys())}")
+
+    # Get paths
+    ref_path = Path(reference_paths[reference])
     workspace = Path(workspace_path)
 
-    if not config_file.exists():
-        raise FileNotFoundError(f"Base LLM config not found: {config_file}")
+    # Validate source reference path exists
+    if not ref_path.exists():
+        raise FileNotFoundError(f"Reference path not found: {ref_path}")
 
+    # Validate workspace exists
     if not workspace.exists():
         raise FileNotFoundError(f"Workspace not found: {workspace}")
 
-    # Load base config as template
-    with open(config_file, 'r') as f:
-        config = yaml.safe_load(f)
+    # Check for required source directories
+    source_profiles = ref_path / 'profiles'
+    source_store = ref_path / '.store'
 
-    # Define reference_docs for each calculator type
-    reference_docs_map = {
-        'qe': [
-            {
-                'name': 'QE pw.x input documentation',
-                'type': 'url',
-                'url': 'https://www.quantum-espresso.org/Doc/INPUT_PW.html',
-                'description': 'Technical details about QE pw.x input parameters; use when you need specific parameter definitions, data types, or allowed values.'
-            }
-        ],
-        'vasp': [
-            {
-                'name': 'VASP INCAR documentation',
-                'type': 'url',
-                'url': 'https://www.vasp.at/wiki/index.php/Category:INCAR',
-                'description': 'Technical details about VASP INCAR parameters; use when you need specific parameter definitions, data types, or allowed values.'
-            },
-            {
-                'name': 'VASP KPOINTS documentation',
-                'type': 'url',
-                'url': 'https://www.vasp.at/wiki/index.php/KPOINTS',
-                'description': 'Technical details about VASP KPOINTS file format and k-point sampling methods.'
-            }
-        ]
-    }
+    if not source_profiles.exists():
+        raise FileNotFoundError(f"profiles directory not found in reference: {source_profiles}")
 
-    if calculator_type not in reference_docs_map:
-        raise ValueError(f"Unknown calculator type: {calculator_type}. Supported: {list(reference_docs_map.keys())}")
+    if not source_store.exists():
+        raise FileNotFoundError(f".store directory not found in reference: {source_store}")
 
-    # Replace reference_docs section
-    if 'rag' not in config:
-        config['rag'] = {}
-    config['rag']['reference_docs'] = reference_docs_map[calculator_type]
+    # Copy profiles directory to workspace
+    dest_profiles = workspace / 'profiles'
+    if dest_profiles.exists():
+        shutil.rmtree(dest_profiles)  # Remove existing profiles if present
+    shutil.copytree(source_profiles, dest_profiles)
 
-    # Write calculator-specific config to workspace
-    output_config = workspace / 'llm_config.yaml'
-
-    with open(output_config, 'w') as f:
-        yaml.dump(config, f, default_flow_style=False, sort_keys=False)
+    # Copy .store directory to workspace
+    dest_store = workspace / '.store'
+    if dest_store.exists():
+        shutil.rmtree(dest_store)  # Remove existing .store if present
+    shutil.copytree(source_store, dest_store)
