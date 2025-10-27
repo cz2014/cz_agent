@@ -30,6 +30,12 @@ Key features:
 - fs_taskspace now only accepts task_id parameter (root is always AGENT_WORKSPACE)
 - All MCP tools validate paths to prevent operations outside workspace
 
+## Testing Guidelines
+
+When creating test files under `./tests_fin`, use helper functions from `tests_fin/_utils.py`:
+- `mock_prompt_ask(tool_proposal_count)`: Mock user prompts during PREPARE phase to prevent infinite loops
+- `configure_references(workspace_path, reference)`: Copy pre-built RAG indices ('qe' or 'vasp') to test workspace, avoiding slow index rebuilding during tests
+
 ## Environment Variables
 
 Required environment variables for operation:
