@@ -290,6 +290,10 @@ class BaseNode:
 
         # Add phase-specific context
         if self.phase_name == "prepare":
+            # Add current artifacts for PREPARE phase
+            artifacts_info = self._format_artifacts_for_context(state)
+            conversation.append(SystemMessage(content=artifacts_info))
+
             # For PREPARE: provide full plugin documentation
             plugins_yaml = self._get_config("plugins_yaml")
             conversation.append(SystemMessage(
@@ -461,6 +465,41 @@ class BaseNode:
             name = ref.get("name", "Unknown")
             description = ref.get("description", "")
             lines.append(f"- {name}: {description}")
+
+        return "\n".join(lines)
+
+    def _format_artifacts_for_context(self, state: AgentState) -> str:
+        """Format local artifacts for LLM conversation context.
+
+        Always returns a non-empty string indicating artifact status.
+
+        Args:
+            state: Current agent state with local_artifacts list
+
+        Returns:
+            Formatted string listing all available artifacts by type,
+            or explicit message if no artifacts exist
+        """
+        local_artifacts = state.get("local_artifacts", [])
+
+        if not local_artifacts:
+            return "Current Artifacts: No artifacts created in current phase."
+
+        # Group artifacts by type
+        artifacts_by_type = {}
+        for artifact in local_artifacts:
+            type_, path = decode_artifact(artifact)
+            if type_ not in artifacts_by_type:
+                artifacts_by_type[type_] = []
+            artifacts_by_type[type_].append(path)
+
+        # Build formatted output
+        lines = ["Current Artifacts Available:"]
+        for type_ in sorted(artifacts_by_type.keys()):
+            paths = artifacts_by_type[type_]
+            lines.append(f"\n{type_.upper()}:")
+            for path in paths:
+                lines.append(f"  - {path}")
 
         return "\n".join(lines)
 
