@@ -185,14 +185,16 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
 - **emit_single(commands, resources, save_path)**: Generate batch script for sequential task execution
 
 ### Python Execution Tools (mcp_tools/python_exec.py)
-- **python_exec_save_structure(code, work_dir, saved_structure_file)**: Execute code to read/generate/manipulate and save structures (PREPARE phase)
+- **python_exec_save_structure(code, saved_structure_file)**: Execute code to read/generate/manipulate and save structures (PREPARE phase)
+  - Working directory is always AGENT_WORKSPACE environment variable
   - Automatic validation: minimum distance >= 0.85 Angstrom
   - Required output: `structure` variable as pymatgen Structure object
   - Automatically saves structure to saved_structure_file (CIF format)
   - Pre-imported modules: pymatgen, numpy, scipy, matplotlib, pandas
   - No plugins currently enabled - pymatgen provides comprehensive built-in functionality
 
-- **python_exec_make_input(code, work_dir, base_path, software, templates)**: Execute LLM code to generate input files with template merging (PREPARE phase)
+- **python_exec_make_input(code, base_path, software, templates)**: Execute LLM code to generate input files with template merging (PREPARE phase)
+  - Working directory is always AGENT_WORKSPACE environment variable
   - Software-agnostic: works for QE, VASP, LAMMPS without engine-specific logic
   - Code MUST define `fragments` dict with string blocks for placeholder substitution
   - Templates parameter is mandatory, uses `${PLACEHOLDER}` syntax

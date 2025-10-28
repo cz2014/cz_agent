@@ -54,7 +54,7 @@ def register_validator(name: str):
 
 def exec_python_code(
     code: str,
-    work_dir: str,
+    work_dir: Optional[str] = None,
     data_keys: Optional[Dict[str, Any]] = None,
     extraction: Optional[Dict[str, Dict[str, str]]] = None,
     validators: Optional[Dict[str, Any]] = None
@@ -64,7 +64,7 @@ def exec_python_code(
 
     Args:
         code: Python source code to execute
-        work_dir: Execution directory (from fs_taskspace or workspace)
+        work_dir: Execution directory (optional). If not provided, uses AGENT_WORKSPACE environment variable.
         data_keys: Optional binding map to fetch data from database by reference.
                    Pass keys/handles instead of full data to avoid token bloat.
 
@@ -97,29 +97,36 @@ def exec_python_code(
     """
     _envelope_base = {"provenance": {"tool": "python_exec.exec_python_code", "version": "1.0"}}
 
-    # 1. Check code safety
+    # 1. Resolve work_dir from environment if not provided
+    if work_dir is None:
+        workspace = os.environ.get('AGENT_WORKSPACE')
+        if not workspace:
+            return ResultEnvelope(ok=False, errors=["AGENT_WORKSPACE environment variable not set and no work_dir provided"], **_envelope_base)
+        work_dir = workspace
+
+    # 2. Check code safety
     violations = _check_code_safety(code)
     if violations:
         return ResultEnvelope(ok=False, errors=violations, **_envelope_base)
 
-    # 2. Validate work_dir
+    # 3. Validate work_dir
     work_path = resolve_path(work_dir)
     if not work_path.parent.exists():
         return ResultEnvelope(ok=False, errors=[f"Parent directory does not exist: {work_path.parent}"], **_envelope_base)
 
-    # 3. Validate validators registry
+    # 4. Validate validators registry
     if validators:
         for validator_name in validators.keys():
             if validator_name not in VALIDATOR_REGISTRY:
                 return ResultEnvelope(ok=False, errors=[f"Unknown validator: {validator_name}"], **_envelope_base)
 
-    # 4. Setup environment
+    # 5. Setup environment
     work_path.mkdir(parents=True, exist_ok=True)
     existing_files = _manage_artifacts(work_path, mode='snapshot')
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
 
-    # 5. Build globals with ALL registered plugins
+    # 6. Build globals with ALL registered plugins
     from pymatgen.core import Structure as PymatgenStructure, Lattice
     import pymatgen
     import scipy
@@ -143,7 +150,7 @@ def exec_python_code(
     for plugin_name, plugin_func in PLUGIN_REGISTRY.items():
         exec_globals[plugin_name] = plugin_func
 
-    # 5.1 Resolve data_keys and inject variables (before execution)
+    # 6.1 Resolve data_keys and inject variables (before execution)
     if data_keys:
         try:
             _resolve_and_inject_data_keys(data_keys, exec_globals)
@@ -154,7 +161,7 @@ def exec_python_code(
                 **_envelope_base
             )
 
-    # 6. Execute code (fail fast)
+    # 7. Execute code (fail fast)
     try:
         os.chdir(str(work_path))
         with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
@@ -162,7 +169,7 @@ def exec_python_code(
     except Exception as e:
         return ResultEnvelope(ok=False, errors=[f"Execution error: {str(e)}", traceback.format_exc()], data={"stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue()}, **_envelope_base)
 
-    # 6.1 Extract required outputs (enforce variable name contract)
+    # 7.1 Extract required outputs (enforce variable name contract)
     extracted = {}
     if extraction:
         for var_name, spec in extraction.items():
@@ -189,7 +196,7 @@ def exec_python_code(
             value = exec_globals[var_name]
             extracted[var_name] = value
 
-    # 7. Run validators if specified
+    # 8. Run validators if specified
     if validators:
         for validator_name, validator_params in validators.items():
             validator_func = VALIDATOR_REGISTRY[validator_name]
@@ -200,10 +207,10 @@ def exec_python_code(
             if not valid:
                 return ResultEnvelope(ok=False, errors=[msg], data={"stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue() + "\n" + msg}, **_envelope_base)
 
-    # 8. Collect NEW artifacts only
+    # 9. Collect NEW artifacts only
     artifacts = _manage_artifacts(work_path, mode='collect', existing_files=existing_files)
 
-    # 9. Success
+    # 10. Success
     result_data = {
         "stdout": stdout_buf.getvalue(),
         "stderr": stderr_buf.getvalue(),
@@ -473,7 +480,6 @@ def _resolve_and_inject_data_keys(data_keys: Dict[str, Any], exec_globals: Dict[
 
 def python_exec_save_structure(
     code: str,
-    work_dir: str,
     saved_structure_file: str
 ) -> ResultEnvelope:
     """
@@ -481,6 +487,7 @@ def python_exec_save_structure(
 
     EXECUTION MODEL:
     - Code executes in sandboxed environment with pymatgen, numpy, scipy pre-imported
+    - Working directory is always AGENT_WORKSPACE environment variable
     - Output MUST define 'structure' variable as pymatgen Structure object (enforced by extraction)
     - Automatic distance validation prevents overlapping atoms (min 0.85 Angstrom)
     - Structure is automatically saved to saved_structure_file as CIF format
@@ -488,32 +495,62 @@ def python_exec_save_structure(
     REQUIRED OUTPUT CONTRACT:
     Your code MUST define a variable named 'structure' as a pymatgen Structure object.
 
-    Example use case: Read Si.cif and create a 3x3x3 supercell for phonon calculations.
+    AUTOMATIC VALIDATION:
+    - Minimum interatomic distance >= 0.4 Angstrom (prevents overlapping atoms)
+    
+    Example 1: Read Si.cif and create a 3x3x3 supercell for phonon calculations
 
     Function call:
     python_exec_save_structure(
         code="<see code block below>",
-        work_dir="tasks/1-phonon-si",
-        saved_structure_file="Si_3x3x3_supercell.cif"
+        saved_structure_file="./Si_3x3x3_supercell.cif"
     )
 
     Code to execute:
-    # Read Si structure from CIF file in work_dir
+    ```python
+    # Read Si structure from CIF file in workspace
     structure = Structure.from_file('./Si.cif')
 
     # Create 3x3x3 supercell using pymatgen's built-in multiplication
     structure = structure * [[3, 0, 0], [0, 3, 0], [0, 0, 3]]
+    ```
 
-    AUTOMATIC VALIDATION:
-    - Minimum interatomic distance >= 0.4 Angstrom (prevents overlapping atoms)
+    Example 2: Generate Si(001) slab with ~20 Å vacuum (3×3×2 supercell)
 
-    AVAILABLE PLUGINS:
-    None currently enabled. Pymatgen provides comprehensive built-in functionality
-    for structure manipulation (supercells, transformations, symmetry operations).
+    Function call:
+    python_exec_save_structure(
+        code="<see code block below>",
+        saved_structure_file="./Si_001_slab_3x3x2.cif"
+    )
+
+    Code to execute:
+    ```python
+    # Generate a Si(001) slab structure with vacuum and supercell expansion
+    import numpy as np
+    from pymatgen.core.surface import SlabGenerator
+
+    # 1) Load bulk Si from workspace
+    bulk = Structure.from_file("./Si.cif")
+
+    # 2) Construct a (001) slab with ~20 Å vacuum
+    slabgen = SlabGenerator(
+        initial_structure=bulk,
+        miller_index=(0, 0, 1),
+        min_slab_size=12.0,
+        min_vacuum_size=20.0,
+        center_slab=True
+    )
+    slab = slabgen.get_slabs()[0]
+
+    # 3) Make a 3×3×2 supercell
+    slab.make_supercell([3, 3, 2])
+
+    # 4) Return structure (saved as CIF by the tool)
+    structure = slab
+    ```
 
     Args:
         code: Python code to execute
-        work_dir: Working directory (from fs_taskspace)
         saved_structure_file: File path to save the structure (CIF format)
 
     """
@@ -532,12 +569,12 @@ def python_exec_save_structure(
     # Build validators
     validators = {
         'validator_structure_min_distance': {
-            'min_dist': 0.85  # Hardcoded - typical covalent bond minimum
+            'min_dist': 0.4  # Hardcoded - typical covalent bond minimum
         }
     }
 
     # Execute code with extraction and validation (no data_keys needed)
-    result = exec_python_code(code, work_dir, None, extraction, validators)
+    result = exec_python_code(code, None, None, extraction, validators)
 
     # If execution failed, return immediately
     if not result.ok:
@@ -600,10 +637,9 @@ def python_exec_save_structure(
 
 def python_exec_make_input(
     code: str,
-    work_dir: str,
     base_path: str,
     software: str,
-    templates: dict,
+    templates: Union[dict, str],
 ) -> ResultEnvelope:
     """
     Write one or more simulation input files to the task directory.
@@ -622,8 +658,8 @@ def python_exec_make_input(
 
     ---
     EXECUTION MODEL
-    - Code executes in a sandboxed environment rooted at `work_dir`.
-    - Internet access is disabled; local file IO must be relative to `work_dir`.
+    - Code executes in a sandboxed environment in AGENT_WORKSPACE.
+    - Internet access is disabled; local file IO must be relative to workspace.
     - `pymatgen`, `numpy`, and `scipy` are pre-imported and available.
     - The executed code MUST define the following top-level variable:
         * `fragments: Dict[str, str]`  # e.g., {"NAT": "54", "ATOMIC_POSITIONS": "..."}
@@ -641,10 +677,9 @@ def python_exec_make_input(
         code: Python code to execute inside the sandbox. It must define `fragments` dict.
               The code is responsible for loading any local structures (e.g., './Si.cif') and for
               all formatting/precision choices of generated blocks.
-        work_dir: Working directory (sandbox root) where your code runs and reads/writes auxiliary files.
         base_path: Destination directory for the final rendered input files.
         software: Choose from "QuantumESPRESSO", "VASP", "LAMMPS".
-        templates: Required dict mapping `filename -> template_string` containing `${PLACEHOLDER}` tokens.
+        templates: Required dict (or JSON string) mapping `filename -> template_string` containing `${PLACEHOLDER}` tokens.
                    These are rendered using the `fragments` returned by your code.
 
     ---
@@ -657,8 +692,7 @@ def python_exec_make_input(
     ```python
     python_exec_make_input(
         code="<see code block below>",
-        work_dir="tasks/1-scf-qe-si",
-        base_path="tasks/1-scf-qe-si",
+        base_path="./1-scf-qe-si",
         software="QuantumESPRESSO",
         templates={
             "pw.in": \"\"\"&CONTROL
@@ -697,7 +731,7 @@ ${KPOINTS_AUTOMATIC}
     # Deterministic fragments from a local structure (Si.cif)
     from pymatgen.core import Structure, Element
 
-    s = Structure.from_file("./Si.cif")  # read from work_dir
+    s = Structure.from_file("./Si.cif")  # read from workspace
     nat = len(s)
     els = sorted({sp.symbol for sp in s.species})
     ntyp = len(els)
@@ -741,8 +775,7 @@ ${KPOINTS_AUTOMATIC}
     ```python
     python_exec_make_input(
         code="<see code block below>",
-        work_dir="tasks/2-scf-vasp-si",
-        base_path="tasks/2-scf-vasp-si",
+        base_path="./2-scf-vasp-si",
         software="VASP",
         templates={
             "INCAR": \"\"\"SYSTEM = ${system_name}
@@ -803,9 +836,92 @@ ${POSITIONS}
         "KX": "6", "KY": "6", "KZ": "6",
     }
     ```
+    
+    ---
+    ### Example 3: VASP (POSCAR from saved slab structure with selective dynamics; bottom 25% frozen)
+
+    - This example reads a slab structure generated by `python_exec_save_structure` (see Example 3 there)
+      and applies selective dynamics constraints for VASP input generation.
+    - The LLM supplies templates for `INCAR`, `KPOINTS`, and a **minimal POSCAR template** that
+      is just a single placeholder `${POSCAR_TEXT}`.
+    - The Python code:
+      1) reads the pre-generated Si(001) slab structure from CIF file (`Si_001_slab_3x3x2.cif`),
+      2) applies **Selective Dynamics** to freeze the **lowest 25% of atoms** along fractional z,
+      3) renders the **full POSCAR string** via `pymatgen.io.vasp.inputs.Poscar`,
+      4) injects it into the `${POSCAR_TEXT}` placeholder.
+
+    Function call:
+    ```python
+    python_exec_make_input(
+        code="<see code block below>",
+        base_path="./5-vasp-poscar-slab-si",
+        software="VASP",
+        templates={
+            "INCAR": \"\"\"SYSTEM = ${system_name}
+ENCUT  = ${ENCUT}
+ISMEAR = ${ISMEAR}
+SIGMA  = ${SIGMA}
+\"\"\",
+            "KPOINTS": \"\"\"Automatic mesh
+0
+Monkhorst-Pack
+${KX} ${KY} ${KZ}
+0 0 0
+\"\"\",
+            # POSCAR is injected in one shot from pymatgen:
+            "POSCAR": \"\"\"${POSCAR_TEXT}\"\"\"
+        }
+    )
+    ```
+
+    Code to execute (produces a full POSCAR via pymatgen and small scalars as fragments):
+    ```python
+    # Read the pre-generated slab structure from python_exec_save_structure,
+    # apply selective dynamics to freeze the lowest 25% of atoms along fractional z,
+    # and render the entire POSCAR text.
+
+    import numpy as np
+    from pymatgen.core import Structure
+    from pymatgen.io.vasp.inputs import Poscar
+
+    # 1) Load the slab structure saved from python_exec_save_structure
+    slab = Structure.from_file("./Si_001_slab_3x3x2.cif")
+
+    # 2) Selective Dynamics: freeze the lowest 25% *atoms* along fractional z.
+    #    Use the atom distribution, not the full [0,1) cell range, to be robust even if centered.
+    zcoords = np.array([site.frac_coords[2] for site in slab.sites])
+    z_min, z_max = float(zcoords.min()), float(zcoords.max())
+    z_thresh = z_min + 0.25 * (z_max - z_min)
+
+    selective_dynamics = []
+    for site in slab.sites:
+        z = site.frac_coords[2]
+        if z <= z_thresh:
+            selective_dynamics.append([False, False, False])  # fully frozen
+        else:
+            selective_dynamics.append([True, True, True])     # fully free
+
+    # 3) Render full POSCAR text via pymatgen
+    comment = "Si(001) slab 3x3x2, ~20 Å vacuum; bottom 25% frozen"
+    poscar = Poscar(slab, selective_dynamics=selective_dynamics, comment=comment)
+    poscar_text = poscar.get_string()
+
+    # 4) Provide fragments for injection into templates
+    fragments = {
+        # Inject the entire POSCAR in one shot:
+        "POSCAR_TEXT": poscar_text,
+
+        # Small scalars for INCAR/KPOINTS (these can be altered by the LLM in templates if desired)
+        "system_name": "Si_001_3x3x2_slab_20A_vac_frozen25",
+        "ENCUT": "450",
+        "ISMEAR": "0",
+        "SIGMA": "0.05",
+        "KX": "6", "KY": "6", "KZ": "1",  # slab-friendly k-mesh (dense in-plane, minimal along z)
+    }
+    ``` 
 
     ---
-    ### Example 3: LAMMPS (Single Script File)
+    ### Example 4: LAMMPS (Single Script File)
 
     - Here we use a templated `in.run` and let code produce the repetitive system setup block
       (e.g., lattice/region/create commands) as a fragment.
@@ -814,8 +930,7 @@ ${POSITIONS}
     ```python
     python_exec_make_input(
         code="<see code block below>",
-        work_dir="tasks/3-md-lammps-argon",
-        base_path="tasks/3-md-lammps-argon",
+        base_path="./3-md-lammps-argon",
         software="LAMMPS",
         templates={
             "in.run": \"\"\"# LAMMPS (generic)
@@ -888,7 +1003,7 @@ run             ${nsteps}
         }
     }
 
-    result = exec_python_code(code, work_dir, data_keys=None, extraction=extraction, validators={})
+    result = exec_python_code(code, None, data_keys=None, extraction=extraction, validators={})
 
     if not result.ok:
         return result
@@ -902,6 +1017,19 @@ run             ${nsteps}
             errors=["Code did not produce 'fragments' dict. Your code MUST define: fragments = {...}"],
             **_envelope_base
         )
+
+    # Convert templates to dict if string (handle LLM JSON serialization)
+    error_msg = None
+    if isinstance(templates, str):
+        try:
+            templates = json.loads(templates)
+        except json.JSONDecodeError as e:
+            error_msg = f"templates parameter: failed to parse JSON string: {str(e)}"
+    elif not isinstance(templates, dict):
+        error_msg = f"templates parameter: expected dict or JSON string, got {type(templates).__name__}"
+
+    if error_msg:
+        return ResultEnvelope(ok=False, errors=[error_msg], **_envelope_base)
 
     # 2. Merge fragments into templates
     rendered = {}
