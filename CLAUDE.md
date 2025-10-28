@@ -154,10 +154,10 @@ project-root/
 │   └── context.py   # Context management
 ├── mcp_tools/       # Core, QE, SLURM, python_exec tools (wrapped by @tool decorator)
 │   ├── core.py      # fs_taskspace, ResultEnvelope, path validation
-│   ├── io.py        # make_input, read_files, scan_pseudopotentials, search_materials_project
+│   ├── io.py        # make_input (low-level writer), read_files, scan_pseudopotentials, search_materials_project
 │   ├── slurm.py     # emit_single
 │   ├── store.py     # QEOutputStore for parsed QE results
-│   └── python_exec.py  # python_exec_structure, python_exec_plot, plugin/validator systems
+│   └── python_exec.py  # python_exec_save_structure, python_exec_make_input, plugin/validator systems
 ├── user_tools/      # User-extensible functions
 └── profiles/        # HPC profile configurations
     ├── default.yaml # HPC settings
@@ -174,7 +174,9 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
 - **ensure_dict()**: Runtime conversion for LLM-serialized dict parameters
 
 ### I/O Tools (mcp_tools/io.py)
-- **make_input(task_id, structure, params, pp_map)**: Generate QE input files from structured plan
+- **make_input(input_data)**: Low-level file writer used internally by python_exec_make_input
+  - Writes files dict to disk with workspace validation
+  - Available for direct use but typically called by python_exec_make_input
 - **read_files(file_path)**: Read file content as string with binary/size guards (max 5000 chars)
 - **scan_pseudopotentials(pp_directory)**: Scan directory and create element→filename mapping
 - **search_materials_project(query, output_path)**: Search MP database and download CIF structure
@@ -189,6 +191,15 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
   - Automatically saves structure to saved_structure_file (CIF format)
   - Pre-imported modules: pymatgen, numpy, scipy, matplotlib, pandas
   - No plugins currently enabled - pymatgen provides comprehensive built-in functionality
+
+- **python_exec_make_input(code, work_dir, base_path, software, templates)**: Execute LLM code to generate input files with template merging (PREPARE phase)
+  - Software-agnostic: works for QE, VASP, LAMMPS without engine-specific logic
+  - Code MUST define `fragments` dict with string blocks for placeholder substitution
+  - Templates parameter is mandatory, uses `${PLACEHOLDER}` syntax
+  - Splits responsibility: LLM writes templates + code; code generates precision-sensitive blocks
+  - Calls make_input internally to write files to disk
+  - Automatic validation: placeholder coverage, line ending normalization
+  - Pre-imported modules: pymatgen, numpy, scipy (same as python_exec_save_structure)
 
 
 ## Data Fetching Design (Historical Note)
@@ -211,7 +222,7 @@ as the system evolved.
 
 #### Python Execution Tool Docstring Pattern
 
-All python execution tools (`python_exec_save_structure`, `python_exec_plot`) follow a standardized docstring pattern with mandatory sections:
+All python execution tools (`python_exec_save_structure`, `python_exec_make_input`) follow a standardized docstring pattern with mandatory sections:
 
 **1. First Line Description**
 - Brief one-line summary of what the function does
@@ -268,7 +279,7 @@ All python execution tools (`python_exec_save_structure`, `python_exec_plot`) fo
 
 ### Phase-Specific Tool Access
 - **PLAN**: No tools (structured LLM output only)
-- **PREPARE**: read_files, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_save_structure
+- **PREPARE**: python_exec_make_input, read_files, scan_pseudopotentials, search_materials_project, make_jobscript, fs_taskspace, python_exec_save_structure
 
 
 ## Message Management Architecture

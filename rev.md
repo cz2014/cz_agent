@@ -349,9 +349,9 @@ def python_exec_make_input(code, work_dir, base_path, software, templates=None, 
 
 
 ---
-## Docstring for `python_exec_make_input`.
+## Docstring for `python_exec_make_input`
 
-Here’s a drop-in docstring you can use for `python_exec_make_input` that mirrors the style of your original `make_input` docstring and includes three worked examples (QE, VASP with a 3×3×3 Si supercell, and LAMMPS with a different setup):
+Here’s a drop‑in docstring you can use for `python_exec_make_input` (no `context` parameter, and with QE/VASP/LAMMPS examples as requested):
 
 ````python
 def python_exec_make_input(
@@ -360,127 +360,88 @@ def python_exec_make_input(
     base_path: str,
     software: str,
     templates: dict | None = None,
-    context: dict | None = None,
     dry_run: bool = False,
-    strict: bool = True
+    strict: bool = True,
 ) -> ResultEnvelope:
     """
-    Execute LLM-provided Python code that renders precise numeric/string fragments,
-    merge those fragments into LLM-provided templates, validate, and (optionally) write
-    the final input files to disk. This function remains software-agnostic and does not
-    encode any tool-specific parameters or syntax; it simply merges text.
+    Execute LLM‑provided Python to generate *deterministic string fragments* or complete files
+    for simulation inputs, then (optionally) merge those fragments into LLM‑provided templates
+    and write the results to disk.
 
+    This function is **software‑agnostic**: it has no built‑in knowledge of VASP, Quantum ESPRESSO,
+    LAMMPS, or any other engine. It simply (1) runs user/LLM code in a sandbox, (2) collects either
+    `fragments` (named string blocks) and/or `files` (fully rendered file texts), (3) substitutes
+    `${NAME}` placeholders in `templates` with `fragments`, and (4) writes the final strings.
+
+    Use this when you want the LLM to decide *what* to include (parameters, layout, filenames) but
+    rely on short, deterministic Python to produce *long, precise, and validated* blocks such as
+    coordinates, lattice matrices, species counts, K‑point grids, velocity tables, etc.
+
+    ---
     EXECUTION MODEL
-    - The 'code' runs in a sandbox with `pymatgen`, `numpy`, and `scipy` available.
-    - The 'context' dictionary (assembled by upstream tools) is injected into the
-      execution environment for deterministic, code-generated blocks (e.g., atomic
-      positions, cell matrices, species lists, k-point lines, velocities).
-    - The executed code MUST return either:
-        1) `files: Dict[str, str]`     # fully rendered files (skip templating), or
-        2) `fragments: Dict[str, str]` # named string fragments for placeholder injection
-    - If 'files' are returned, they are used as-is. Otherwise, the provided 'templates'
-      are rendered by replacing `${NAME}` placeholders with `fragments["NAME"]`.
+    - Code executes in a sandboxed environment rooted at `work_dir`.
+    - Internet access is disabled; local file IO must be relative to `work_dir`.
+    - `pymatgen`, `numpy`, and `scipy` are pre‑imported and available.
+    - The executed code must define *at least one* of the following top‑level variables:
+        • `fragments: Dict[str, str]`  # e.g., {"NAT": "54", "ATOMIC_POSITIONS": "..."}
+        • `files: Dict[str, str]`      # e.g., {"pw.in": "... full text ..."}
+      Returning both is allowed. `files` are used as‑is; `templates` (if provided) are rendered
+      with `fragments`.
 
-    REQUIRED OUTPUT CONTRACT (from executed 'code')
-        - One of:
-            - files: Dict[str, str]
-            - fragments: Dict[str, str]
-        - If 'fragments' are returned, all placeholders referenced in 'templates'
-          should be resolvable. In `strict=True` mode, unresolved placeholders
-          cause an error.
+    MERGE & RENDERING
+    - If `files` is present: those files are included directly in the output set.
+    - If `templates` is provided and `fragments` is present: each template value is processed with
+      `${NAME}` substitution using the `fragments` dictionary (single‑pass).
+    - Unknown placeholders: raise an error in `strict=True` mode; otherwise they are left as‑is and
+      a warning is recorded.
 
-    VALIDATION (software-agnostic)
-    - Placeholder coverage and empties detection.
-    - Normalization of line endings and trailing whitespace trimming.
-    - Optional structure checks if 'structure' is present in `context`:
-        * Count matching (e.g., number of atomic positions equals len(structure))
-        * Minimum interatomic distance threshold (reusing configured validators)
+    VALIDATION (generic and software‑agnostic)
+    - Placeholder coverage (no unresolved `${...}` in strict mode).
+    - Line ending normalization and trailing whitespace trimming.
+    - Filesystem safety (no path escapes outside `base_path`).
+    - If numeric blocks are generated (e.g., positions), your code should ensure consistency
+      (e.g., number of position lines matches atom count). You may also enforce minimal
+      interatomic distance checks inside your code before returning the fragments.
 
     Args:
-        code: Python source code (LLM-generated) that produces either 'files' or 'fragments'.
-        work_dir: Working directory to execute the code (sandbox root).
-        base_path: Target directory to write the final files.
-        software: Free-form label of the target engine (e.g., "QuantumESPRESSO", "VASP", "LAMMPS").
-        templates: Optional dict of {filename: template_text} with ${PLACEHOLDER} markers.
-        context: Optional dict that carries upstream structured data (e.g., structure, pseudo_map,
-                 kmesh, coord_type, cell_unit, velocities) for code to consume.
-        dry_run: If True, returns rendered strings without writing to disk.
-        strict: If True, error on any unresolved placeholders; otherwise warn and continue.
+        code: Python code to execute inside the sandbox. It must define `fragments` and/or `files`.
+              The code is responsible for loading any local structures (e.g., './Si.cif') and for
+              all formatting/precision choices of generated blocks.
+        work_dir: Working directory (sandbox root) where your code runs and reads/writes auxiliary files.
+        base_path: Destination directory for the final rendered input files.
+        software: Free‑form label of the intended engine (e.g., "QuantumESPRESSO", "VASP", "LAMMPS",
+                  or any in‑house code). Used only for metadata; no behavior changes.
+        templates: Optional dict mapping `filename -> template_string` containing `${PLACEHOLDER}` tokens.
+                   These are rendered using the `fragments` returned by your code.
+        dry_run: If True, perform execution and rendering but do not write files; return the rendered texts.
+        strict: If True, error on unresolved placeholders. If False, leave them as‑is and record warnings.
 
     Returns:
         ResultEnvelope with:
-          - data["files"]: {filename: content} (rendered strings)
-          - data["file_paths"]: paths of written files (if dry_run=False)
-          - data["render_report"]: placeholder coverage and warnings
-          - data["summary"]: short human-readable summary
-        On failure, ok=False with errors and partial diagnostics.
+          - ok: bool
+          - data: {
+                "files": Dict[str, str],          # final rendered filename->content mapping
+                "file_paths": List[str],          # paths of written files (omitted in dry_run)
+                "render_report": { "warnings": [...] },
+                "summary": str
+            }
+          - errors: List[str] on failure
 
     ---
-    ### Example 1: Quantum ESPRESSO (Single File via Template+Fragments)
+    ### Example 1: QuantumESPRESSO (Single File)
 
-    In this example, the LLM:
-      - Provides a QE `pw.in` template with placeholders for large numeric blocks.
-      - Provides short scalar parameters directly in `templates` (as `${...}` placeholders).
-      - Provides 'code' that generates fragments from `context` (e.g., ATOMIC_POSITIONS, CELL_PARAMETERS).
+    - The LLM supplies a `pw.in` *template* with placeholders for short scalars and named blocks.
+    - The Python code reads a local `Si.cif` and generates the long numeric blocks.
 
-    **Call:**
+    Function call:
     ```python
     python_exec_make_input(
-        code=\"\"\"\
-from pymatgen.core import Structure
-
-def _fmt(x): return f\"{x: .9f}\".replace(\"+\", \"\").strip()
-
-s = context[\"structure\"]  # provided by upstream (e.g., loaded earlier)
-
-# Species & counts
-nat = len(s)
-species = [site.specie.symbol for site in s.sites]
-ntyp = len(sorted(set(species)))
-
-# ATOMIC_SPECIES from pseudo_map (fallback names if missing)
-pseudo_map = context.get(\"pseudo_map\", {})
-lines_species = []
-for el in sorted(set(species)):
-    mass = float(s.composition.element_composition[el].atomic_mass)
-    pp = pseudo_map.get(el, f\"{el}.UPF\")
-    lines_species.append(f\"{el:2s}  {_fmt(mass)}  {pp}\")
-atomic_species = \"\\n\".join(lines_species)
-
-# Positions (fractional or cartesian based on context)
-coord_type = context.get(\"coord_type\", \"crystal\")
-if coord_type.lower().startswith(\"crys\"):
-    coords = s.frac_coords
-else:
-    coords = s.cart_coords
-pos_lines = [f\"{s[i].specie.symbol:2s}  {_fmt(coords[i,0])}  {_fmt(coords[i,1])}  {_fmt(coords[i,2])}\"
-             for i in range(nat)]
-atomic_positions = \"\\n\".join(pos_lines)
-
-# Cell parameters (Angstrom)
-a = s.lattice.matrix
-cell_parameters = \"\\n\".join(\" \".join(_fmt(x) for x in row) for row in a)
-
-# K-points (automatic)
-kx, ky, kz = context.get(\"kmesh\", [12,12,12])
-kpoints_auto = f\"{int(kx)} {int(ky)} {int(kz)} 0 0 0\"
-
-fragments = {
-    \"NAT\": str(nat),
-    \"NTYP\": str(ntyp),
-    \"ATOMIC_SPECIES\": atomic_species,
-    \"ATOMIC_POSITIONS\": atomic_positions,
-    \"CELL_PARAMETERS\": cell_parameters,
-    \"KPOINTS_AUTOMATIC\": kpoints_auto,
-    \"coord_type\": coord_type,
-    \"cell_unit\": context.get(\"cell_unit\", \"angstrom\"),
-}
-\"\"\",
-        work_dir=\"tasks/qe-si\",
-        base_path=\"tasks/qe-si\",
-        software=\"QuantumESPRESSO\",
+        code="<see code block below>",
+        work_dir="tasks/1-scf-qe-si",
+        base_path="tasks/1-scf-qe-si",
+        software="QuantumESPRESSO",
         templates={
-            \"pw.in\": \"\"\"&CONTROL
+            "pw.in": """&CONTROL
   calculation = '${calculation}'
   prefix      = '${prefix}'
   outdir      = '${outdir}'
@@ -498,209 +459,202 @@ fragments = {
 ATOMIC_SPECIES
 ${ATOMIC_SPECIES}
 
-ATOMIC_POSITIONS ${coord_type}
+ATOMIC_POSITIONS crystal
 ${ATOMIC_POSITIONS}
 
-CELL_PARAMETERS ${cell_unit}
+CELL_PARAMETERS angstrom
 ${CELL_PARAMETERS}
 
 K_POINTS automatic
 ${KPOINTS_AUTOMATIC}
-\"\"\"
-        },
-        context={
-            # Upstream provided structure & simple scalars; long blocks come from code
-            \"structure\": Structure.from_file(\"./Si.cif\"),  # upstream placed CIF into work_dir
-            \"pseudo_map\": {\"Si\": \"Si.pbe-n-kjpaw_psl.1.0.0.UPF\"},
-            \"kmesh\": [12, 12, 12],
-            # Template scalars for the LLM to set:
-            \"calculation\": \"scf\",
-            \"prefix\": \"si\",
-            \"outdir\": \"./tmp\",
-            \"ecutwfc\": 40,
-            \"occupations\": \"smearing\",
-            \"conv_thr\": 1e-8,
-            \"coord_type\": \"crystal\",
-            \"cell_unit\": \"angstrom\"
+"""
         }
     )
     ```
 
+    Code to execute (produces `fragments`):
+    ```python
+    # Deterministic fragments from a local structure (Si.cif)
+    from pymatgen.core import Structure, Element
+
+    s = Structure.from_file("./Si.cif")  # read from work_dir
+    nat = len(s)
+    els = sorted({sp.symbol for sp in s.species})
+    ntyp = len(els)
+
+    def fmt(x): return f"{x: .9f}".replace("+", "").strip()
+
+    # Positions (crystal) and cell (angstrom)
+    pos = "\n".join(
+        f"{s[i].species_string:2s}  {fmt(c[0])}  {fmt(c[1])}  {fmt(c[2])}"
+        for i, c in enumerate(s.frac_coords)
+    )
+    cell = "\n".join(" ".join(fmt(v) for v in row) for row in s.lattice.matrix)
+
+    # Species with masses; PP filenames kept generic (can be refined by the LLM in template choices)
+    species_lines = []
+    for el in els:
+        mass = float(Element(el).atomic_mass)
+        species_lines.append(f"{el:2s}  {mass:.2f}  {el}.UPF")
+    atomic_species = "\n".join(species_lines)
+
+    # K-points: either compute here or leave to the template as a scalar
+    kpts = "8 8 8  0 0 0"  # example; can be changed by the LLM in the template
+
+    fragments = {
+        "NAT": str(nat),
+        "NTYP": str(ntyp),
+        "ATOMIC_SPECIES": atomic_species,
+        "ATOMIC_POSITIONS": pos,
+        "CELL_PARAMETERS": cell,
+        "KPOINTS_AUTOMATIC": kpts,
+    }
+    ```
+
     ---
-    ### Example 2: VASP (Multiple Files; POSCAR from Si.cif → 3×3×3 Supercell)
+    ### Example 2: VASP (Multiple Files)
 
-    In this example, the LLM:
-      - Uses `code` to read `Si.cif` with pymatgen and build a 3×3×3 supercell.
-      - Returns fragments for long numeric sections (lattice + coordinates) for POSCAR.
-      - Supplies small scalars and lightweight text directly in templates for INCAR/KPOINTS.
-      - A simple shell script is provided to concatenate POTCARs (paths are project-specific).
+    - The LLM supplies templates for `INCAR`, `KPOINTS`, and `POSCAR`.
+    - The Python code reads `Si.cif`, builds a **3×3×3** supercell, and generates the heavy POSCAR blocks.
 
-    **Call:**
+    Function call:
     ```python
     python_exec_make_input(
-        code=\"\"\"\
-from pymatgen.core import Structure
-
-def _fmt(x): return f\"{x: .9f}\".replace(\"+\", \"\").strip()
-
-# Read base structure and build supercell 3x3x3
-s = Structure.from_file(\"./Si.cif\")
-s = s * [[3,0,0],[0,3,0],[0,0,3]]
-
-# Lattice lines (POSCAR format)
-lat = s.lattice.matrix
-lattice_block = \"\\n\".join(\" \".join(_fmt(x) for x in row) for row in lat)
-
-# Species counts (POSCAR-style ordering by species name)
-species = [site.specie.symbol for site in s.sites]
-unique = sorted(set(species))
-counts = [species.count(el) for el in unique]
-species_line = \" \".join(unique)
-counts_line  = \" \".join(str(c) for c in counts)
-
-# Direct (fractional) coordinates
-frac = s.frac_coords
-coord_lines = [f\"{_fmt(frac[i,0])}  {_fmt(frac[i,1])}  {_fmt(frac[i,2])}\" for i in range(len(s))]
-positions_block = \"\\n\".join(coord_lines)
-
-fragments = {
-    \"LATTICE\": lattice_block,
-    \"SPECIES_LINE\": species_line,
-    \"COUNTS_LINE\": counts_line,
-    \"POSITIONS_DIRECT\": positions_block
-}
-\"\"\",
-        work_dir=\"tasks/vasp-si-supercell\",
-        base_path=\"tasks/vasp-si-supercell\",
-        software=\"VASP\",
+        code="<see code block below>",
+        work_dir="tasks/2-scf-vasp-si",
+        base_path="tasks/2-scf-vasp-si",
+        software="VASP",
         templates={
-            \"INCAR\": \"\"\"SYSTEM = Si 3x3x3 Supercell
-# (LLM provides short scalars; numeric heavy blocks are code-generated into POSCAR)
-ENCUT = 400
-ISMEAR = 0
-SIGMA = 0.05
-\"\"\",
-            \"KPOINTS\": \"\"\"Automatic mesh
+            "INCAR": """SYSTEM = ${system_name}
+ENCUT  = ${ENCUT}
+ISMEAR = ${ISMEAR}
+SIGMA  = ${SIGMA}
+""",
+            "KPOINTS": """Automatic mesh
 0
 Monkhorst-Pack
-6 6 6
+${KX} ${KY} ${KZ}
 0 0 0
-\"\"\",
-            \"POSCAR\": \"\"\"Si 3x3x3 Supercell
+""",
+            "POSCAR": """${system_name}
 1.0
 ${LATTICE}
-${SPECIES_LINE}
-${COUNTS_LINE}
+Si
+${COUNTS}
 Direct
-${POSITIONS_DIRECT}
-\"\"\",
-            \"POTCAR.sh\": \"\"\"#!/bin/bash
-# Concatenate element POTCARs (example paths only)
-# zcat /path/to/pp/Si/POTCAR.Z > POTCAR
-# OR
-# cat  /path/to/pp/Si/POTCAR   > POTCAR
-\"\"\"
-        },
-        context={
-            # No need to pass structure in context: code reads and expands Si.cif itself
+${POSITIONS}
+""",
+            "POTCAR.sh": """#!/bin/bash
+# Concatenate per-element POTCAR files into POTCAR
+# Example (adjust paths as needed):
+# cat /path/to/pp/Si/POTCAR > POTCAR
+"""
         }
     )
     ```
 
+    Code to execute (produces `fragments` for POSCAR and scalars):
+    ```python
+    from pymatgen.core import Structure
+
+    # Load Si and build a 3x3x3 supercell
+    s = Structure.from_file("./Si.cif")
+    s = s * [[3, 0, 0], [0, 3, 0], [0, 0, 3]]  # 3×3×3
+
+    def fmt(x): return f"{x: .9f}".replace("+", "").strip()
+
+    # POSCAR lattice (3 lines), counts, and fractional positions
+    lattice = "\n".join(" ".join(fmt(v) for v in row) for row in s.lattice.matrix)
+    counts = str(len(s))  # single-species Si
+    positions = "\n".join(
+        f"{fmt(c[0])}  {fmt(c[1])}  {fmt(c[2])}"
+        for c in s.frac_coords
+    )
+
+    fragments = {
+        "system_name": "Si_3x3x3_supercell",
+        "LATTICE": lattice,
+        "COUNTS": counts,
+        "POSITIONS": positions,
+        # Small scalar choices for INCAR/KPOINTS can come from the LLM in the templates:
+        "ENCUT": "450",
+        "ISMEAR": "0",
+        "SIGMA": "0.05",
+        "KX": "6", "KY": "6", "KZ": "6",
+    }
+    ```
+
     ---
-    ### Example 3: LAMMPS (Single Script; Code Generates a DATA file block)
+    ### Example 3: LAMMPS (Single Script File)
 
-    Scenario:
-      - The LLM uses a simple `in.run` template that references an external `data.si` file.
-      - The executed code produces the `data.si` content (atoms, cell, masses) from `context`.
-      - This pattern keeps the long atom lists/code-generated and the input script readable.
+    - Different from the earlier EAM example: here we use a *templated* `in.run` and let code produce
+      the repetitive system setup block (e.g., lattice/region/create commands) as a fragment.
+    - You can also have the code produce a separate `data.*` file by returning it via `files`.
 
-    **Call:**
+    Function call:
     ```python
     python_exec_make_input(
-        code=\"\"\"\
-from pymatgen.core import Structure
-
-def _fmt(x): return f\"{x: .9f}\".replace(\"+\", \"\").strip()
-
-s = context[\"structure\"]  # upstream provided
-# Build a simple LAMMPS 'data' content (atoms, box, masses) for a single element
-lat = s.lattice
-a,b,c = lat.abc
-alpha,beta,gamma = lat.angles
-
-# Orthogonalize cell for demo (production code should map triclinic properly)
-# Here we just take the lattice matrix and extract bounds approximately
-m = lat.matrix
-xhi = m[0,0]; yhi = m[1,1]; zhi = m[2,2]
-
-species = sorted(set([site.specie.symbol for site in s.sites]))
-assert len(species) == 1, \"Example expects a single-element structure\"
-el = species[0]
-
-masses = {el: float(s.composition.element_composition[el].atomic_mass)}
-
-# Atom lines: id mol type x y z (type=1)
-atom_lines = []
-for i,site in enumerate(s.sites, start=1):
-    x,y,z = site.frac_coords @ lat.matrix  # cartesian
-    atom_lines.append(f\"{i} 1 1 {_fmt(x)} {_fmt(y)} {_fmt(z)}\")
-
-data_text = f\"\"\"LAMMPS data file via python_exec_make_input
-
-{len(s.sites)} atoms
-1 atom types
-
-0.0 {_fmt(xhi)} xlo xhi
-0.0 {_fmt(yhi)} ylo yhi
-0.0 {_fmt(zhi)} zlo zhi
-
-Masses
-
-1 {_fmt(masses[el])}
-
-Atoms # atomic
-\"\"\" + \"\\n\".join(atom_lines)
-
-files = {
-    \"data.si\": data_text
-}
-\"\"\",
-        work_dir=\"tasks/lammps-si\",
-        base_path=\"tasks/lammps-si\",
-        software=\"LAMMPS\",
+        code="<see code block below>",
+        work_dir="tasks/3-md-lammps-argon",
+        base_path="tasks/3-md-lammps-argon",
+        software="LAMMPS",
         templates={
-            \"in.run\": \"\"\"# Minimal LAMMPS script using an external data file
-units           metal
+            "in.run": """# LAMMPS (generic)
+units           ${units}
 atom_style      atomic
-read_data       data.si
+boundary        p p p
 
-# (LLM may set pair_style/coeff, thermo, time step, etc.)
-pair_style      lj/cut 2.5
-pair_coeff      * * 0.01034 2.0951
+${SYSTEM_SETUP}
 
-neighbor        2.0 bin
-neigh_modify    delay 10
+pair_style      ${pair_style}
+pair_coeff      ${pair_coeff}
 
-timestep        0.001
-thermo          100
-
-run             1000
-\"\"\"
-        },
-        context={
-            # Upstream provides the structure; the code generates 'data.si'
-            \"structure\": Structure.from_file(\"./Si.cif\")
+timestep        ${timestep}
+thermo          ${thermo}
+run             ${nsteps}
+"""
         }
     )
     ```
 
+    Code to execute (produces `fragments`, optionally `files`):
+    ```python
+    # Example: build a small simple-cubic Ar box via a generated SYSTEM_SETUP block.
+    # (No external files required; parameters stay generic via placeholders.)
+    import math
+
+    a = 5.26  # lattice parameter (can be changed)
+    nx = ny = nz = 4
+
+    lines = [
+        "lattice        sc %.3f" % a,
+        "region         box block 0 %d 0 %d 0 %d" % (nx, ny, nz),
+        "create_box     1 box",
+        "create_atoms   1 box",
+        "mass           1 39.948",
+        "velocity       all create ${temp} 4928459 rot yes dist gaussian"
+    ]
+    fragments = {
+        "units": "metal",
+        "pair_style": "lj/cut 10.0",
+        "pair_coeff": "1 1 0.0103 3.40",
+        "timestep": "0.001",
+        "thermo": "100",
+        "nsteps": "10000",
+        "SYSTEM_SETUP": "\n".join(lines),
+    }
+
+    # If you prefer a separate data file, you could also set:
+    # files = {"data.cube": "<LAMMPS data format content here>"}
+    ```
+
     ---
-    NOTES
-    - The function itself remains generic and contains no VASP/QE/LAMMPS semantics.
-    - The LLM picks short scalar parameters and overall layout via `templates`.
-    - The heavy, precision-sensitive blocks are produced by `code` from structured `context`.
-    - Use `dry_run=True` to preview rendered strings without writing.
-    - In `strict=True`, any unresolved `${...}` raises an error to catch template/fragment drift.
+    NOTES & BEST PRACTICES
+    - Keep templates focused on human-readable scaffolding and short scalars.
+    - Use code to generate long, precision-sensitive sections (coordinates, cells, k-meshes, tables).
+    - Favor stable formatting (fixed decimals, aligned columns) in code so diffs are meaningful.
+    - In `strict=True` mode, ensure every `${...}` in your templates has a corresponding entry in `fragments`.
+    - Avoid nested placeholders inside fragment strings (substitution is single-pass on templates).
+
     """
 ````

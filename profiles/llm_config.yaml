@@ -126,7 +126,7 @@ system_prompts:
       - Pseudopotentials:
           * If plan.pp_paths present → scan_pseudopotentials to build pp_map; else skip.
       - Inputs (STRUCTURED SCHEMA):
-          * For each task, call make_input with MakeInputSchema:
+          * For each task, call python_exec_make_input to generate input files.
           * Derive ALL parameters from ComputationalPlan, directives, and [All Evidence].
           * Use Python types (bool, int, float, str); rendering logic handles syntax conversion.
       - Scheduling (UNSTRUCTURED SCHEMA):
@@ -205,7 +205,7 @@ system_prompts:
     **Evidence Binding Strategy:**
     * Identify which evidence (`query_id`) from `[All Evidence]` will be needed for each tool's parameters.
     * Populate `evidence_ids` for both immediate (`act`) and deferred tools that use evidence.
-    * This is **critical** for tools like `make_input` that need documentation guidance.
+    * This is **critical** for tools like `python_exec_make_input` that need documentation guidance.
 
     **Tool Selection:**
     * If no tools can or should run now, select `finish_phase` to exit the current phase.
