@@ -121,9 +121,8 @@ system_prompts:
           * If exactly one task, use plan.workspace.
           * If multiple tasks, create per-task subdirs via fs_taskspace(task_id) and work inside them.
       - Structure:
-          * If materials[*].structure_from == "from_file" and path is valid → read_structure.
-          * Else if generation/manipulation is needed → python_exec_structure.
-          * If neither available, you may fetch a stable one via search_materials_project.
+          * If materials[*].structure_from == "from_file" → read_files to get CIF content, if "materials_project" → call search_materials_project to download and fetch the CIF structure.
+          * If generation/manipulation is needed → python_exec_save_structure with saved_structure_file to save a CIF file.
       - Pseudopotentials:
           * If plan.pp_paths present → scan_pseudopotentials to build pp_map; else skip.
       - Inputs (STRUCTURED SCHEMA):

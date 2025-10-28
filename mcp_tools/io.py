@@ -3,7 +3,7 @@ I/O tools for computational workflows: structure reading, input generation, and 
 
 This module provides:
 1. Structured input file generation (make_input) - namelists + cards schema
-2. Structure file reading (read_structure) - CIF, POSCAR, etc.
+2. File reading (read_files) - read any file with safety guards
 3. Pseudopotential scanning (scan_pseudopotentials)
 4. Materials Project integration (search_materials_project)
 5. Output parsing and querying (collect_xml_outputs, query_qe_outputs)
@@ -23,20 +23,6 @@ from .core import ResultEnvelope, resolve_path, validate_workspace_path
 # ============================================================================
 # SCHEMAS
 # ============================================================================
-
-class Atom(BaseModel):
-    """Single atom in the structure."""
-    element: str = Field(description="Chemical element symbol (e.g., 'Si', 'Mo', 'S')")
-    position: List[float] = Field(description="Atomic position (fractional or cartesian coordinates)")
-
-
-class Structure(BaseModel):
-    """Crystal structure for calculations."""
-    atoms: List[Atom] = Field(description="List of atoms in the structure")
-    cell_parameters: List[float] = Field(
-        description="Flattened 3x3 matrix of lattice vectors in Angstrom (9 values)"
-    )
-
 
 class MaterialQuery(BaseModel):
     """Query parameters for Materials Project search."""
@@ -63,57 +49,88 @@ class MakeInputSchema(BaseModel):
 
 
 # ============================================================================
-# STRUCTURE I/O
+# FILE I/O
 # ============================================================================
 
-def read_structure(file_path: str) -> ResultEnvelope:
+def read_files(file_path: str) -> ResultEnvelope:
     """
-    Read crystal structure from file using pymatgen.
+    Read small file (< 5000 chars) and return string content. 
 
     Args:
-        file_path: Path to structure file (absolute or relative to workspace)
+        file_path: Path to file (absolute or relative to workspace)
 
-    Returns:
-        ResultEnvelope containing Structure model
+    Example:
+        Reading MoS2.cif structure file: read_files('./MoS2.cif')
     """
-    _envelope_base = {"provenance": {"tool": "io.read_structure", "version": "1.0"}}
+    _envelope_base = {"provenance": {"tool": "io.read_files", "version": "1.0"}}
 
     try:
-        from pymatgen.core import Structure as PymatgenStructure
-
         # Resolve path
         resolved_path = resolve_path(file_path)
 
         # Check existence
         if not resolved_path.exists():
-            return ResultEnvelope(ok=False, errors=[f"Structure file not found: {file_path} (resolved to: {resolved_path})"], **_envelope_base)
+            return ResultEnvelope(
+                ok=False,
+                errors=[f"File not found: {file_path} (resolved to: {resolved_path})"],
+                **_envelope_base
+            )
 
-        # Read structure
-        pmg_struct = PymatgenStructure.from_file(str(resolved_path))
+        # Check if file is binary by reading first chunk
+        with open(resolved_path, 'rb') as f:
+            chunk = f.read(8192)
+            if b'\x00' in chunk:
+                return ResultEnvelope(
+                    ok=False,
+                    errors=[f"Cannot read binary file: {file_path}"],
+                    **_envelope_base
+                )
 
-        # Convert to our Structure model
-        # Flatten cell parameters for Gemini compatibility
-        lattice_matrix = pmg_struct.lattice.matrix
-        flattened_cell = [float(val) for row in lattice_matrix for val in row]
+        # Read full file as text
+        with open(resolved_path, 'r', encoding='utf-8') as f:
+            content = f.read()
 
-        structure = Structure(
-            atoms=[
-                Atom(element=str(site.specie), position=list(site.frac_coords))
-                for site in pmg_struct
-            ],
-            cell_parameters=flattened_cell
-        )
+        # Check size limit
+        if len(content) > 5000:
+            # Count lines for metadata
+            line_count = content.count('\n') + 1
+            file_size = len(content)
+            file_ext = resolved_path.suffix
 
+            return ResultEnvelope(
+                ok=True,
+                data={
+                    "file_path": str(file_path),
+                    "file_info": {
+                        "size_chars": file_size,
+                        "lines": line_count,
+                        "extension": file_ext,
+                        "name": resolved_path.name
+                    },
+                    "summary": f"File too large ({file_size} chars). Returning metadata only."
+                },
+                warnings=[f"File exceeds 5000 character limit ({file_size} chars). Only metadata returned."],
+                **_envelope_base
+            )
+
+        # Return full content for small files
         return ResultEnvelope(
             ok=True,
             data={
-                "structure": structure.model_dump(),
-                "summary": f"Read structure from {Path(file_path).name}"
+                "content": content,
+                "file_path": str(file_path),
+                "size": len(content),
+                "summary": f"Read {len(content)} characters from {resolved_path.name}"
             },
             **_envelope_base
         )
+
     except Exception as e:
-        return ResultEnvelope(ok=False, errors=[f"Failed to read structure: {str(e)}"], **_envelope_base)
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Failed to read file: {str(e)}"],
+            **_envelope_base
+        )
 
 
 def scan_pseudopotentials(query: Union[Dict[str, Any], str]) -> ResultEnvelope:

@@ -23,7 +23,7 @@ USER_QUERY = "I want to carry out a scf calculation for MoS2 monolayer with QE (
 def temp_workspace():
     """Create temporary workspace with required files for testing."""
     workspace_name = "temp_workspace_fin"
-    workspace = Path(workspace_name)
+    workspace = Path(workspace_name).resolve()  # Use absolute path
 
     # Clean workspace completely for fresh test
     if workspace.exists():

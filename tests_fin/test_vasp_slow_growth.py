@@ -33,7 +33,7 @@ And the PPs are in './pp/'
 def temp_workspace():
     """Create temporary workspace with VASP pseudopotentials and structure file for testing."""
     workspace_name = "temp_workspace_fin"
-    workspace = Path(workspace_name)
+    workspace = Path(workspace_name).resolve()  # Use absolute path
 
     # Clean workspace completely for fresh test
     if workspace.exists():

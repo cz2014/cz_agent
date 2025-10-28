@@ -154,7 +154,7 @@ project-root/
 │   └── context.py   # Context management
 ├── mcp_tools/       # Core, QE, SLURM, python_exec tools (wrapped by @tool decorator)
 │   ├── core.py      # fs_taskspace, ResultEnvelope, path validation
-│   ├── qe.py        # make_input, collect_xml_outputs, query_qe_outputs, read_structure, scan_pseudopotentials, search_materials_project
+│   ├── io.py        # make_input, read_files, scan_pseudopotentials, search_materials_project
 │   ├── slurm.py     # emit_single
 │   ├── store.py     # QEOutputStore for parsed QE results
 │   └── python_exec.py  # python_exec_structure, python_exec_plot, plugin/validator systems
@@ -173,43 +173,45 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
 - **validate_workspace_path()**: Security validation preventing operations outside workspace
 - **ensure_dict()**: Runtime conversion for LLM-serialized dict parameters
 
-### QE Tools (mcp_tools/qe.py)
+### I/O Tools (mcp_tools/io.py)
 - **make_input(task_id, structure, params, pp_map)**: Generate QE input files from structured plan
-- **read_structure(file_path)**: Parse structure files (CIF, POSCAR, etc.) using pymatgen
+- **read_files(file_path)**: Read file content as string with binary/size guards (max 5000 chars)
 - **scan_pseudopotentials(pp_directory)**: Scan directory and create element→filename mapping
 - **search_materials_project(query, output_path)**: Search MP database and download CIF structure
-- **collect_xml_outputs()**: Parse QE XML outputs using qeschema and store in database
-- **query_qe_outputs(query, task_ids)**: Natural language queries against stored calculation results
 
 ### SLURM Tools (mcp_tools/slurm.py)
 - **emit_single(commands, resources, save_path)**: Generate batch script for sequential task execution
 
 ### Python Execution Tools (mcp_tools/python_exec.py)
-- **python_exec_structure(code, work_dir, data_keys)**: Execute code to generate/manipulate structures (PREPARE phase)
+- **python_exec_save_structure(code, work_dir, saved_structure_file)**: Execute code to read/generate/manipulate and save structures (PREPARE phase)
   - Automatic validation: minimum distance >= 0.85 Angstrom
-  - Required output: `structure` variable with `{'atoms': [...], 'cell_parameters': [9 floats]}`
-  - Available plugin: `plugin_supercell_make(structure, reps)`
-  - **data_keys**: Optional binding map to fetch database values by reference (see schema below)
+  - Required output: `structure` variable as pymatgen Structure object
+  - Automatically saves structure to saved_structure_file (CIF format)
+  - Pre-imported modules: pymatgen, numpy, scipy, matplotlib, pandas
+  - No plugins currently enabled - pymatgen provides comprehensive built-in functionality
 
 
-#### Data Keys Schema
-Pass keys instead of full data to avoid token bloat:
-- **SingleRef**: `["calc_id", "field"]`
-- **List wrapper**: `{"list": [SingleRef, ...]}`
-- **Dict wrapper**: `{"dict": {"key": SingleRef, ...}}`
+## Data Fetching Design (Historical Note)
 
-Examples:
-- Single value: `data_keys={"cell": ["scf", "cell_parameters"]}`
-- Multiple values: `data_keys={"eigs": ["bands", "eigenvalues"], "kpts": ["bands", "k_points"]}`
-- List: `data_keys={"cells": {"list": [["scf", "cell_parameters"], ["nscf", "cell_parameters"]]}}`
-- Tuple: `data_keys={"pair": {"tuple": [["init", "cell_parameters"], ["final", "cell_parameters"]]}}`
-- Dict: `data_keys={"by_stage": {"dict": {"init": ["scf", "cell_parameters"], "final": ["nscf", "cell_parameters"]}}}`
+The python_exec tools originally supported a `data_keys` parameter for lazy loading
+of data from the QE output store to avoid token bloat. This feature has been removed
+as the system evolved.
 
-Available fields: `eigenvalues`, `k_points`, `fermi_energy`, `forces`, `stress`, `cell_parameters`, `atomic_positions`, `atomic_symbols`, `total_energy`, `converged`, `pressure`
+**Original design**:
+- Pass keys instead of full data: `data_keys={"cell": ["scf", "cell_parameters"]}`
+- Values fetched from database and injected into execution namespace
+- SingleRef format: `["calc_id", "field"]`
+- Wrapper formats for collections: `{"list": [...]}`, `{"dict": {...}}`
+- Available fields: eigenvalues, k_points, fermi_energy, forces, stress, cell_parameters, atomic_positions, atomic_symbols, total_energy, converged, pressure
+
+**Current approach**:
+- Structure data read via `read_files()` tool to get CIF content
+- Parse directly in python_exec code using `Structure.from_file()`
+- Simpler, more explicit workflow without database coupling
 
 #### Python Execution Tool Docstring Pattern
 
-All python execution tools (`python_exec_structure`, `python_exec_plot`) follow a standardized docstring pattern with mandatory sections:
+All python execution tools (`python_exec_save_structure`, `python_exec_plot`) follow a standardized docstring pattern with mandatory sections:
 
 **1. First Line Description**
 - Brief one-line summary of what the function does
@@ -266,7 +268,7 @@ All python execution tools (`python_exec_structure`, `python_exec_plot`) follow 
 
 ### Phase-Specific Tool Access
 - **PLAN**: No tools (structured LLM output only)
-- **PREPARE**: read_structure, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_structure
+- **PREPARE**: read_files, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_save_structure
 
 
 ## Message Management Architecture

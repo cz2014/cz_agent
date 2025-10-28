@@ -185,9 +185,9 @@ class ClarifyResult(BaseModel):
 
 # Define constrained tool names (all possible tools across all phases)
 ToolName = Literal[
-    "make_input", "read_structure", "scan_pseudopotentials",
+    "make_input", "read_files", "scan_pseudopotentials",
     "search_materials_project", "make_jobscript", "fs_taskspace",
-    "python_exec_structure", "finish_phase"
+    "python_exec_save_structure", "finish_phase"
 ]
 
 

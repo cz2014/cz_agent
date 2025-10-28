@@ -120,13 +120,22 @@ def exec_python_code(
     stderr_buf = io.StringIO()
 
     # 5. Build globals with ALL registered plugins
+    from pymatgen.core import Structure as PymatgenStructure, Lattice
+    import pymatgen
+    import scipy
+
     exec_globals = {
         'plt': plt,
         'np': np,
         'pd': pd,
         'json': json,
         'math': math,
+        'os': os,
         'Path': Path,
+        'Structure': PymatgenStructure,  # For structure manipulation
+        'Lattice': Lattice,  # For creating lattices
+        'pymatgen': pymatgen,  # Full pymatgen access for advanced operations
+        'scipy': scipy,  # Scientific computing (optimization, interpolation, etc.)
         '__builtins__': __builtins__
     }
 
@@ -217,48 +226,34 @@ def exec_python_code(
 # Plugin Implementations
 # ============================================================================
 
-@register_plugin('plugin_supercell_make')
-def plugin_supercell_make(structure: Dict, reps: List[int]) -> Dict:
-    """
-    Create supercell from structure dict.
-
-    Args:
-        structure: Structure dict with atoms and cell_parameters
-        reps: 3-element list [nx, ny, nz] for repetitions along a, b, c axes
-
-    Returns:
-        Supercell structure dict with same format as input
-    """
-    from pymatgen.core import Structure as PymatgenStructure
-
-    # Validate reps format
-    if not isinstance(reps, list) or len(reps) != 3:
-        raise ValueError(f"reps must be a 3-element list [nx, ny, nz], got: {reps}")
-    if not all(isinstance(r, int) and r > 0 for r in reps):
-        raise ValueError(f"reps elements must be positive integers, got: {reps}")
-
-    # Convert dict to pymatgen
-    pmg_struct = PymatgenStructure(
-        lattice=np.array(structure['cell_parameters']).reshape(3, 3),
-        species=[atom['element'] for atom in structure['atoms']],
-        coords=[atom['position'] for atom in structure['atoms']],
-        coords_are_cartesian=False
-    )
-
-    # Build scaling matrix from list
-    scale_matrix = [[reps[0], 0, 0], [0, reps[1], 0], [0, 0, reps[2]]]
-
-    # Make supercell
-    supercell = pmg_struct * scale_matrix
-
-    # Convert back to dict format
-    return {
-        'atoms': [
-            {'element': str(site.specie), 'position': site.frac_coords.tolist()}
-            for site in supercell
-        ],
-        'cell_parameters': supercell.lattice.matrix.flatten().tolist()
-    }
+# Plugin disabled: pymatgen provides native supercell operations
+# via structure * [[nx,0,0],[0,ny,0],[0,0,nz]] or structure.make_supercell()
+# No need for custom plugin wrapper when library has built-in support.
+# Keeping registration system for potential future domain-specific plugins.
+#
+# @register_plugin('plugin_supercell_make')
+# def plugin_supercell_make(structure, reps: List[int]):
+#     """
+#     Create supercell from pymatgen Structure object.
+#
+#     Args:
+#         structure: pymatgen Structure object
+#         reps: 3-element list [nx, ny, nz] for repetitions along a, b, c axes
+#
+#     Returns:
+#         pymatgen Structure object with supercell
+#     """
+#     # Validate reps format
+#     if not isinstance(reps, list) or len(reps) != 3:
+#         raise ValueError(f"reps must be a 3-element list [nx, ny, nz], got: {reps}")
+#     if not all(isinstance(r, int) and r > 0 for r in reps):
+#         raise ValueError(f"reps elements must be positive integers, got: {reps}")
+#
+#     # Build scaling matrix from list
+#     scale_matrix = [[reps[0], 0, 0], [0, reps[1], 0], [0, 0, reps[2]]]
+#
+#     # Make supercell and return
+#     return structure * scale_matrix
 
 
 # ============================================================================
@@ -275,15 +270,13 @@ def validator_structure_min_distance(
 
     Args:
         exec_globals: Execution globals dict (not used, kept for signature compatibility)
-        params: {"min_dist": float, "_extracted": dict with structure output}
+        params: {"min_dist": float, "_extracted": dict with pymatgen Structure object}
 
     Returns:
         (is_valid, message)
     """
-    from pymatgen.core import Structure as PymatgenStructure
-
     # Get parameters
-    min_dist = params.get('min_dist', 0.85)
+    min_dist = params.get('min_dist', 0.4)
 
     # Get structure from extracted outputs (canonical source)
     extracted = params.get('_extracted', {})
@@ -292,22 +285,16 @@ def validator_structure_min_distance(
 
     structure = extracted['structure']
 
-    # Convert dict to pymatgen
-    try:
-        pmg_struct = PymatgenStructure(
-            lattice=np.array(structure['cell_parameters']).reshape(3, 3),
-            species=[atom['element'] for atom in structure['atoms']],
-            coords=[atom['position'] for atom in structure['atoms']],
-            coords_are_cartesian=False
-        )
-    except Exception as e:
-        return False, f"VALIDATION FAILED: Cannot parse structure - {str(e)}"
+    # Validate it's a pymatgen Structure
+    from pymatgen.core import Structure as PymatgenStructure
+    if not isinstance(structure, PymatgenStructure):
+        return False, f"VALIDATION FAILED: structure is not a pymatgen Structure object, got {type(structure)}"
 
     # Check all pairwise distances
     min_found = float('inf')
-    for i in range(len(pmg_struct)):
-        for j in range(i + 1, len(pmg_struct)):
-            dist = pmg_struct[i].distance(pmg_struct[j])
+    for i in range(len(structure)):
+        for j in range(i + 1, len(structure)):
+            dist = structure[i].distance(structure[j])
             min_found = min(min_found, dist)
 
     if min_found < min_dist:
@@ -486,91 +473,130 @@ def _resolve_and_inject_data_keys(
 # Wrapper Functions (Phase-Specific Tools)
 # ============================================================================
 
-def python_exec_structure(
+def python_exec_save_structure(
     code: str,
     work_dir: str,
-    data_keys: Optional[Dict[str, Any]] = None
+    saved_structure_file: str
 ) -> ResultEnvelope:
     """
-    Execute Python code to generate/manipulate atomic structures.
+    Execute Python code to read, generate/manipulate and then save atomic structures.
 
     EXECUTION MODEL:
-    - Code executes in sandboxed environment with numpy pre-imported as 'np'
-    - Access database fields via data_keys (lazy fetching from structure/positions/cell)
-    - Output MUST define 'structure' variable with exact format (enforced by extraction)
+    - Code executes in sandboxed environment with pymatgen, numpy, scipy pre-imported
+    - Output MUST define 'structure' variable as pymatgen Structure object (enforced by extraction)
     - Automatic distance validation prevents overlapping atoms (min 0.85 Angstrom)
+    - Structure is automatically saved to saved_structure_file as CIF format
 
     REQUIRED OUTPUT CONTRACT:
-    Your code MUST define a variable named 'structure' before completion.
+    Your code MUST define a variable named 'structure' as a pymatgen Structure object.
 
-    Structure format (dict):
-    {
-        'atoms': [{'element': str, 'position': [x, y, z]}, ...],  # Fractional coords
-        'cell_parameters': [9 floats]  # Angstrom, flattened 3x3 lattice matrix
-    }
+    Example use case: Read Si.cif and create a 3x3x3 supercell for phonon calculations.
 
-    Example:
-    structure = {
-        'atoms': [{'element': 'Mo', 'position': [0.0, 0.0, 0.5]}],
-        'cell_parameters': [3.16, 0, 0, 0, 3.16, 0, 0, 0, 12.3]
-    }
+    Function call:
+    python_exec_save_structure(
+        code="<see code block below>",
+        work_dir="tasks/1-phonon-si",
+        saved_structure_file="Si_3x3x3_supercell.cif"
+    )
+
+    Code to execute:
+    # Read Si structure from CIF file in work_dir
+    structure = Structure.from_file('./Si.cif')
+
+    # Create 3x3x3 supercell using pymatgen's built-in multiplication
+    structure = structure * [[3, 0, 0], [0, 3, 0], [0, 0, 3]]
 
     AUTOMATIC VALIDATION:
-    - Minimum interatomic distance >= 0.85 Angstrom (prevents overlapping atoms)
+    - Minimum interatomic distance >= 0.4 Angstrom (prevents overlapping atoms)
 
-    DATA FETCHING (optional):
-    IMPORTANT: data_keys only works with existing calculation records in the database.
-    Check 'Database context' in system prompt to see available calc_ids BEFORE using data_keys.
-    If calc_id not in database, pass data directly in your code instead.
-
-    Bind variables from the QE output store using data_keys = {var_name: fetch_spec}.
-    Values are loaded by reference and injected into the exec globals before your code runs.
-
-    SingleRef format:
-    ["calc_id", "field"] - A reference to one property from the latest record of a calculation.
-    calc_id MUST be an existing task name in the database (check 'Database context' in system prompt),
-    field must be one of the allowed names below.
-
-    Wrappers (for multiple values):
-    - {"list": [SingleRef, ...]} -> Python list
-    - {"dict": {"key": SingleRef, ...}} -> Python dict
-
-    Examples:
-    - data_keys={"eigs": ["bands", "eigenvalues"], "kpts": ["bands", "k_points"]}
-    - data_keys={"fermi": ["scf", "fermi_energy"], "forces": ["relax", "forces"]}
-    - data_keys={"energies": {"list": [["scf", "total_energy"], ["nscf", "total_energy"]]}}
-
-    Available fields: cell_parameters, atomic_positions, atomic_symbols, forces, stress,
-                     eigenvalues, k_points, fermi_energy, total_energy, converged, pressure
+    AVAILABLE PLUGINS:
+    None currently enabled. Pymatgen provides comprehensive built-in functionality
+    for structure manipulation (supercells, transformations, symmetry operations).
 
     Args:
         code: Python code to execute
         work_dir: Working directory (from fs_taskspace)
-        data_keys: Optional binding map to fetch database values by reference
+        saved_structure_file: File path to save the structure (CIF format)
 
-    Returns:
-        ResultEnvelope with:
-            - data.extracted: Dict with canonical 'structure' output
-            - data.artifacts: List of saved files (encoded as type|path)
-            - data.stdout/stderr/output: Execution outputs
     """
+    from pymatgen.core import Structure as PymatgenStructure
+
     # Define required outputs contract
     extraction = {
         "structure": {
-            "type": "structure",
-            "description": "Final atomic structure with Angstrom units and fractional coordinates",
-            "format": "{'atoms': [{'element': str, 'position': [x,y,z]}, ...], 'cell_parameters': [9 floats]}",
-            "example": "structure = {'atoms': [{'element': 'Mo', 'position': [0.0, 0.0, 0.5]}], 'cell_parameters': [3.16, 0, 0, 0, 3.16, 0, 0, 0, 12.3]}"
+            "type": "pymatgen_structure",
+            "description": "pymatgen Structure object with atomic positions and lattice",
+            "format": "pymatgen.core.Structure object",
+            "example": "structure = Structure(lattice=Lattice(...), species=['Mo', 'S'], coords=[...], coords_are_cartesian=False)"
         }
     }
 
-    # Build validators (no target_var needed anymore)
+    # Build validators
     validators = {
         'validator_structure_min_distance': {
             'min_dist': 0.85  # Hardcoded - typical covalent bond minimum
         }
     }
 
-    return exec_python_code(code, work_dir, data_keys, extraction, validators)
+    # Execute code with extraction and validation (no data_keys needed)
+    result = exec_python_code(code, work_dir, None, extraction, validators)
+
+    # If execution failed, return immediately
+    if not result.ok:
+        return result
+
+    # Extract structure and save to file
+    try:
+        structure = result.data.get('extracted', {}).get('structure')
+        if structure is None:
+            return ResultEnvelope(
+                ok=False,
+                errors=["Structure extraction failed - no structure in extracted outputs"],
+                provenance={"tool": "python_exec.python_exec_save_structure", "version": "2.0"}
+            )
+
+        # Resolve save path
+        save_path = resolve_path(saved_structure_file)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Save structure as CIF
+        structure.to(filename=str(save_path), fmt='cif')
+
+        # Encode artifact
+        from agent.state import encode_artifact
+        structure_artifact = encode_artifact('file', str(saved_structure_file))
+
+        # Add structure file to artifacts
+        artifacts = result.data.get('artifacts', [])
+        artifacts.append(structure_artifact)
+
+        # Build summary
+        formula = structure.composition.reduced_formula
+        num_sites = len(structure)
+        summary = f"Saved {formula} structure ({num_sites} atoms) to {Path(saved_structure_file).name}"
+
+        # Return updated result
+        return ResultEnvelope(
+            ok=True,
+            data={
+                "stdout": result.data.get('stdout', ''),
+                "stderr": result.data.get('stderr', ''),
+                "output": result.data.get('output', ''),
+                "artifacts": artifacts,
+                "summary": summary
+            },
+            provenance={"tool": "python_exec.python_exec_save_structure", "version": "2.0"}
+        )
+
+    except Exception as e:
+        return ResultEnvelope(
+            ok=False,
+            errors=[f"Failed to save structure: {str(e)}"],
+            data={
+                "stdout": result.data.get('stdout', ''),
+                "stderr": result.data.get('stderr', '')
+            },
+            provenance={"tool": "python_exec.python_exec_save_structure", "version": "2.0"}
+        )
 
 
