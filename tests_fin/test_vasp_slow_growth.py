@@ -18,9 +18,9 @@ from tests_fin._utils import mock_prompt_ask, configure_references
 # User query for SCF calculation (easy to modify)
 USER_QUERY = """
 I want to use slow-growth calculation to simulate the growth process of 2D FeTe with VASP. So you will need to do following tasks:
-1. obtain the structure of primitive 3D FeTe from Materials Project with id mp-21273, and the structure of a FeTe4Cl molecule (you determine the structure, it is a molecule with a Fe center connecting 4 Te and 1 Cl atoms)
-2. Construct the 2D FeTe supercell layer (4x4) with large interlayer vacuum along (001) direction, then cut this 2D layer along (010) direction, remove half plane of FeTe atoms to expose the edge of FeTe layer, in addition, remove two adjacent 2 unit cell on the edge to form a kink, which should be the reaction center. Eventually, there should be 4 + 2 unit cells in such supercell.  
-3. Put the FeTe4Cl molecule above this kink of FeTe layer. This is our slow-growth calculaton initial structure.
+1. obtain the structure of primitive 3D FeTe (Materials Project id: mp-21273). Also, generate a chemically reasonable 3D structure for a single FeTe4Cl molecule (e.g., a square pyramidal geometry with Fe at the center).
+2. Construct a 4×4 supercell of the 2D FeTe (001) slab with thickness = 1 layer, ensuring an interlayer vacuum of at least 15 Ang. Cleave this supercell along the (010) plane to expose a new edge (i.e., remove half atoms on one side). On this exposed edge, create a kink by removing a 2-unit-cell-wide segment to serve as the reaction center.
+3. Position the FeTe4Cl molecule over this kink site. This combined system will be the initial structure for the scan, starting at a non-bonded Fe-Fe separation distance (e.g., ~3.5 Ang).
 4. Generate all input files necessary for slow-growth calculation. 
 5. For slow-growth calculation, we constrain the distance between Fe atom of the molecule and the Fe atom around the kink site, and gradually descrease the length of this bond length. 
 

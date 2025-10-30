@@ -21,7 +21,7 @@ Use VASP to carry out a MD simulation simulating O2 molecule hitting SiC surface
 1. Initial structure: The initial structure consists of a hexogonal SiC slab (3x3 supercell and thickness = 1 unit cell, with 001 upper surface terminated by C atoms, interlayer vacuum >= 20 Ang), and the center of O2 molecule aligned with one of surface C atom 10 Ang above surface of SiC. The bond of O2 is parallel with x axis. 
 2. Initial velocity: All Si and C atoms are static, two O atoms have a initial velocity -1 km/s along z axis, aiming at C atom. 
 3. MD simulation: This is a constant energy MD simulation. Choose reasonable parameters from given user requirements. 
-4. Other notes: use PPs in ./pp/; primitive SiC unit cell is in Materials project with id: mp-11714; determine the O2 structure by yourself.
+4. Other notes: use PPs in ./pp/; download primitive SiC unit cell structure from Materials project with id: mp-11714; determine the O2 structure by yourself.
 
 This is a single task calculation, please generate the necessry input files for me.
 """
@@ -88,7 +88,7 @@ async def test_vasp_mos2_scf(temp_workspace):
 
     # Fixed mock for Phase 1: Evidence refinement → Approve plan → Quit at tool approval
     with patch('rich.prompt.Prompt.ask', side_effect=[
-        "Select reasonable values for the rest of calculation parameters. IGNORE PREVIOUS PROMPT! USE GENERATE_PLAN TO GENERATE A PLAN IMMEDIATELY!",  # Evidence refinement
+        "Select reasonable values for the rest of calculation parameters. YOU ALREADY HAVE ENOUGH INFORMATION TO PERFERM THE TASK! USE GENERATE_PLAN TO GENERATE A PLAN IMMEDIATELY!",  # Evidence refinement
         "",   # Approve PLAN→PREPARE transition
         "q",  # Quit at first tool approval prompt
         "q"   # Confirm quit from submenu
@@ -126,7 +126,7 @@ async def test_vasp_mos2_scf(temp_workspace):
     tool_proposal_count = {"count": 0}
 
     # Apply dynamic mock for PREPARE phase
-    with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask(tool_proposal_count, max_tools=6)):
+    with patch('rich.prompt.Prompt.ask', side_effect=mock_prompt_ask(tool_proposal_count, max_tools=12)):
         app2 = CLIApp(workspace, session_id, db_path=db_path)
 
         if not app2.agent_graph:

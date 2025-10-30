@@ -88,7 +88,8 @@ def configure_references(workspace_path: str, reference: str) -> None:
 
     # Validate reference parameter
     if reference not in reference_paths:
-        raise ValueError(f"Unknown reference type: {reference}. Supported: {list(reference_paths.keys())}")
+        print(f"WARNING: Unknown reference type: {reference}. Supported: {list(reference_paths.keys())}. Skipping configuration.")
+        return
 
     # Get paths
     ref_path = Path(reference_paths[reference])

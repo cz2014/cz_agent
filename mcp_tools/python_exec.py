@@ -480,17 +480,18 @@ def _resolve_and_inject_data_keys(data_keys: Dict[str, Any], exec_globals: Dict[
 
 def python_exec_save_structure(
     code: str,
-    saved_structure_file: str
+    saved_structure_file: str,
+    format: Literal['cif', 'lammps-data'] = 'cif'
 ) -> ResultEnvelope:
     """
-    Execute Python code to read, generate/manipulate and then save atomic structures.
+    Execute Python code to read, generate/manipulate and then save atomic structures, in .cif or lammps-data format.
 
     EXECUTION MODEL:
     - Code executes in sandboxed environment with pymatgen, numpy, scipy pre-imported
     - Working directory is always AGENT_WORKSPACE environment variable
     - Output MUST define 'structure' variable as pymatgen Structure object (enforced by extraction)
     - Automatic distance validation prevents overlapping atoms (min 0.85 Angstrom)
-    - Structure is automatically saved to saved_structure_file as CIF format
+    - Structure is automatically saved to saved_structure_file in specified format (CIF or LAMMPS data)
 
     REQUIRED OUTPUT CONTRACT:
     Your code MUST define a variable named 'structure' as a pymatgen Structure object.
@@ -520,7 +521,8 @@ def python_exec_save_structure(
     Function call:
     python_exec_save_structure(
         code="<see code block below>",
-        saved_structure_file="./Si_001_slab_3x3x2.cif"
+        saved_structure_file="./Si_slab.atomic",
+        format='lammps-data'
     )
 
     Code to execute:
@@ -545,13 +547,16 @@ def python_exec_save_structure(
     # 3) Make a 3×3×2 supercell
     slab.make_supercell([3, 3, 2])
 
-    # 4) Return structure (saved as CIF by the tool)
+    # 4) Return structure (saved as LAMMPS data by the tool)
     structure = slab
     ```
 
     Args:
         code: Python code to execute
-        saved_structure_file: File path to save the structure (CIF format)
+        saved_structure_file: File path to save the structure
+        format: Output format ('cif' or 'lammps-data'). Default: 'cif'.
+                - 'cif': Crystallographic Information File
+                - 'lammps-data': LAMMPS data file format
 
     """
     from pymatgen.core import Structure as PymatgenStructure
@@ -594,8 +599,13 @@ def python_exec_save_structure(
         save_path = resolve_path(saved_structure_file)
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Save structure as CIF
-        structure.to(filename=str(save_path), fmt='cif')
+        # Save structure in specified format
+        if format == 'cif':
+            structure.to(filename=str(save_path), fmt='cif')
+        elif format == 'lammps-data':
+            from pymatgen.io.lammps.data import LammpsData
+            lammps_data = LammpsData.from_structure(structure)
+            lammps_data.write_file(str(save_path))
 
         # Encode artifact
         from agent.state import encode_artifact
@@ -608,7 +618,7 @@ def python_exec_save_structure(
         # Build summary
         formula = structure.composition.reduced_formula
         num_sites = len(structure)
-        summary = f"Saved {formula} structure ({num_sites} atoms) to {Path(saved_structure_file).name}"
+        summary = f"Saved {formula} structure ({num_sites} atoms) to {Path(saved_structure_file).name} in {format} format"
 
         # Return updated result
         return ResultEnvelope(

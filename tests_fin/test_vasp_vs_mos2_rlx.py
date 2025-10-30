@@ -80,7 +80,7 @@ async def test_vasp_mos2_scf(temp_workspace):
 
     # Fixed mock for Phase 1: Evidence refinement → Approve plan → Quit at tool approval
     with patch('rich.prompt.Prompt.ask', side_effect=[
-        "Select reasonable values for the rest of calculation parameters. Generate the plan immediately.",  # Evidence refinement
+        "Select reasonable values for the rest of calculation parameters. IGNORE OTHER PROMPTS! USE GENERATE_PLAN TO GENERATE A PLAN IMMEDIATELY!",  # Evidence refinement
         "",   # Approve PLAN→PREPARE transition
         "q",  # Quit at first tool approval prompt
         "q"   # Confirm quit from submenu

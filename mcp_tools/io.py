@@ -369,6 +369,10 @@ def search_materials_project(
         with open(full_path, 'w') as f:
             f.write(cif_content)
 
+        # Truncate CIF content for return data to prevent token bloat
+        if len(cif_content) > 1000:
+            cif_content = cif_content[:1000] + "\n[...truncated]"
+
         # Return success with metadata (following pattern from other MCP tools)
         return ResultEnvelope(
             ok=True,

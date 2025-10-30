@@ -14,7 +14,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from .state import AgentState, encode_artifact, decode_artifact
 from .tools import get_tools_for_phase
-from .schemas import ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem
+from .schemas import ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem, ReflectionResult
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -455,10 +455,10 @@ class BaseNode:
             reference_docs: List of reference doc dicts with 'name' and 'description' keys
 
         Returns:
-            Formatted string with document names and descriptions, or empty string if no docs
+            Formatted string with document names and descriptions, or explicit message if no docs
         """
         if not reference_docs:
-            return ""
+            return "\n\n**Available Reference Documents:** None configured. You MUST NOT choose 'ask_references' action in your routing decision."
 
         lines = ["\n\nAvailable Reference Documents:"]
         for ref in reference_docs:
@@ -562,6 +562,7 @@ class BaseNode:
             logger.error(f"[PREPARE] {error_msg}")
             return {
                 "phase_step": "await_approval",
+                "phase_proposed_calls": None,
                 "ui_response": error_msg,
                 "local_messages": pending_local_msgs,
             }
@@ -577,6 +578,7 @@ class BaseNode:
             ui_response = self._format_phase_finalization(state)
             return {
                 "phase_step": "finalize",
+                "phase_proposed_calls": None,
                 "ui_response": ui_response,
                 "artifacts": artifacts or [],
                 "local_artifacts": artifacts or [],
@@ -640,9 +642,17 @@ class BaseNode:
             if tool.name in selected_tool_names:
                 selected_tools.append(tool)
 
-        # Bind selected tools to LLM
+        # Bind selected tools to LLM with forced tool choice
         if selected_tools:
-            llm_with_tools = self.llm.bind_tools(selected_tools)
+            # Force tool call to prevent empty responses (especially with Gemini)
+            # When only one tool: force that specific tool
+            # When multiple tools: force at least one tool call
+            if len(selected_tools) == 1:
+                tool_choice = selected_tools[0].name
+            else:
+                tool_choice = "any"
+
+            llm_with_tools = self.llm.bind_tools(selected_tools, tool_choice=tool_choice)
         else:
             llm_with_tools = self.llm
 
@@ -781,9 +791,10 @@ class BaseNode:
 
             # Handle coverage validation failure
             if not success:
-                # Preserve phase_proposed_calls so user can see original proposals
+                # Clear phase_proposed_calls to allow LLM re-selection on next iteration
                 return {
                     "phase_step": "await_approval",
+                    "phase_proposed_calls": None,
                     "ui_response": f"Tool execution failed:\n{result_or_error}\n\nPlease provide guidance.",
                     "artifacts": artifacts_to_add,
                     "local_artifacts": artifacts_to_add,
@@ -824,6 +835,31 @@ class BaseNode:
                     tool_results=successful_results
                 )
 
+            # Failures detected - call reflection LLM before retry
+            # Build reflection conversation with temporary prompt
+            reflection_prompt = self._get_config("system_prompts", "tool_reflection_prompt")
+            reflection_conversation = base_conversation + list(pending_local_msgs) + [
+                SystemMessage(content=reflection_prompt)
+            ]
+
+            # Invoke reflection LLM
+            reflection_result = self._invoke_structured_llm(
+                ReflectionResult,
+                reflection_conversation,
+                context_info="(reflection)"
+            )
+
+            # Add reflection to pending messages for next iteration
+            reflection_msg = AIMessage(
+                content=f"Reflection on failure: {reflection_result.failure_analysis}. "
+                        f"Correction directive: {reflection_result.correction_directive}"
+            )
+            pending_local_msgs.append(reflection_msg)
+
+            logger.info(
+                f"[{self.phase_name.upper()}] Reflection: {reflection_result.failure_analysis}"
+            )
+
             # Failures - remove successful tools by index and retry
             # Since tool_messages order matches tool_call_response.tool_calls order,
             # we can filter by index to preserve correct retry list
@@ -839,9 +875,10 @@ class BaseNode:
             current_batch_names = remaining_names
             # Continue loop to retry failed tools
 
-        # Exhausted retries
+        # Exhausted retries - clear phase_proposed_calls to allow LLM re-selection
         return {
             "phase_step": "await_approval",
+            "phase_proposed_calls": None,
             "ui_response": "Tool execution failed after maximum retries. Please provide guidance.",
             "artifacts": artifacts_to_add,
             "local_artifacts": artifacts_to_add,

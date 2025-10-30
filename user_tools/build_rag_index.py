@@ -42,27 +42,27 @@ CONFIG_PATH = "/Users/cz/Work/cz_agent/profiles/llm_config.yaml"
 #     }
 # ]
 
-WORKSPACE = "/Users/cz/Work/cz_agent/.ref/vaspwiki_sg/"
-REFERENCE_DOCS = [
-    {
-        'name': 'VASP wiki of INCAR',
-        'type': 'html_dir',
-        'path': '/Users/cz/Work/vaspwiki_offline/vasp_incar',
-        'description': 'VASP wiki documentation only for INACR parameters; use when you need specific parameter definitions, data types, or allowed values in INCAR'
-    },
-    {
-        'name': 'slow-growth calculation INCAR',
-        'type': 'url',
-        'path': 'https://www.vasp.at/wiki/index.php/Slow-growth_approach_calculations',
-        'description': 'This web page explain how to choose parameters in INCAR for slow-growth calculatoins.'
-    },
-    {
-        'name': 'ICONST setting',
-        'type': 'url',
-        'path': 'https://vasp.at/wiki/ICONST',
-        'description': 'This web page include how to set up constrain for slow-growth calculatoin for ICONST file'
-    },
-]
+# WORKSPACE = "/Users/cz/Work/cz_agent/.ref/vaspwiki_sg/"
+# REFERENCE_DOCS = [
+#     {
+#         'name': 'VASP wiki of INCAR',
+#         'type': 'html_dir',
+#         'path': '/Users/cz/Work/vaspwiki_offline/vasp_incar',
+#         'description': 'VASP wiki documentation only for INACR parameters; use when you need specific parameter definitions, data types, or allowed values in INCAR'
+#     },
+#     {
+#         'name': 'slow-growth calculation INCAR',
+#         'type': 'url',
+#         'path': 'https://www.vasp.at/wiki/index.php/Slow-growth_approach_calculations',
+#         'description': 'This web page explain how to choose parameters in INCAR for slow-growth calculatoins.'
+#     },
+#     {
+#         'name': 'ICONST setting',
+#         'type': 'url',
+#         'path': 'https://vasp.at/wiki/ICONST',
+#         'description': 'This web page include how to set up constrain for slow-growth calculatoin for ICONST file'
+#     },
+# ]
 
 # WORKSPACE = "/Users/cz/Work/cz_agent/.ref/QEPWinput/"
 # REFERENCE_DOCS = [
@@ -73,6 +73,16 @@ REFERENCE_DOCS = [
 #         'description': 'Technical details about QE pw.x input parameters; use when you need specific parameter definitions, data types, or allowed values.'
 #     }
 # ]
+
+WORKSPACE = "/Users/cz/Work/cz_agent/.ref/LAMMPS/"
+REFERENCE_DOCS = [
+    {
+        'name': 'LAMMPS Manual',
+        'type': 'pdf',
+        'path': '/Users/cz/Work/lammps_manual/Manual.pdf',
+        'description': 'Technical details about LAMMPS parameters; use when you need specific parameter definitions, data types, or allowed values related to LAMMPS software.'
+    }
+]
 
 def main():
     """Build RAG index from configured reference documents."""

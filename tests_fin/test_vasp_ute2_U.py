@@ -16,7 +16,7 @@ from cli.app import CLIApp
 from tests_fin._utils import mock_prompt_ask, configure_references
 
 # User query for SCF calculation (easy to modify)
-USER_QUERY = "I want to obtain the relaxed structure of UTe2 using DFT+U in VASP (Obtain the structure from Materials Project with id 'mp-666'), Pleae find out how to carry out DFT+U calculation if you do not know, and find the realistic U values from the reference paper."
+USER_QUERY = "I want to obtain the relaxed structure of UTe2 using DFT+U in VASP (Obtain the structure from Materials Project with id 'mp-666'), Pleae find out how to carry out DFT+U calculation if you do not know."
 
 
 @pytest.fixture
@@ -80,6 +80,7 @@ async def test_vasp_mos2_scf(temp_workspace):
 
     # Fixed mock for Phase 1: Evidence refinement → Approve plan → Quit at tool approval
     with patch('rich.prompt.Prompt.ask', side_effect=[
+        "find the realistic U values for our materials from the reference paper",
         "Select reasonable values for the rest of calculation parameters. Generate the plan immediately.",  # Evidence refinement
         "",   # Approve PLAN→PREPARE transition
         "q",  # Quit at first tool approval prompt

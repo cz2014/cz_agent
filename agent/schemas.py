@@ -72,18 +72,15 @@ class ComputationalPlan(BaseModel):
     )
     task_specifications: str = Field(
         description=(
-            "A detailed, structured list of ALL specific user requirements and "
+            "A detailed, structured list (< 5000 chars) of ALL specific user requirements and "
             "derived parameters needed for the 'prepare' phase. This field is the "
             "'single source of truth' for input generation. It MUST capture every "
-            "concrete detail from the user's request, such as: "
-            "- **Structural parameters:** modifications, dimensions, layer counts, separations, angles, etc. "
-            "- **Initial conditions:** specific velocities, atom positions, temperatures, constraints, etc. "
-            "- **Calculation settings:** specific file paths, simulation types, or explicit parameters mentioned."
+            "concrete detail from the user's request. "
         )
     )
     general_guidance: str = Field(
         description=(
-            "Compact, high-level advice or *inferred* best practices for the calculation. "
+            "Compact, high-level advice or *inferred* best practices for the calculation. (< 1000 chars)"
             "This guides the *setup* but does not list hard constraints. "
             "e.g. 'Use a time step of ~1 fs.' or 'Ensure k-point convergence.'"
         )
@@ -230,6 +227,20 @@ class ToolSelectionReAct(BaseModel):
     thought: str = Field(description="Deliberate reasoning: goal, current facts, next tool selection")
     act: ActItem = Field(description="Single tool to execute now (use 'finish_phase' when all tasks complete)")
     deferred: List[DeferredItem] = Field(default_factory=list, description="Tools to run later with reasons")
+
+
+class ReflectionResult(BaseModel):
+    """LLM reflection on tool execution failure.
+
+    Generated when a tool call fails during execution.
+    Analyzes the failure and proposes corrective action for retry.
+    """
+    failure_analysis: str = Field(
+        description="Concise explanation of why the previous action failed"
+    )
+    correction_directive: str = Field(
+        description="Brief guidance or a specific directive for the next action. This should be a high-level instruction."
+    )
 
 
 class EvidenceRecord(BaseModel):
