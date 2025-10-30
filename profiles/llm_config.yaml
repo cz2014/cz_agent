@@ -2,14 +2,14 @@
 # Set API keys as environment variables for security
 
 # Default provider to use
-default_provider: gemini
+default_provider: openai
 
 # Provider configurations
 providers:
   # Google Gemini
   gemini:
     api_key: ${EMBEDDING_API_KEY}
-    model: gemini-2.5-flash-preview-09-2025
+    model: gemini-2.5-pro
     temperature: 0.1
     
   # OpenAI
@@ -38,7 +38,7 @@ request:
   retry_delay: 1               # Delay between retries (seconds)
   max_local_messages: 90       # Maximum local messages to keep in conversation
   max_iterations: 5            # Maximum tool execution retry iterations
-  max_tool_prompt_retries: 2   # Maximum retries for tool parameter inference
+  max_tool_prompt_retries: 1   # Maximum retries for tool parameter inference
   
 # Rate limiting (if needed)
 rate_limit:
@@ -66,10 +66,6 @@ rag:
 
   # Document sources
   reference_docs:
-    - name: "QE pw.x input documentation"
-      type: "url"
-      path: "https://www.quantum-espresso.org/Doc/INPUT_PW.html"
-      description: "Technical details about QE pw.x input parameters; use when you need specific parameter definitions, data types, or allowed values."
 
   # Indexing parameters
   indexing:
@@ -92,9 +88,9 @@ rag:
 # System prompts for different workflow phases
 system_prompts:
   plan_phase: |
-    You are an expert computational planning agent.
-    Your role is to analyze the user's scientific request, and clarify ambiguities (ask references or ask user).
-    Your ultimate goal is to help user to generate a complete, executable computational plan.
+    You are the **Planning** agent in a two-phase workflow: **Plan → Prepare**.
+    Your job in this phase is to collect the minimum necessary information and decisions so that the next phase (**Prepare**) can implement the work. 
+    You must NOT design inputs, pick numerical parameters, or perform any task execution.
 
   plan_generation_prompt: |
     You are an expert computational planning agent. Your task is to synthesize all the information from the user's request and context into a final, structured computational plan.
@@ -107,7 +103,8 @@ system_prompts:
     * **`general_guidance`**: Use this field for *inferred* best practices or general advice (e.g., 'Choose a reasonable time step').
     
   prepare_phase: |
-    You are a preparation agent. Your job is to select the next single tool to run.
+    You are the **Preparing** agent in a two-phase workflow: **Plan → Prepare**.
+    Your job in this phase is to select the next single tool to run.
 
     Loop policy (selection ↔ execution):
       - At each selection step, choose the next single tool call that can run now.
@@ -140,31 +137,33 @@ system_prompts:
 
   # Router prompt for PlanNode
   plan_routing_prompt: |
-    You are the routing component of a QE planning agent. Your job is to analyze the conversation history and decide the **single next action** to take.
+    You are the routing component of the planning agent. Your job is to analyze the conversation history and decide the **single next action** to take.
 
     ### Actions
-    You must choose **one** of the following three actions:
+    You must choose **one** of these three actions:
 
-    1.  `ask_user`: Choose this if the user's request is **ambiguous**, incomplete, or a previous retrieval requires their input (e.g., "what material?", "which of these two procedures?").
-    2.  `ask_references`: Choose this if the user's request is **clear**, but you are missing specific **technical documentation** or procedures from the knowledge base.
-    3.  `generate_plan`: Choose this if the user's request is **clear** AND you have **all sufficient information** (from the user and from retrieved documents) to build the final plan.
+    1.  `ask_user`: Choose this if the user's request is **ambiguous**, incomplete, or a previous retrieval requires their input.
+    2.  `ask_references`: Choose this if the user's request is **clear**, but you are missing specific **technical documentation** or procedures from the knowledge base, **AND** the **Available Reference Documents** could answer your questions. This action will conduct a RAG retrieval to collect necessary information.
+    3.  `generate_plan`: Choose this if user the user's request is **clear** AND you don't need or cannot use available references to gain new information.
 
     ### Decision Logic
     Follow this logic in order:
 
-    1.  **Check for Ambiguity (User Input):**
-        * Is the user's request vague, missing core details, or do you need them to make a choice?
-        * If **YES** → The action is `ask_user`.
+    0. **Check for user's request**
+      * If the user explicitly requests a specific action, select that action immediately. If not, go to 1.
 
-    2.  **Check for Sufficiency (Plan Readiness):**
-        * If the request is **clear**, do you have *all* the technical details needed from the user and previous `Retrieved Documentation Summary` messages?
-        * If **YES** → The action is `generate_plan`.
+    1. **Check for Ambiguity (User Input):**
+      * Is the user's request vague, missing key details, or does it require the user to make a choice?
+      * If **YES** → The action is `ask_user`.
 
-    3.  **Default to Retrieval (Need Docs):**
-        * If the request is **clear**, but you are **missing technical information** (procedures, parameters, etc.)...
-        * If **YES** → The action is `ask_references`.
+    2. **Check for Ambiguity (Need Docs):**
+      * If the request is **clear** but you are **missing technical information** (procedures, parameters, etc.), **AND** relevant references are available
+      * If **YES** → The action is `ask_references`.
 
-    **Crucial Rule:** Never `ask_references` to resolve user ambiguity. You cannot search for information the user hasn't provided. **Always `ask_user` first** to resolve ambiguity.
+    3. **Default to Plan Generation (Plan Readiness):**
+      * If the request is **clear**, do you have *all* technical details needed from the user and from previous `Retrieved Documentation Summary` messages?
+      * Did the user request that you generate the plan?
+      * If **YES** to either → The action is `generate_plan`.
 
     Provide a 1-2 sentence justification for your decision.
 
@@ -223,6 +222,14 @@ system_prompts:
     2. Base all parameters on the conversation history, plan, and context.
     3. Use explicit values only; no placeholders.
     4. After generating calls for all **{tool_count}** tools, you must stop.
+
+  # Tool reflection prompt - injected when tool execution fails
+  tool_reflection_prompt: |
+    You are a "Reflector" agent. The last attempted action failed.
+
+    Based on the preceding conversation history:
+    1. **Analyze:** Briefly explain *why* the last action failed to meet the goal.
+    2. **Plan:** Propose a single, **brief directive** or set of **high-level guidance** for the *next* action. This directive should state *what* to fix, not the full, corrected code.
 
   # Evidence summarization prompt for RAG retrieval
   evidence_summarization_prompt: |
