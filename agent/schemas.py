@@ -2,21 +2,14 @@
 Pydantic schemas for structured LLM outputs.
 """
 from typing import List, Optional, Literal
-from pydantic import BaseModel, Field, constr
-
-
-class Resources(BaseModel):
-    """Minimal HPC resource requirements for a task."""
-    nodes: int = Field(default=1, description="Number of compute nodes")
-    ntasks_per_node: int = Field(default=48, description="MPI tasks per node")
-    time: str = Field(default="02:00:00", description="Wall time limit (HH:MM:SS or D-HH:MM:SS)")
+from pydantic import BaseModel, Field
 
 
 class Materials(BaseModel):
     """Material specification for calculations."""
     name: str = Field(description="Material name (e.g. 'silicon', 'MoS2')")
     structure_from: Literal["materials_project", "from_file", "fallback"] = Field(
-        description="Source of structure data: 'materials_project', 'from_file', 'fallback'"
+        description="Source of structure data: 'materials_project' (with material_id), 'from_file' (with structure_path), or 'fallback' (programmatic generation)"
     )
     structure_path: Optional[str] = Field(
         default=None,
@@ -39,13 +32,21 @@ class Task(BaseModel):
     task_type: str = Field(
         description="Type of calculation (e.g., 'relax', 'scf', 'bands', 'md-nve', 'phonon')"
     )
+    necessity: str = Field(
+        description="Describe this task and how it contributes to the final target"
+    )
+
+
+class DeferredTask(BaseModel):
+    """A deferred computational task with dependency tracking."""
+    id: str = Field(
+        description="Unique task identifier (e.g., '2-scf', '3-bands')"
+    )
     depends_on: List[str] = Field(
-        default=[],
         description="List of task IDs that must complete before this task can run"
     )
-    resources: Resources = Field(
-        default_factory=Resources,
-        description="Computational requirements for this task"
+    necessity: str = Field(
+        description="Describe this task and how it contributes to the final target"
     )
 
 
@@ -57,33 +58,38 @@ class ComputationalPlan(BaseModel):
     analysis: str = Field(
         description="Brief summary of the user's scientific goal and key constraints"
     )
+    final_target: str = Field(
+        description="One-sentence summary of the user's ultimate scientific objective for this project"
+    )
     materials: List[Materials] = Field(
         description="List of material and structure specifications for the workflow"
     )
     immediate_task: Task = Field(
         description="The single, next calculation task to be prepared and executed."
     )
-    deferred_tasks: List[Task] = Field(
+    deferred_tasks: List[DeferredTask] = Field(
         description="A list of all subsequent tasks that will be run in the future."
     )
-    model_parameters: List[str] = Field(
-        default=[],
+    task_specifications: str = Field(
         description=(
-            "List of required model potentials (e.g., 'Use SSSP PBE pseudopotentials', "
-            "'Use EAM force field for Al-Cu', 'VASP PBE_54 PAW potentials')"
+            "A detailed, structured list (< 5000 chars) of ALL specific user requirements and "
+            "derived parameters needed for the 'prepare' phase. This field is the "
+            "'single source of truth' for input generation. It MUST capture every "
+            "concrete detail from the user's request. "
         )
     )
-    directives: str = Field(
+    general_guidance: str = Field(
         description=(
-            "Compact free-text guidance for calculation setup (1-6 short lines). "
-            "e.g. 'Compare PBE vs LDA. Use 'gate = .TRUE.'. k_spacing <= 0.02 Ang-1.'"
+            "Compact, high-level advice or *inferred* best practices for the calculation. (< 1000 chars)"
+            "This guides the *setup* but does not list hard constraints. "
+            "e.g. 'Use a time step of ~1 fs.' or 'Ensure k-point convergence.'"
         )
     )
 
 
 class TransitionAdvice(BaseModel):
     """Deterministic routing signal for the graph"""
-    suggested_phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE", "STAY"] = Field(
+    suggested_phase: Literal["PLAN", "PREPARE", "STAY"] = Field(
         description="Phase to transition to now"
     )
     rationale: str = Field(
@@ -102,16 +108,6 @@ class PhaseSummary(BaseModel):
             "'rlx: inputs emitted; status=ok; refs=pp_map,structure'"
         )
     )
-    upcoming_work: List[str] = Field(
-        description=(
-            "Free-form next steps (≤140 chars) to support pause/resume and user-owned submissions. "
-            "May include deps, user actions, and success cues; order by execution; 0–7 lines. Example: "
-            "'USER: submit rlx; then wait for pwscf.xml; proceed to SCF emit'"
-        )
-    )
-    transition_advice: TransitionAdvice = Field(
-        description="Routing decision and rationale for the next phase"
-    )
     notes: str = Field(
         description=("Optional remarks or uncertainties (e.g., 'kpath not chosen; need user input'). "
                      "Leave empty if not needed.")
@@ -126,12 +122,12 @@ class RouterResult(BaseModel):
     - Ask clarifying questions (ambiguous input)
     - Retrieve domain knowledge via RAG (needs external info)
     """
-    decision: Literal["plan", "clarify", "query"] = Field(
+    decision: Literal["generate_plan", "ask_user", "ask_references"] = Field(
         description=(
             "Routing decision:\n"
-            "- 'plan': User intent is clear, sufficient details for plan generation\n"
-            "- 'clarify': User input is ambiguous or missing critical information\n"
-            "- 'query': Request requires looking up latest info, best practices, or examples"
+            "- 'generate_plan': User intent is clear, sufficient details for plan generation\n"
+            "- 'ask_user': User input is ambiguous or missing critical information\n"
+            "- 'ask_references': Request requires looking up latest info, best practices, or examples"
         )
     )
 
@@ -145,7 +141,7 @@ class RouterResult(BaseModel):
         default=None,
         description=(
             "The **single, most important query** to execute *now*. "
-            "This field is **required** if decision='query' and must be 'None' otherwise."
+            "This field is **required** if decision='ask_references' and must be 'None' otherwise."
         )
     )
 
@@ -162,7 +158,7 @@ class RouterResult(BaseModel):
 class ClarifyResult(BaseModel):
     """Clarifying questions to resolve ambiguous user input.
 
-    Generated when RouterResult.decision == 'clarify'.
+    Generated when RouterResult.decision == 'ask_user'.
     Questions should be specific, actionable, and focused on information
     needed to generate a complete workflow plan.
     """
@@ -186,10 +182,9 @@ class ClarifyResult(BaseModel):
 
 # Define constrained tool names (all possible tools across all phases)
 ToolName = Literal[
-    "make_input", "read_structure", "scan_pseudopotentials",
+    "python_exec_make_input", "read_files", "scan_pseudopotentials",
     "search_materials_project", "make_jobscript", "fs_taskspace",
-    "python_exec_structure", "collect_xml_outputs",
-    "query_qe_outputs", "python_exec_plot", "finish_phase"
+    "python_exec_save_structure", "finish_phase"
 ]
 
 
@@ -234,6 +229,20 @@ class ToolSelectionReAct(BaseModel):
     deferred: List[DeferredItem] = Field(default_factory=list, description="Tools to run later with reasons")
 
 
+class ReflectionResult(BaseModel):
+    """LLM reflection on tool execution failure.
+
+    Generated when a tool call fails during execution.
+    Analyzes the failure and proposes corrective action for retry.
+    """
+    failure_analysis: str = Field(
+        description="Concise explanation of why the previous action failed"
+    )
+    correction_directive: str = Field(
+        description="Brief guidance or a specific directive for the next action. This should be a high-level instruction."
+    )
+
+
 class EvidenceRecord(BaseModel):
     """Single retrieved document with metadata.
 
@@ -249,15 +258,15 @@ class EvidenceRecord(BaseModel):
     raw_text: str = Field(description="Full chunk text")
 
 
-class EvidenceSummaries(BaseModel):
-    """LLM-generated summaries for RAG evidence."""
-
-    per_chunk_summaries: List[str] = Field(
-        description="One-line summary for each chunk (<=120 chars), in order"
-    )
+class EvidenceSummary(BaseModel):
+    """LLM-generated summary for RAG evidence."""
 
     collective_summary: str = Field(
-        description="3-5 sentence synthesis across all chunks"
+        description="2-20 sentences synthesis across all chunks"
+    )
+
+    has_relevant_info: bool = Field(
+        description="True if retrieved chunks contain information relevant to the query, False if all chunks are irrelevant"
     )
 
 

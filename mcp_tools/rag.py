@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List, Dict, Any
 
 # LangChain imports
-from langchain_community.document_loaders import WebBaseLoader, PyPDFLoader
+from langchain_community.document_loaders import WebBaseLoader, PyPDFLoader, DirectoryLoader, BSHTMLLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -17,7 +17,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from .core import ResultEnvelope
 from .store import EvidenceStore
 from agent.llm_factory import resolve_env_var
-from agent.schemas import EvidenceSummaries
+from agent.schemas import EvidenceSummary
 
 # Module-level logger removed - now using workspace-aware instance logger in RAGRetriever.__init__
 
@@ -158,9 +158,9 @@ class RAGRetriever:
             doc_type = spec.get('type')
 
             if doc_type == 'url':
-                url = spec.get('url')
-                self.logger.info(f"[RAG] Loading URL: {url}")
-                loader = WebBaseLoader(url)
+                path = spec.get('path')
+                self.logger.info(f"[RAG] Loading URL: {path}")
+                loader = WebBaseLoader(path)
                 docs = loader.load()
                 raw_docs.extend(docs)
 
@@ -168,6 +168,18 @@ class RAGRetriever:
                 path = spec.get('path')
                 self.logger.info(f"[RAG] Loading PDF: {path}")
                 loader = PyPDFLoader(path)
+                docs = loader.load()
+                raw_docs.extend(docs)
+
+            elif doc_type == 'html_dir':
+                path = spec.get('path')
+                self.logger.info(f"[RAG] Loading HTML directory: {path}")
+                loader = DirectoryLoader(
+                    path,
+                    glob="**/*.html",
+                    loader_cls=BSHTMLLoader,
+                    loader_kwargs={'bs_kwargs': {'features': 'html.parser'}}
+                )
                 docs = loader.load()
                 raw_docs.extend(docs)
 
@@ -317,7 +329,7 @@ class RAGRetriever:
             provenance={"tool": "RAGRetriever.retrieve"}
         )
 
-    def evidence_gate(self, retrieval_result: Dict, llm) -> Dict[str, Any]:
+    def evidence_gate(self, retrieval_result: Dict, llm, background_messages=None) -> Dict[str, Any]:
         """Evaluate retrieval quality with binary success/failure decision.
 
         Implementation of Part C from PlanRAG_light.md with LLM-generated summaries.
@@ -325,6 +337,9 @@ class RAGRetriever:
         Args:
             retrieval_result: Output from retrieve() function
             llm: LLM instance from caller (for generating summaries)
+            background_messages: Optional conversation history providing context about
+                the project and user's question. List of LangChain BaseMessage objects
+                (SystemMessage, HumanMessage, AIMessage). Defaults to None (empty context).
 
         Returns:
             Dict matching EvidenceResult schema: outcome, evidence_keys,
@@ -390,26 +405,37 @@ class RAGRetriever:
         # Use clear markers matching the prompt terminology
         messages = [
             SystemMessage(content=summarization_prompt),
-            HumanMessage(content=f"[USER QUERY]:\n{query}"),
-            HumanMessage(content=f"[RETRIEVED CHUNKS]:\n{chunks_context}")
         ]
 
+        # Add background context if provided
+        if background_messages:
+            messages.extend(background_messages)
+
+        messages.extend([
+            HumanMessage(content=f"[USER QUERY]:\n{query}"),
+            HumanMessage(content=f"[RETRIEVED CHUNKS]:\n{chunks_context}")
+        ])
+
         # Call LLM with structured output
-        self.logger.info(f"[RAG] Generating summaries for {len(top_results)} chunks via LLM...")
-        structured_llm = llm.with_structured_output(EvidenceSummaries)
+        self.logger.info(f"[RAG] Generating summary for {len(top_results)} chunks via LLM...")
+        structured_llm = llm.with_structured_output(EvidenceSummary)
         summaries = structured_llm.invoke(messages)
 
         # Log collective summary for debugging
         self.logger.info(f"[RAG] Collective summary: {summaries.collective_summary}")
+        self.logger.info(f"[RAG] Relevance decision: has_relevant_info={summaries.has_relevant_info}")
 
-        # Validate summary count
-        if len(summaries.per_chunk_summaries) != len(top_results):
-            raise ValueError(
-                f"Summary count mismatch: expected {len(top_results)} summaries, "
-                f"got {len(summaries.per_chunk_summaries)}"
-            )
+        # Check if evidence is actually relevant
+        if not summaries.has_relevant_info:
+            self.logger.info("[RAG] Evidence marked as irrelevant by LLM. Skipping storage.")
+            return {
+                "outcome": "failure",
+                "evidence_keys": [],
+                "evidence_summary": "",
+                "response": f"Retrieved documentation for query '{query}' contained no information relevant to your question. Do not query with the same question again."
+            }
 
-        # Store evidence records with LLM-generated summaries
+        # Store evidence records (summary_text empty - only collective summary used)
         evidence_keys = []
         for i, doc in enumerate(top_results):
             key_id = str(uuid.uuid4())
@@ -422,7 +448,7 @@ class RAGRetriever:
                 'source': doc.metadata.get('source', 'unknown'),
                 'chunk_index': i,
                 'score': doc.metadata.get('score', 0.0),
-                'summary_text': summaries.per_chunk_summaries[i],
+                'summary_text': '',
                 'raw_text': doc.page_content
             }
 

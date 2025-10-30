@@ -51,9 +51,9 @@ async def test_plan_direct_route_clear_input(temp_workspace):
 
     # Clear, complete input with all necessary parameters
     user_input = (
-        "I want to carry out a scf calculation for MoS2 monolayer. "
+        "I want to carry out a scf calculation for MoS2 monolayer with QE. "
         "Use PBE pseudopotentials in ./, structure file is 'MoS2.cif'. "
-        "Use ecutwfc=50 Ry, k-spacing=0.03 1/Angstrom."
+        "Select reasonable values for other parameters."
     )
 
     print(f"\nUser input: {user_input}")
@@ -129,7 +129,7 @@ async def test_plan_clarify_route_ambiguous_input(temp_workspace):
     # Phase 2: Answer questions → plan generation
     print("\nPhase 2: Answering clarification questions...")
 
-    answers = "I want to carry out a scf calculation for MoS2 monolayer, use PPs in ./, and structure file is 'MoS2.cif'"
+    answers = "I want to carry out a scf calculation for MoS2 monolayer with QE, use PPs in ./, and structure file is 'MoS2.cif'"
 
     with patch('rich.prompt.Prompt.ask', side_effect=["q", "q"]):
         app = CLIApp(workspace, session_id, db_path=db_path)  # Same session
@@ -154,13 +154,18 @@ async def test_plan_clarify_route_ambiguous_input(temp_workspace):
         assert material.get("structure_from") == "from_file", "Should use from_file"
 
         # Check immediate_task or deferred_tasks include scf task
-        # New schema: ComputationalPlan with immediate_task and deferred_tasks
+        # New schema: ComputationalPlan with immediate_task (Task) and deferred_tasks (DeferredTask)
         immediate = plan.get("immediate_task", {})
         deferred = plan.get("deferred_tasks", [])
-        all_tasks = [immediate] + deferred if immediate else deferred
 
-        assert any("scf" in task.get("id", "").lower() or task.get("task_type") == "scf" for task in all_tasks), \
-            "Should include SCF task"
+        # Check immediate_task (has task_type)
+        has_scf_immediate = "scf" in immediate.get("id", "").lower() or immediate.get("task_type") == "scf"
+
+        # Check deferred_tasks (only have id, depends_on, necessity - NO task_type)
+        has_scf_deferred = any("scf" in task.get("id", "").lower() for task in deferred)
+
+        assert has_scf_immediate or has_scf_deferred, \
+            "Should include SCF task in immediate_task or deferred_tasks"
 
     print("Clarification answers processed")
     print("Plan generated with correct details")

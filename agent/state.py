@@ -87,7 +87,7 @@ class AgentState(TypedDict):
     - errors: Custom add_unique prevents duplicate error messages
     """
     # Current phase in the workflow
-    phase: Literal["PLAN", "PREPARE", "POSTRUN", "ARCHIVE"]
+    phase: Literal["PLAN", "PREPARE"]
     
     # Message history for LLM context (with built-in reducer)
     global_messages: Annotated[Sequence[BaseMessage], add_messages]

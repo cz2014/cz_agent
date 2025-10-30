@@ -119,7 +119,7 @@ class CLIApp:
 
     def _display_interrupt_ui(self, payload: dict) -> None:
         """Pure display function - renders interrupt UI."""
-        interrupt_type = payload.get("type", "phase_transition")
+        interrupt_type = payload.get("type")
 
         if interrupt_type == "tool_approval":
             # Tool approval display
@@ -129,7 +129,7 @@ class CLIApp:
             self.console.print("\n[green]Enter[/green] - Approve and execute")
             self.console.print("[yellow]Text[/yellow] - Provide feedback to refine")
             self.console.print("[cyan]q[/cyan] - More options\n")
-        else:
+        elif interrupt_type == "finalize":
             # Phase transition display
             current_phase = payload.get("current_phase", "")
             next_phase = payload.get("next_phase", "")
@@ -150,6 +150,12 @@ class CLIApp:
                 f"• Type [yellow]'q'[/yellow] for more options"
             )
             self.console.print(Panel(options_text, title=f"Phase Complete: {current_phase}", border_style="cyan"))
+        else:
+            # Fail-fast: Raise error for unexpected interrupt types
+            raise ValueError(
+                f"Invalid interrupt type: {interrupt_type!r}. "
+                f"Expected one of: 'tool_approval', 'finalize'"
+            )
 
     async def _handle_interrupt_inline(self, interrupt_payload: dict) -> None:
         """Handle interrupt display and user input - minimal version for recursion."""
@@ -157,12 +163,18 @@ class CLIApp:
         self._display_interrupt_ui(interrupt_payload)
 
         # Get prompt label
-        interrupt_type = interrupt_payload.get("type", "phase_transition")
+        interrupt_type = interrupt_payload.get("type")
         if interrupt_type == "tool_approval":
             prompt_label = "Your choice"
-        else:
+        elif interrupt_type == "finalize":
             current_phase = interrupt_payload.get("current_phase", "")
             prompt_label = f"[bold blue]{current_phase}[/bold blue]"
+        else:
+            # Fail-fast: Raise error for unexpected interrupt types
+            raise ValueError(
+                f"Invalid interrupt type: {interrupt_type!r}. "
+                f"Expected one of: 'tool_approval', 'finalize'"
+            )
 
         try:
             user_choice = Prompt.ask(prompt_label)

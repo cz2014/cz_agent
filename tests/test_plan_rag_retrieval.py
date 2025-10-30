@@ -420,26 +420,14 @@ def test_5_llm_summarization(temp_workspace, rag_config):
             run_id = evidence_result.get('run_id')
             assert run_id is not None, "run_id missing from evidence_result"
 
-            # Verify per-chunk summaries
-            per_chunk_evidence = retriever.evidence_store.get_evidence_by_run(run_id)
-            assert len(per_chunk_evidence) > 0, "No evidence records found for run_id"
-
-            # Check each record has non-empty summary_text
-            for record in per_chunk_evidence:
-                assert record.get('summary_text'), \
-                    f"Empty summary_text for chunk {record.get('chunk_index')}"
-                # Allow up to 250 chars (prompt says <=120, but LLM may go slightly over for technical content)
-                assert len(record['summary_text']) <= 250, \
-                    f"Summary too long ({len(record['summary_text'])} chars): {record['summary_text']}"
-
-            # Verify all summaries are unique
-            summary_texts = [r['summary_text'] for r in per_chunk_evidence]
-            assert len(set(summary_texts)) == len(summary_texts), \
-                "Duplicate summaries found"
+            # Verify evidence records stored
+            evidence_records = retriever.evidence_store.get_evidence_by_run(run_id)
+            assert len(evidence_records) > 0, "No evidence records found for run_id"
 
             # Verify collective summary
-            collective_summary = retriever.evidence_store.get_collective_summary(run_id)
-            assert collective_summary is not None, "Collective summary not found"
+            collective_summary_dict = retriever.evidence_store.get_collective_summary(run_id)
+            assert collective_summary_dict is not None, "Collective summary not found"
+            collective_summary = collective_summary_dict['summary']
             assert len(collective_summary) > 0, "Collective summary is empty"
             # Allow up to 600 chars (prompt says 2-3 sentences, but LLM may be verbose)
             assert 50 <= len(collective_summary) <= 600, \
@@ -449,20 +437,18 @@ def test_5_llm_summarization(temp_workspace, rag_config):
             extra_data = {
                 "query": query,
                 "run_id": run_id,
-                "chunk_count": len(per_chunk_evidence),
-                "per_chunk_summaries": [
+                "chunk_count": len(evidence_records),
+                "chunks": [
                     {
                         "index": record['chunk_index'],
-                        "summary": record['summary_text'],
                         "source": record['source'],
                         "score": record['score'],
                         "raw_text_preview": record['raw_text'][:100] + "..."
                     }
-                    for record in per_chunk_evidence
+                    for record in evidence_records
                 ],
                 "collective_summary": collective_summary,
-                "collective_summary_length": len(collective_summary),
-                "summaries_unique": len(set(summary_texts))
+                "collective_summary_length": len(collective_summary)
             }
 
             # Write report

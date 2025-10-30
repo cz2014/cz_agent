@@ -14,7 +14,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from .state import AgentState, encode_artifact, decode_artifact
 from .tools import get_tools_for_phase
-from .schemas import ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem
+from .schemas import ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem, ReflectionResult
 
 # Module logger
 logger = logging.getLogger("cz_agent.nodes")
@@ -27,7 +27,7 @@ class BaseNode:
         """Initialize compute node with LLM and tools.
 
         Args:
-            phase_name: Name of this phase (plan, prepare, postrun, archive)
+            phase_name: Name of this phase (plan, prepare)
             llm: Pre-built LLM instance (shared across compute nodes)
             config: Pre-loaded configuration dict
             workspace_name: Workspace identifier for logger namespacing
@@ -256,12 +256,7 @@ class BaseNode:
         
         # Return simple list - let reducer handle deduplication
         return artifacts
-    
-    def _get_artifact_patterns(self):
-        """Get phase-specific patterns - to be overridden by subclasses."""
-        # Default/fallback patterns
-        return {}
-    
+
     def _build_conversation_with_context(self, state, pending_local_msgs=None, temp_context=None):
         """Build conversation with all context in proper order.
 
@@ -294,48 +289,15 @@ class BaseNode:
             ))
 
         # Add phase-specific context
-        if self.phase_name == "plan":
-            # HPC constraints
-            hpc_partitions = self._get_config("hpc_partitions")
-            if hpc_partitions:
-                conversation.append(SystemMessage(
-                    content=f"Available HPC partitions:\n{json.dumps(hpc_partitions)}"
-                ))
-        elif self.phase_name == "prepare":
+        if self.phase_name == "prepare":
+            # Add current artifacts for PREPARE phase
+            artifacts_info = self._format_artifacts_for_context(state)
+            conversation.append(SystemMessage(content=artifacts_info))
+
             # For PREPARE: provide full plugin documentation
             plugins_yaml = self._get_config("plugins_yaml")
             conversation.append(SystemMessage(
                 content=f"Python execution plugins and validators reference:\n\n{plugins_yaml}"
-            ))
-            # Add database availability context
-            from mcp_tools.store import QEOutputStore
-            store = QEOutputStore()
-            db_context = store.list_available_calculations()
-            conversation.append(SystemMessage(
-                content=f"Database context:\n{db_context}"
-            ))
-        elif self.phase_name == "postrun":
-            # For POSTRUN: provide full plugin documentation AND workspace context
-            plugins_yaml = self._get_config("plugins_yaml")
-            conversation.append(SystemMessage(
-                content=f"Python execution plugins and validators reference:\n\n{plugins_yaml}"
-            ))
-            conversation.append(SystemMessage(
-                content=f"Workspace location: {state.get('workspace', 'unknown')}"
-            ))
-            # Add database availability context
-            from mcp_tools.store import QEOutputStore
-            store = QEOutputStore()
-            db_context = store.list_available_calculations()
-            conversation.append(SystemMessage(
-                content=f"Database context:\n{db_context}"
-            ))
-        elif self.phase_name == "archive":
-            # For ARCHIVE: provide session summary
-            num_artifacts = len(state.get("artifacts", []))
-            num_errors = len(state.get("errors", []))
-            conversation.append(SystemMessage(
-                content=f"Session summary: {num_artifacts} artifacts generated, {num_errors} errors encountered."
             ))
 
         # 2. Global messages (all)
@@ -411,12 +373,8 @@ class BaseNode:
             lines.append(f"{i}. **{name}**: {args_str}")
 
         return "\n".join(lines)
-    
-    def _has_calls(self, response):
-        """Check if response has tool calls."""
-        return hasattr(response, 'tool_calls') and bool(response.tool_calls)
 
-    def _format_phase_finalization(self, state: AgentState) -> str:
+    def _format_phase_finalization(self, state: AgentState, phase_name: Optional[str] = None) -> str:
         """Format phase completion message with artifact listing.
 
         Returns a general completion message showing:
@@ -426,17 +384,19 @@ class BaseNode:
 
         Args:
             state: Current agent state with local_artifacts list
+            phase_name: Optional phase name override (defaults to self.phase_name)
 
         Returns:
             Formatted completion message for UI display
         """
+        phase = phase_name or self.phase_name
         all_artifacts = state.get("local_artifacts", [])
 
         if not all_artifacts:
-            return f"{self.phase_name.upper()} phase complete. No artifacts generated."
+            return f"{phase.upper()} phase complete. No artifacts generated."
 
         # Build artifact listing
-        lines = [f"{self.phase_name.upper()} phase complete. Generated {len(all_artifacts)} artifact(s):"]
+        lines = [f"{phase.upper()} phase complete. Generated {len(all_artifacts)} artifact(s):"]
 
         for artifact in all_artifacts:
             type_, path = decode_artifact(artifact)
@@ -487,6 +447,61 @@ class BaseNode:
         # Wrap in XML structure
         data = {"bound_evidence": {"evidence": evidence_list}}
         return xmltodict.unparse(data, pretty=True)
+
+    def _format_reference_docs_info(self, reference_docs: List[Dict]) -> str:
+        """Format reference document information for routing context.
+
+        Args:
+            reference_docs: List of reference doc dicts with 'name' and 'description' keys
+
+        Returns:
+            Formatted string with document names and descriptions, or explicit message if no docs
+        """
+        if not reference_docs:
+            return "\n\n**Available Reference Documents:** None configured. You MUST NOT choose 'ask_references' action in your routing decision."
+
+        lines = ["\n\nAvailable Reference Documents:"]
+        for ref in reference_docs:
+            name = ref.get("name", "Unknown")
+            description = ref.get("description", "")
+            lines.append(f"- {name}: {description}")
+
+        return "\n".join(lines)
+
+    def _format_artifacts_for_context(self, state: AgentState) -> str:
+        """Format local artifacts for LLM conversation context.
+
+        Always returns a non-empty string indicating artifact status.
+
+        Args:
+            state: Current agent state with local_artifacts list
+
+        Returns:
+            Formatted string listing all available artifacts by type,
+            or explicit message if no artifacts exist
+        """
+        local_artifacts = state.get("local_artifacts", [])
+
+        if not local_artifacts:
+            return "Current Artifacts: No artifacts created in current phase."
+
+        # Group artifacts by type
+        artifacts_by_type = {}
+        for artifact in local_artifacts:
+            type_, path = decode_artifact(artifact)
+            if type_ not in artifacts_by_type:
+                artifacts_by_type[type_] = []
+            artifacts_by_type[type_].append(path)
+
+        # Build formatted output
+        lines = ["Current Artifacts Available:"]
+        for type_ in sorted(artifacts_by_type.keys()):
+            paths = artifacts_by_type[type_]
+            lines.append(f"\n{type_.upper()}:")
+            for path in paths:
+                lines.append(f"  - {path}")
+
+        return "\n".join(lines)
 
     def _propose_tool_evidence(self, state: AgentState, pending_local_msgs: List, artifacts=None, tool_results=None) -> dict:
         """Lightweight tool proposal without parameter inference (Step 1: no evidence keys yet).
@@ -541,6 +556,17 @@ class BaseNode:
         # Use structured output to get tool selections (ReAct style)
         result = self._invoke_structured_llm(ToolSelectionReAct, conversation, context_info="(tool_selection)")
 
+        # Validate structured output - handle empty LLM responses
+        if result is None:
+            error_msg = "LLM failed to generate valid tool selection (returned empty response). This may be due to provider limitations."
+            logger.error(f"[PREPARE] {error_msg}")
+            return {
+                "phase_step": "await_approval",
+                "phase_proposed_calls": None,
+                "ui_response": error_msg,
+                "local_messages": pending_local_msgs,
+            }
+
         # Check if selected tool is finish_phase (signals phase completion)
         if result.act.tool_name == "finish_phase":
             # No real tools needed - finalize phase
@@ -552,6 +578,7 @@ class BaseNode:
             ui_response = self._format_phase_finalization(state)
             return {
                 "phase_step": "finalize",
+                "phase_proposed_calls": None,
                 "ui_response": ui_response,
                 "artifacts": artifacts or [],
                 "local_artifacts": artifacts or [],
@@ -615,9 +642,17 @@ class BaseNode:
             if tool.name in selected_tool_names:
                 selected_tools.append(tool)
 
-        # Bind selected tools to LLM
+        # Bind selected tools to LLM with forced tool choice
         if selected_tools:
-            llm_with_tools = self.llm.bind_tools(selected_tools)
+            # Force tool call to prevent empty responses (especially with Gemini)
+            # When only one tool: force that specific tool
+            # When multiple tools: force at least one tool call
+            if len(selected_tools) == 1:
+                tool_choice = selected_tools[0].name
+            else:
+                tool_choice = "any"
+
+            llm_with_tools = self.llm.bind_tools(selected_tools, tool_choice=tool_choice)
         else:
             llm_with_tools = self.llm
 
@@ -689,7 +724,7 @@ class BaseNode:
                 # Simple feedback: show expected vs actual
                 called_names = [tc.get("name") for tc in (result.tool_calls or [])]
                 feedback = f"Tool call mismatch. Expected: {required_tool_names}. Called: {called_names}. Call each required tool the exact number of times specified."
-                conversation.append(AIMessage(content=feedback))
+                conversation.append(HumanMessage(content=feedback))
         finally:
             # Restore original
             self._llm_with_tools = original_llm
@@ -715,11 +750,7 @@ class BaseNode:
 
         # Extract proposals from state
         proposals = state.get("phase_proposed_calls", [])
-        if not proposals:
-            return {
-                "phase_step": "finalize",
-                "local_messages": pending_local_msgs
-            }
+        assert proposals
 
         # Build base conversation ONCE (without pending_local_msgs - we'll add it in loop)
         base_conversation = self._build_conversation_with_context(
@@ -760,9 +791,10 @@ class BaseNode:
 
             # Handle coverage validation failure
             if not success:
-                # Preserve phase_proposed_calls so user can see original proposals
+                # Clear phase_proposed_calls to allow LLM re-selection on next iteration
                 return {
                     "phase_step": "await_approval",
+                    "phase_proposed_calls": None,
                     "ui_response": f"Tool execution failed:\n{result_or_error}\n\nPlease provide guidance.",
                     "artifacts": artifacts_to_add,
                     "local_artifacts": artifacts_to_add,
@@ -803,6 +835,31 @@ class BaseNode:
                     tool_results=successful_results
                 )
 
+            # Failures detected - call reflection LLM before retry
+            # Build reflection conversation with temporary prompt
+            reflection_prompt = self._get_config("system_prompts", "tool_reflection_prompt")
+            reflection_conversation = base_conversation + list(pending_local_msgs) + [
+                SystemMessage(content=reflection_prompt)
+            ]
+
+            # Invoke reflection LLM
+            reflection_result = self._invoke_structured_llm(
+                ReflectionResult,
+                reflection_conversation,
+                context_info="(reflection)"
+            )
+
+            # Add reflection to pending messages for next iteration
+            reflection_msg = AIMessage(
+                content=f"Reflection on failure: {reflection_result.failure_analysis}. "
+                        f"Correction directive: {reflection_result.correction_directive}"
+            )
+            pending_local_msgs.append(reflection_msg)
+
+            logger.info(
+                f"[{self.phase_name.upper()}] Reflection: {reflection_result.failure_analysis}"
+            )
+
             # Failures - remove successful tools by index and retry
             # Since tool_messages order matches tool_call_response.tool_calls order,
             # we can filter by index to preserve correct retry list
@@ -818,9 +875,10 @@ class BaseNode:
             current_batch_names = remaining_names
             # Continue loop to retry failed tools
 
-        # Exhausted retries
+        # Exhausted retries - clear phase_proposed_calls to allow LLM re-selection
         return {
             "phase_step": "await_approval",
+            "phase_proposed_calls": None,
             "ui_response": "Tool execution failed after maximum retries. Please provide guidance.",
             "artifacts": artifacts_to_add,
             "local_artifacts": artifacts_to_add,
@@ -833,16 +891,7 @@ class GateNode(BaseNode):
 
     PHASE_TRANSITIONS = {
         "PLAN": "PREPARE",
-        "PREPARE": "POSTRUN",
-        "POSTRUN": "ARCHIVE",
-        "ARCHIVE": "END"
-    }
-
-    BACK_TRANSITIONS = {
-        "PREPARE": "PLAN",
-        "POSTRUN": "PREPARE",
-        "ARCHIVE": "POSTRUN"
-        # Note: PLAN has no back transition
+        "PREPARE": "PLAN"
     }
 
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None, workspace_name: str = "default"):
@@ -854,8 +903,8 @@ class GateNode(BaseNode):
         """Format explicit user action message for conversation history.
 
         Args:
-            action: User action (proceed, refine, back, quit)
-            interrupt_type: Type of interrupt (clarification, tool_approval, phase_transition)
+            action: User action (proceed, refine, quit)
+            interrupt_type: Type of interrupt (tool_approval, finalize)
             feedback: Optional user feedback text
 
         Returns:
@@ -863,19 +912,12 @@ class GateNode(BaseNode):
         """
         # Map (action, interrupt_type) to message templates
         messages = {
-            ("proceed", "clarification"): "User skipped clarification and proceeded with assumptions.",
-            ("refine", "clarification"): "User provided clarification",
-            ("proceed", "tool_approval"): "User approved the proposed tools.",
-            ("refine", "tool_approval"): "User rejected the tool proposal",
-            ("proceed", "evidence_review"): "User accepted retrieved evidence and will proceed with context.",
-            ("refine", "evidence_review"): "User requested evidence retrieval refinement",
-            ("quit", "evidence_review"): "User quit from evidence review.",
-            ("proceed", "phase_transition"): "User approved phase transition.",
-            ("refine", "phase_transition"): "User requested refinement",
-            ("back", "phase_transition"): "User requested to go back to previous phase.",
-            ("quit", "clarification"): "User quit from clarification.",
-            ("quit", "tool_approval"): "User quit from tool approval.",
-            ("quit", "phase_transition"): "User quit from phase transition.",
+            ("proceed", "tool_approval"): "User proceeded (skipped additional interaction).",
+            ("refine", "tool_approval"): "User provided feedback",
+            ("quit", "tool_approval"): "User quit.",
+            ("proceed", "finalize"): "User approved phase transition.",
+            ("refine", "finalize"): "User requested refinement",
+            ("quit", "finalize"): "User quit from phase transition.",
         }
         return messages.get((action, interrupt_type), f"User action: {action} ({interrupt_type})")
 
@@ -892,19 +934,14 @@ class GateNode(BaseNode):
         current_phase = state.get("phase", "PLAN")
         phase_step = state.get("phase_step")
 
-        # Check for approval interrupt - distinguish clarification vs tool approval vs evidence review
-        if phase_step == "await_approval":
-            # Distinguish by presence of phase_proposed_calls
-            has_tools = bool(state.get("phase_proposed_calls"))
-            interrupt_type = "tool_approval" if has_tools else "clarification"
-            next_phase = current_phase  # Stay in current phase
-        elif phase_step == "await_evidence_review":
-            # Evidence review interrupt (RAG)
-            interrupt_type = "evidence_review"
+        # Check for interrupt - 2 types: tool_approval (mid-phase) vs finalize (phase transition)
+        if phase_step in ["await_approval", "await_evidence_review"]:
+            # Mid-phase interrupts (clarification, tool approval, evidence review)
+            interrupt_type = "tool_approval"
             next_phase = current_phase  # Stay in current phase
         elif phase_step == "finalize":
-            # Normal phase transition
-            interrupt_type = "phase_transition"
+            # Phase transition interrupt
+            interrupt_type = "finalize"
             next_phase = self.PHASE_TRANSITIONS.get(current_phase, "END")
         else:
             # Everything else (None, etc.) - loop back to compute
@@ -919,7 +956,7 @@ class GateNode(BaseNode):
             "current_phase": current_phase,
             "next_phase": next_phase or "END",  # Ensure next_phase is never None
             "ui_response": ui_response,
-            "options": self._get_options(state, interrupt_type, current_phase, next_phase or "END")
+            "options": self._get_options(interrupt_type, current_phase, next_phase or "END")
         })
         
         # Check if it's the interrupt Command or user response
@@ -929,38 +966,21 @@ class GateNode(BaseNode):
         # Use unified _route for all routing
         return self._route(user_response, state, interrupt_type, current_phase, next_phase or "END")
     
-    def _get_options(self, state: AgentState, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
+    def _get_options(self, interrupt_type: str, current_phase: str, next_phase: str) -> dict:
         """Get interrupt-specific options."""
-        if interrupt_type == "clarification":
+        if interrupt_type == "tool_approval":
+            # Mid-phase interrupts (clarification, tool approval, evidence review)
             return {
-                "enter": "Skip clarification (use assumptions)",
-                "text": "Provide answers to questions",
+                "enter": "Proceed",
+                "text": "Provide feedback",
                 "q": "Quit"
             }
-        elif interrupt_type == "tool_approval":
-            return {
-                "enter": "Approve and execute",
-                "text": "Provide feedback to refine",
-                "q": "More options"  # Consistent with other phases
-            }
-        elif interrupt_type == "evidence_review":
-            # Always allow all 3 options - let user decide
-            return {
-                "enter": "Proceed with current context",
-                "text": "Refine retrieval query",
-                "q": "Quit"
-            }
-        elif current_phase == "ARCHIVE":
-            return {
-                "enter": "Complete archiving and exit",
-                "q": "Cancel"  # Use 'q' instead of 'esc'
-            }
-        else:
-            # Standard phase transition options
+        else:  # finalize
+            # Phase transition
             return {
                 "enter": f"Proceed to {next_phase}",
-                "text": f"Provide feedback and refine in {current_phase}",
-                "q": "More options"  # Consistent 'q' for more options
+                "text": "Provide feedback",
+                "q": "Quit"
             }
     
     def _route(
@@ -974,9 +994,8 @@ class GateNode(BaseNode):
         """Route user action for a known interrupt type.
 
         Valid entry pairs (enforced; otherwise raises):
-          - clarification    : phase_step == 'await_approval' and NO phase_proposed_calls
-          - tool_approval    : phase_step == 'await_approval' and HAS phase_proposed_calls
-          - phase_transition : phase_step == 'finalize'
+          - tool_approval : phase_step in ['await_approval', 'await_evidence_review']
+          - finalize : phase_step == 'finalize'
         """
         action = user_response.get("action")
         phase_step = state.get("phase_step")
@@ -985,118 +1004,51 @@ class GateNode(BaseNode):
         def _fail(msg: str) -> None:
             raise RuntimeError(f"[GateNode] {msg}")
 
-        # ===== Clarification =====
-        if interrupt_type == "clarification":
-            if phase_step != "await_approval" or has_tools:
-                _fail("Clarification requires phase_step='await_approval' and no proposed tools.")
-            if action not in {"proceed", "refine", "quit"}:
-                _fail(f"Unsupported action for clarification: {action!r}")
-
-            if action == "proceed":
-                # Skip clarification; resume compute.
-                user_action_msg = self._format_user_action_message(action, interrupt_type)
-                return {
-                    "phase": current_phase,
-                    "phase_step": None,
-                    "local_messages": [SystemMessage(content=user_action_msg)]
-                }
-
-            if action == "refine":
-                # Add user's answers and resume compute (router/compute will re-evaluate).
-                feedback = user_response.get("feedback", "")
-                user_action_msg = self._format_user_action_message(action, interrupt_type, feedback)
-                return {
-                    "phase": current_phase,
-                    "phase_step": None,
-                    "local_messages": [
-                        SystemMessage(content=user_action_msg),
-                        HumanMessage(content=feedback)
-                    ],
-                }
-
-            # quit
-            return {"phase": "END"}
-
-        # ===== Tool approval =====
+        # ===== Tool Approval (mid-phase interrupts) =====
         if interrupt_type == "tool_approval":
-            if phase_step != "await_approval" or not has_tools:
-                _fail("Tool approval requires phase_step='await_approval' and proposed tools present.")
-            if action not in {"proceed", "refine", "quit"}:
-                _fail(f"Unsupported action for tool_approval: {action!r}")
-
-            if action == "proceed":
-                # Keep proposals → compute node sees them and runs.
-                user_action_msg = self._format_user_action_message(action, interrupt_type)
-                return {
-                    "phase": current_phase,
-                    "phase_step": None,
-                    "local_messages": [SystemMessage(content=user_action_msg)]
-                }
-
-            if action == "refine":
-                # Clear proposals, add feedback → compute node will re-propose.
-                feedback = user_response.get("feedback", "")
-                user_action_msg = self._format_user_action_message(action, interrupt_type, feedback)
-                return {
-                    "phase": current_phase,
-                    "phase_step": None,
-                    "phase_proposed_calls": None,
-                    "local_messages": [
-                        SystemMessage(content=user_action_msg),
-                        HumanMessage(content=feedback)
-                    ],
-                }
-
-            # quit
-            return {"phase": "END"}
-
-        # ===== Evidence Review (RAG) =====
-        if interrupt_type == "evidence_review":
-            # Validate state
-            if phase_step != "await_evidence_review" or has_tools:
-                _fail("Evidence review requires phase_step='await_evidence_review' and no proposed tools.")
+            # Validate state - must be one of the approval phase_steps
+            if phase_step not in ["await_approval", "await_evidence_review"]:
+                _fail(f"Tool approval interrupt requires phase_step in ['await_approval', 'await_evidence_review'], got {phase_step!r}")
 
             # Validate action
             if action not in {"proceed", "refine", "quit"}:
-                _fail(f"Unsupported action for evidence_review: {action!r}. Use proceed/refine/quit.")
+                _fail(f"Unsupported action for approval: {action!r}")
 
-            # Handle actions
             if action == "proceed":
-                # User accepts current context (collective summary already in local_messages)
-                logger.info("[GATE] Evidence review: user proceeding with current context")
+                # User proceeds (skips clarification, approves tools, or accepts evidence)
                 user_action_msg = self._format_user_action_message(action, interrupt_type)
-
                 return {
                     "phase": current_phase,
-                    "phase_step": None,  # Clear to resume routing
+                    "phase_step": None,
                     "local_messages": [SystemMessage(content=user_action_msg)]
                 }
 
             if action == "refine":
-                # User provides guidance for query adjustment
+                # User provides feedback - clear proposals if they exist
                 feedback = user_response.get("feedback", "")
-                logger.info("[GATE] Evidence review: user requested refinement")
                 user_action_msg = self._format_user_action_message(action, interrupt_type, feedback)
-
-                return {
+                update = {
                     "phase": current_phase,
-                    "phase_step": None,  # Clear to resume routing
+                    "phase_step": None,
                     "local_messages": [
                         SystemMessage(content=user_action_msg),
                         HumanMessage(content=feedback)
-                    ]
+                    ],
                 }
+                # Clear tool proposals only if they exist (tool_approval case)
+                if has_tools:
+                    update["phase_proposed_calls"] = None
+                return update
 
             # action == "quit"
-            logger.info("[GATE] Evidence review: user quit")
             return {"phase": "END"}
 
-        # ===== Phase transition =====
-        if interrupt_type == "phase_transition":
+        # ===== Phase transition (finalize) =====
+        if interrupt_type == "finalize":
             if phase_step != "finalize":
-                _fail("Phase transition requires phase_step='finalize'.")
-            if action not in {"proceed", "back", "refine", "quit"}:
-                _fail(f"Unsupported action for phase_transition: {action!r}")
+                _fail("Finalize interrupt requires phase_step='finalize'.")
+            if action not in {"proceed", "refine", "quit"}:
+                _fail(f"Unsupported action for finalize: {action!r}")
 
             if action == "refine":
                 # Stay in current phase; add feedback to re-run compute.
@@ -1114,7 +1066,7 @@ class GateNode(BaseNode):
             if action == "quit":
                 return {"phase": "END"}
 
-            # For proceed/back we may include a summary if configured.
+            # For proceed we may include a summary if configured.
             summary_msg = None
             summary_prompt = self._get_config("summary_prompt")
             if summary_prompt:
@@ -1124,12 +1076,13 @@ class GateNode(BaseNode):
                 summary = self._invoke_structured_llm(PhaseSummary, conversation)
 
                 # Determine target for headline
-                target_phase = (
-                    next_phase if action == "proceed"
-                    else self.BACK_TRANSITIONS.get(current_phase, "PLAN")
-                )
+                target_phase = next_phase
                 headline = f"=== HISTORICAL PHASE TRANSITION: {current_phase} → {target_phase} ==="
                 summary_msg = f"{headline}\nPhase Summary:\n{summary.model_dump_json(indent=2)}"
+
+                # Append artifacts listing to summary
+                artifacts_listing = self._format_phase_finalization(state, phase_name=current_phase)
+                summary_msg = f"{summary_msg}\n\n{artifacts_listing}"
 
             # Create user action message for global_messages (persists across phase transitions)
             user_action_msg = self._format_user_action_message(action, interrupt_type)
@@ -1145,15 +1098,8 @@ class GateNode(BaseNode):
                 global_msgs.append(AIMessage(content=summary_msg))
             update["global_messages"] = global_msgs
 
-            if action == "proceed":
-                update["phase"] = next_phase
-                return update
-
-            # action == "back"
-            back_phase = self.BACK_TRANSITIONS.get(current_phase)
-            if not back_phase:
-                _fail(f"Back transition is not allowed from phase {current_phase!r}.")
-            update["phase"] = back_phase
+            # action == "proceed"
+            update["phase"] = next_phase
             return update
 
         _fail(f"Unknown interrupt_type: {interrupt_type!r}")
@@ -1188,11 +1134,11 @@ class PlanNode(BaseNode):
         """Enhanced plan generation with intelligent routing.
 
         Flow:
-        1. Route user request (plan/clarify/query) - ALWAYS route first
+        1. Route user request (generate_plan/ask_user/ask_references) - ALWAYS route first
         2. Handle routing decision:
-           - plan: Generate plan directly
-           - clarify: Ask questions, interrupt, then route again when user responds
-           - query: RAG retrieval (Step 2+, currently falls back to plan)
+           - generate_plan: Generate plan directly
+           - ask_user: Ask questions, interrupt, then route again when user responds
+           - ask_references: RAG retrieval (Step 2+, currently falls back to plan)
 
         Key insight: After clarification or RAG, we ALWAYS route again (not directly to plan).
         The router re-evaluates context and decides the next step.
@@ -1210,20 +1156,20 @@ class PlanNode(BaseNode):
         pending_local_msgs.append(router_msg)
 
         # Handle routing decision
-        if router_result.decision == "clarify":
+        if router_result.decision == "ask_user":
             # User input is ambiguous, ask questions
             return self._handle_clarify(state, router_result, pending_local_msgs)
 
-        elif router_result.decision == "query":
+        elif router_result.decision == "ask_references":
             # RAG retrieval with evidence gate (Step 2+)
             return self._handle_query(state, router_result, pending_local_msgs)
 
-        else:  # decision == "plan"
+        else:  # decision == "generate_plan"
             # Clear input, generate plan directly
             return self._generate_plan_with_context(state, pending_local_msgs)
 
     def _route_request(self, state: AgentState) -> RouterResult:
-        """Route user request using LLM to decide plan/clarify/query.
+        """Route user request using LLM to decide generate_plan/ask_user/ask_references.
 
         Args:
             state: Current agent state with user input in local_messages
@@ -1233,6 +1179,10 @@ class PlanNode(BaseNode):
         """
         # Get routing prompt from config (required)
         routing_prompt = self._get_config("system_prompts", "plan_routing_prompt")
+
+        # Append reference document information to routing prompt
+        reference_docs = self._get_config("rag", "reference_docs")
+        routing_prompt = routing_prompt + self._format_reference_docs_info(reference_docs)
 
         # Build conversation with routing prompt as temp_context
         conversation = self._build_conversation_with_context(
@@ -1256,7 +1206,7 @@ class PlanNode(BaseNode):
 
         Args:
             state: Current agent state
-            router_result: Router decision (should have decision='clarify')
+            router_result: Router decision (should have decision='ask_user')
             pending_local_msgs: Local staging area for messages (mutable list, already contains router_msg)
 
         Returns:
@@ -1342,7 +1292,7 @@ class PlanNode(BaseNode):
 
         Args:
             state: Current agent state
-            router_result: Router decision (should have decision='query')
+            router_result: Router decision (should have decision='ask_references')
             pending_local_msgs: Local staging area for messages (mutable list)
 
         Returns:
@@ -1354,7 +1304,7 @@ class PlanNode(BaseNode):
         # Use immediate_query from router result
         query = router_result.immediate_query
         if not query:
-            raise ValueError("RouterResult with decision='query' must provide immediate_query")
+            raise ValueError("RouterResult with decision='ask_references' must provide immediate_query")
 
         # Retrieve documents
         logger.info(f"[PLAN] RAG retrieval for query: {query[:100]}...")
@@ -1383,8 +1333,15 @@ class PlanNode(BaseNode):
                 # Will interrupt and wait for user decision
             }
 
-        # Evaluate with evidence gate (pass LLM for summarization)
-        evidence_result = retriever.evidence_gate(retrieval_result.data, llm=self.llm)
+        # Build background context for better LLM summarization
+        background = self._build_conversation_with_context(state, pending_local_msgs)
+
+        # Evaluate with evidence gate (pass LLM and background for summarization)
+        evidence_result = retriever.evidence_gate(
+            retrieval_result.data,
+            llm=self.llm,
+            background_messages=background
+        )
 
         # Add gate result to logging
         logger.info(
@@ -1402,11 +1359,21 @@ class PlanNode(BaseNode):
         query_msg = HumanMessage(content=f"RAG Immediate Query: {query}{deferred_info}")
         pending_local_msgs.append(query_msg)
 
-        # Extract collective summary and add to context
+        # Check if evidence is relevant and add appropriate context
+        outcome = evidence_result.get('outcome', 'success')
         collective_summary = evidence_result.get('evidence_summary', '')
-        summary_context = SystemMessage(
-            content=f"Retrieved Documentation Summary:\n{collective_summary}"
-        )
+
+        if outcome == 'failure' or not collective_summary:
+            # Evidence is irrelevant - add placeholder message with query
+            summary_context = SystemMessage(
+                content=f"Retrieved documentation for query '{query}' contained no information relevant to your question. Do not query with the same question again."
+            )
+        else:
+            # Evidence is relevant - add collective summary
+            summary_context = SystemMessage(
+                content=f"Retrieved Documentation Summary:\n{collective_summary}"
+            )
+
         pending_local_msgs.append(summary_context)
 
         # Extract user-facing response
@@ -1438,10 +1405,15 @@ class PlanNode(BaseNode):
         Returns:
             State update dict with plan, artifacts, ui_response
         """
-        # Build conversation using shared helper
+        # Get plan generation prompt from config
+        plan_generation_prompt = self._get_config("system_prompts", "plan_generation_prompt")
+
+        # Build conversation using shared helper with plan generation prompt in temp_context
         # Router msg already in pending_local_msgs, so it's automatically included
         conversation = self._build_conversation_with_context(
-            state, pending_local_msgs
+            state,
+            pending_local_msgs,
+            temp_context=SystemMessage(content=plan_generation_prompt)
         )
 
         # Generate plan via LLM (inlined, no wrapper needed)
@@ -1499,7 +1471,7 @@ class PlanNode(BaseNode):
             lines.append(f"\n**Deferred Tasks:** {len(plan.deferred_tasks)} tasks planned")
             for task in plan.deferred_tasks:
                 deps = f" (depends on: {', '.join(task.depends_on)})" if task.depends_on else ""
-                lines.append(f"  - {task.id}: {task.task_type}{deps}")
+                lines.append(f"  - {task.id}{deps}")
 
         return "\n".join(lines)
 
@@ -1510,20 +1482,5 @@ class PrepareNode(BaseNode):
 
     def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None, workspace_name: str = "default"):
         super().__init__("prepare", llm, config, workspace_name)
-
-
-class PostrunNode(BaseNode):
-    """POSTRUN node: analyzes results and generates visualizations."""
-
-    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None, workspace_name: str = "default"):
-        super().__init__("postrun", llm, config, workspace_name)
-
-
-class ArchiveNode(BaseNode):
-    """ARCHIVE node: generates reports and cleans workspace."""
-
-    def __init__(self, llm=None, config: Optional[Dict[str, Any]] = None, workspace_name: str = "default"):
-        super().__init__("archive", llm, config, workspace_name)
-
 
 

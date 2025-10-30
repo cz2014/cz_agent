@@ -4,33 +4,41 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a single-agent, chat-style CLI system powered by **LangGraph** for running first-principles studies with Quantum ESPRESSO (QE). The agent uses configurable LLM providers (Gemini, OpenAI, local models) to help users through a natural language interface to plan calculations, generate inputs, and analyze results after HPC job execution.
+This is a single-agent, chat-style CLI system powered by **LangGraph** for running first-principles computational studies (Quantum ESPRESSO, VASP, LAMMPS). The agent uses configurable LLM providers (Gemini, OpenAI, local models) with RAG-enhanced context retrieval to help users through a natural language interface to plan calculations, generate inputs, and prepare HPC job scripts.
 
-## Project Schedule Summary
+## Workflow Summary
 
-The project delivers a single-agent CLI for Quantum ESPRESSO calculations with a 4-phase lifecycle:
+The system implements a 2-phase loop workflow with interrupt-based human-in-the-loop control:
 
-1. **PLAN** - User request intake, structured plan generation, and approval with unified phase transition
-2. **PREPARE** - Determine required tools from plan, generate QE inputs and emit a single sbatch script with interrupt-based HPC wait and unified phase transition
-3. **POSTRUN** - Parse outputs, analyze, and visualize results with unified phase transition
-4. **ARCHIVE** - Optional bundling and cleanup
+1. **PLAN** - User request intake, optional RAG retrieval, structured plan generation, and approval with unified phase transition
+2. **PREPARE** - Evidence-based tool selection, input file generation, and SLURM job script emission with interrupt-based user approval
 
 Key features:
-- **LangGraph state machine and interactive** nonlinear state transition, unified phase transitions for user interaction, refine the plan and prepare the input, then can return to the plan if input not fit
-- **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)`, system pauses for manual job submission, resumes after completion
-- **Multi-LLM support**: Gemini, OpenAI, and local models
-- **Automatic tool calling**: PREPARE phase determines tools from structured plan
-- **Node-specific tool access**: Different phases access different tool subsets
+- **LangGraph state machine**: Interactive PLAN ↔ PREPARE loop with unified phase transitions for continuous refinement
+- **Native interrupt-based human-in-the-loop**: Uses LangGraph's `interrupt()` and `Command(resume=...)` for approval gates
+- **RAG-enhanced context**: FAISS-based semantic search with evidence persistence for improved tool selection
+- **Multi-LLM support**: Gemini, OpenAI, and local models via unified factory interface
+- **Evidence-based tool execution**: Two-stage tool selection with automatic parameter inference
+- **Software-agnostic**: Supports Quantum ESPRESSO, VASP, LAMMPS through unified python_exec framework
+- **Node-specific tool access**: Different phases access different tool subsets with phase-based routing
 
 ## Important Notes
 
 - `/.vaspilot` is a reference project directory that should only be read when necessary for understanding similar implementations
-- `/.ref/` contains example QE input files and job scripts for reference of default values
+- `/.ref/` contains example input files and job scripts for reference of default values
 - All tools return ResultEnvelope: `{ ok, data, warnings, errors, provenance }`
-- LLM providers configured via environment variables and profiles/llm_config.yaml
-- AGENT_WORKSPACE environment variable controls all file operations
-- fs_taskspace now only accepts task_id parameter (root is always AGENT_WORKSPACE)
+- LLM providers configured via environment variables and `profiles/llm_config.yaml`
+- AGENT_WORKSPACE environment variable controls all file operations (auto-set by CLI)
+- fs_taskspace only accepts task_id parameter (root is always AGENT_WORKSPACE)
 - All MCP tools validate paths to prevent operations outside workspace
+- RAG indices stored in `./reference_docs/` directory, built via `user_tools/build_rag_index.py`
+- Evidence system stores RAG query results in workspace-local SQLite database
+
+## Testing Guidelines
+
+When creating test files under `./tests_fin`, use helper functions from `tests_fin/_utils.py`:
+- `mock_prompt_ask(tool_proposal_count)`: Mock user prompts during PREPARE phase to prevent infinite loops
+- `configure_references(workspace_path, reference)`: Copy pre-built RAG indices ('qe' or 'vasp') to test workspace, avoiding slow index rebuilding during tests
 
 ## Environment Variables
 
@@ -139,25 +147,29 @@ def _build_index(self):
 
 ```
 project-root/
-├── agent/           # LangGraph-powered single agent with 4-phase lifecycle
-│   ├── graph.py     # LangGraph state machine definition and phase-based routing
-│   ├── nodes.py     # Graph nodes for each phase (BaseNode subclasses) and single GateNode for control flow
+├── agent/           # LangGraph-powered single agent with 2-phase lifecycle
+│   ├── graph.py     # LangGraph state machine, SessionFileCallbackHandler for logging
+│   ├── nodes.py     # Graph nodes: BaseNode, GateNode, PlanNode, PrepareNode
 │   ├── tools.py     # Ultra-simple @tool decorator wrappers for MCP functions
 │   ├── state.py     # LangGraph state schema with reducers and artifact encoding
-│   └── schemas.py   # Pydantic models for structured data (ComputationalPlan, RouterResult, ClarifyResult, ToolSelectionReAct, ActItem, DeferredItem)
+│   ├── schemas.py   # Pydantic models for plans, tools, evidence, and phase control
+│   └── llm_factory.py  # LLM provider factory (Gemini, OpenAI, local models)
 ├── cli/             # Streaming natural language interactive loop
-│   ├── app.py       # Main CLI with LangGraph integration
-│   └── context.py   # Context management
-├── mcp_tools/       # Core, QE, SLURM, python_exec tools (wrapped by @tool decorator)
+│   └── app.py       # Main CLI with LangGraph integration and workspace management
+├── mcp_tools/       # Core tools (wrapped by @tool decorator in agent/tools.py)
 │   ├── core.py      # fs_taskspace, ResultEnvelope, path validation
-│   ├── qe.py        # make_input, collect_xml_outputs, query_qe_outputs, read_structure, scan_pseudopotentials, search_materials_project
-│   ├── slurm.py     # emit_single
-│   ├── store.py     # QEOutputStore for parsed QE results
-│   └── python_exec.py  # python_exec_structure, python_exec_plot, plugin/validator systems
-├── user_tools/      # User-extensible functions
-└── profiles/        # HPC profile configurations
-    ├── default.yaml # HPC settings
-    └── llm_config.yaml # LLM provider settings
+│   ├── io.py        # make_input, read_files, scan_pseudopotentials, search_materials_project
+│   ├── slurm.py     # make_jobscript (SLURM batch script generation)
+│   ├── python_exec.py  # python_exec_save_structure, python_exec_make_input, plugin/validator systems
+│   ├── rag.py       # RAG retrieval with FAISS vectorstore and Gemini embeddings
+│   └── store.py     # EvidenceStore for workspace-local SQLite database
+├── user_tools/      # User-extensible utilities
+│   └── build_rag_index.py  # RAG index builder for reference documentation
+├── tests_fin/       # Test suite with helper utilities
+│   ├── _utils.py    # mock_prompt_ask, configure_references helpers
+│   └── test_*.py    # Test files for QE, VASP, LAMMPS workflows
+└── profiles/        # Configuration files
+    └── llm_config.yaml # LLM providers, RAG settings, execution limits
 ```
 
 ## MCP Tools Reference
@@ -169,47 +181,58 @@ All tools return `ResultEnvelope` with `{ok, data, warnings, errors, provenance}
 - **validate_workspace_path()**: Security validation preventing operations outside workspace
 - **ensure_dict()**: Runtime conversion for LLM-serialized dict parameters
 
-### QE Tools (mcp_tools/qe.py)
-- **make_input(task_id, structure, params, pp_map)**: Generate QE input files from structured plan
-- **read_structure(file_path)**: Parse structure files (CIF, POSCAR, etc.) using pymatgen
+### I/O Tools (mcp_tools/io.py)
+- **make_input(input_data)**: Low-level file writer used internally by python_exec_make_input
+  - Writes files dict to disk with workspace validation
+  - Available for direct use but typically called by python_exec_make_input
+- **read_files(file_path)**: Read file content as string with binary/size guards (max 5000 chars)
 - **scan_pseudopotentials(pp_directory)**: Scan directory and create element→filename mapping
 - **search_materials_project(query, output_path)**: Search MP database and download CIF structure
-- **collect_xml_outputs()**: Parse QE XML outputs using qeschema and store in database
-- **query_qe_outputs(query, task_ids)**: Natural language queries against stored calculation results
 
 ### SLURM Tools (mcp_tools/slurm.py)
-- **emit_single(commands, resources, save_path)**: Generate batch script for sequential task execution
+- **make_jobscript(commands, resources, save_path)**: Generate SLURM batch script for sequential task execution
 
 ### Python Execution Tools (mcp_tools/python_exec.py)
-- **python_exec_structure(code, work_dir, data_keys)**: Execute code to generate/manipulate structures (PREPARE phase)
+- **python_exec_save_structure(code, saved_structure_file)**: Execute code to read/generate/manipulate and save structures (PREPARE phase)
+  - Working directory is always AGENT_WORKSPACE environment variable
   - Automatic validation: minimum distance >= 0.85 Angstrom
-  - Required output: `structure` variable with `{'atoms': [...], 'cell_parameters': [9 floats]}`
-  - Available plugin: `plugin_supercell_make(structure, reps)`
-  - **data_keys**: Optional binding map to fetch database values by reference (see schema below)
+  - Required output: `structure` variable as pymatgen Structure object
+  - Automatically saves structure to saved_structure_file (CIF format)
+  - Pre-imported modules: pymatgen, numpy, scipy, matplotlib, pandas
+  - No plugins currently enabled - pymatgen provides comprehensive built-in functionality
 
-- **python_exec_plot(code, work_dir, data_keys)**: Execute code for custom plots/analysis (POSTRUN phase)
-  - No automatic validation
-  - Convention: Save plots with `plt.savefig()` to create artifacts
-  - **data_keys**: Optional binding map to fetch QE outputs from database
+- **python_exec_make_input(code, base_path, software, templates)**: Execute LLM code to generate input files with template merging (PREPARE phase)
+  - Working directory is always AGENT_WORKSPACE environment variable
+  - Software-agnostic: works for QE, VASP, LAMMPS without engine-specific logic
+  - Code MUST define `fragments` dict with string blocks for placeholder substitution
+  - Templates parameter is mandatory, uses `${PLACEHOLDER}` syntax
+  - Splits responsibility: LLM writes templates + code; code generates precision-sensitive blocks
+  - Calls make_input internally to write files to disk
+  - Automatic validation: placeholder coverage, line ending normalization
+  - Pre-imported modules: pymatgen, numpy, scipy (same as python_exec_save_structure)
 
-#### Data Keys Schema
-Pass keys instead of full data to avoid token bloat:
-- **SingleRef**: `["calc_id", "field"]`
-- **List wrapper**: `{"list": [SingleRef, ...]}`
-- **Dict wrapper**: `{"dict": {"key": SingleRef, ...}}`
 
-Examples:
-- Single value: `data_keys={"cell": ["scf", "cell_parameters"]}`
-- Multiple values: `data_keys={"eigs": ["bands", "eigenvalues"], "kpts": ["bands", "k_points"]}`
-- List: `data_keys={"cells": {"list": [["scf", "cell_parameters"], ["nscf", "cell_parameters"]]}}`
-- Tuple: `data_keys={"pair": {"tuple": [["init", "cell_parameters"], ["final", "cell_parameters"]]}}`
-- Dict: `data_keys={"by_stage": {"dict": {"init": ["scf", "cell_parameters"], "final": ["nscf", "cell_parameters"]}}}`
+## Data Fetching Design (Historical Note)
 
-Available fields: `eigenvalues`, `k_points`, `fermi_energy`, `forces`, `stress`, `cell_parameters`, `atomic_positions`, `atomic_symbols`, `total_energy`, `converged`, `pressure`
+The python_exec tools originally supported a `data_keys` parameter for lazy loading
+of data from the QE output store to avoid token bloat. This feature has been removed
+as the system evolved.
+
+**Original design**:
+- Pass keys instead of full data: `data_keys={"cell": ["scf", "cell_parameters"]}`
+- Values fetched from database and injected into execution namespace
+- SingleRef format: `["calc_id", "field"]`
+- Wrapper formats for collections: `{"list": [...]}`, `{"dict": {...}}`
+- Available fields: eigenvalues, k_points, fermi_energy, forces, stress, cell_parameters, atomic_positions, atomic_symbols, total_energy, converged, pressure
+
+**Current approach**:
+- Structure data read via `read_files()` tool to get CIF content
+- Parse directly in python_exec code using `Structure.from_file()`
+- Simpler, more explicit workflow without database coupling
 
 #### Python Execution Tool Docstring Pattern
 
-All python execution tools (`python_exec_structure`, `python_exec_plot`) follow a standardized docstring pattern with mandatory sections:
+All python execution tools (`python_exec_save_structure`, `python_exec_make_input`) follow a standardized docstring pattern with mandatory sections:
 
 **1. First Line Description**
 - Brief one-line summary of what the function does
@@ -264,21 +287,20 @@ All python execution tools (`python_exec_structure`, `python_exec_plot`) follow 
 - **AVAILABLE PLUGINS**: Helper functions injected into execution namespace (or None)
 - **DATA FETCHING**: How to efficiently access database without passing large payloads (always present)
 
+### RAG and Evidence Tools (mcp_tools/rag.py, mcp_tools/store.py)
+- **RAGRetrieval** (internal): FAISS-based semantic search with Gemini embeddings
+  - Loads pre-built indices from `./reference_docs/`
+  - Returns relevant documentation chunks with similarity scores
+  - Configurable via `llm_config.yaml` (chunk_size, overlap, top_k)
+- **EvidenceStore** (internal): Workspace-local SQLite database for evidence persistence
+  - Stores RAG query results with unique query_ids
+  - Enables evidence-based tool selection in PREPARE phase
+  - Automatically created in workspace directory
+
 ### Phase-Specific Tool Access
-- **PLAN**: No tools (structured LLM output only)
-- **PREPARE**: read_structure, scan_pseudopotentials, search_materials_project, make_input, emit_single, fs_taskspace, python_exec_structure
-- **POSTRUN**: collect_xml_outputs, query_qe_outputs, python_exec_plot
-- **ARCHIVE**: fs_taskspace
+- **PLAN**: No direct tools (structured LLM output, optional RAG retrieval)
+- **PREPARE**: python_exec_make_input, python_exec_save_structure, read_files, scan_pseudopotentials, search_materials_project, make_jobscript, fs_taskspace
 
-## Database Storage Infrastructure
-
-**QEOutputStore** (`mcp_tools/store.py`) provides workspace-local SQLite database for parsed QE outputs:
-
-- **Location**: `{workspace}/.store/qe_outputs.db`
-- **Purpose**: Enables efficient querying of calculation results without re-parsing XML
-- **Schema**: Scalar fields (total_energy, converged, fermi_energy, pressure) + JSON fields (forces, stress, k_points, eigenvalues, cell_parameters)
-- **Usage**: `collect_xml_outputs()` writes parsed data; `query_qe_outputs()` reads with natural language queries
-- **Benefits**: Fast queries, preserves full XML, supports task-based retrieval
 
 ## Message Management Architecture
 
@@ -332,12 +354,12 @@ lines = ["[All Evidence]", f"[query_id]: {id}", ...]  # Harder for LLM to parse
 ## Compute/Gate Routing Pattern
 
 Efficient interrupt/resume with two node types:
-- **Compute Nodes** (PlanNode, PrepareNode, PostrunNode, ArchiveNode): Execute heavy LLM calls and tools, store pending updates
-- **Single GateNode**: Handles all phase transitions (PLAN→PREPARE→POSTRUN→ARCHIVE), generates summaries, processes user responses, supports back navigation
+- **Compute Nodes** (PlanNode, PrepareNode): Execute heavy LLM calls and tools, store pending updates
+- **Single GateNode**: Handles all phase transitions (PLAN ↔ PREPARE loop), generates summaries, processes user responses
 
 ## Unified Tool Execution Pattern
 
-All tool-using phases (PREPARE, POSTRUN, ARCHIVE) share a unified execution flow implemented in BaseNode.
+The PREPARE phase uses a unified execution flow implemented in BaseNode.
 
 ### Three-Action State Machine
 
@@ -369,10 +391,6 @@ PlanNode uses a router-first approach to handle ambiguous or incomplete user req
 - Interrupt type: "clarification" (distinguished by absence of phase_proposed_calls)
 - After user responds, router re-evaluates (not direct to plan generation)
 
-**Database Awareness:**
-- PREPARE/POSTRUN phases receive database context via system message
-- Lists available calc_ids to prevent invalid data_keys usage
-- Uses QEOutputStore.list_available_calculations()
 
 ## Two-Stage Tool Execution
 
@@ -436,13 +454,13 @@ The python_exec module provides extensible plugin and validator systems for LLM-
 
 ### Adding New Plugins
 
-Plugins are functions available in the execution context (e.g., `plugin_supercell_make`).
+Plugins are functions available in the execution context (e.g., custom structure manipulation functions).
 
 **Steps**:
 1. Add function in `mcp_tools/python_exec.py` with `@register_plugin('plugin_name')` decorator
 2. Use signature: `plugin_name(args) -> result`
-3. For structure plugins: use dict format `{'atoms': [...], 'cell_parameters': [...]}`
-4. Document in `profiles/plugins.yaml` for LLM reference
+3. For structure plugins: return pymatgen Structure objects or compatible dict format
+4. Update docstrings of python_exec tools to document new plugins
 
 **Example**:
 ```python
@@ -452,6 +470,8 @@ def plugin_structure_perturb(structure: Dict, displacement: float) -> Dict:
     # Implementation
     return perturbed_structure
 ```
+
+**Note**: Currently no active plugins - pymatgen provides comprehensive built-in functionality. Plugin system remains available for domain-specific extensions.
 
 ### Adding New Validators
 
@@ -474,3 +494,69 @@ def validator_structure_symmetry(exec_globals: Dict, params: Dict) -> Tuple[bool
     # Check symmetry
     return True, "Validation passed"
 ```
+
+## Evidence System
+
+The evidence system provides RAG-enhanced context retrieval with workspace-local persistence.
+
+**Architecture**:
+- **RAG Retrieval** (`mcp_tools/rag.py`): FAISS-based semantic search using Gemini embeddings
+- **Evidence Store** (`mcp_tools/store.py`): SQLite database for evidence persistence
+- **Query-Evidence Mapping**: Each RAG query assigned unique query_id for tracking
+
+**Workflow**:
+1. **PLAN Phase**: Optional RAG retrieval for complex queries (router decides if needed)
+2. **Evidence Storage**: Query results stored in EvidenceStore with summaries
+3. **PREPARE Phase**: Evidence context injected for tool selection and parameter inference
+4. **Tool Selection**: LLM uses evidence to choose appropriate tools and infer parameters
+
+**Configuration** (`profiles/llm_config.yaml`):
+```yaml
+rag:
+  api_key: ${GOOGLE_API_KEY}
+  indexing:
+    chunk_size: 1000
+    chunk_overlap: 200
+    embedding_model: models/embedding-001
+  retrieval:
+    top_k: 5
+```
+
+**Pre-built Indices**:
+- Stored in `./reference_docs/{software}/faiss_index/`
+- Built via `user_tools/build_rag_index.py`
+- Supports QE, VASP, LAMMPS documentation
+
+## LLM Provider Factory
+
+The LLM factory (`agent/llm_factory.py`) provides unified LLM provider management.
+
+**Supported Providers**:
+- **Gemini**: Google Generative AI (default)
+- **OpenAI**: GPT-4 and compatible models
+- **Local**: Ollama and compatible endpoints
+
+**Configuration** (`profiles/llm_config.yaml`):
+```yaml
+llm_provider:
+  name: gemini  # or openai, local
+  model: gemini-2.0-flash-exp
+  api_key: ${GOOGLE_API_KEY}
+  temperature: 0.0
+```
+
+**Usage Pattern**:
+```python
+from agent.llm_factory import get_llm
+
+# Get configured LLM instance
+llm = get_llm()
+
+# Use with LangChain/LangGraph
+response = llm.invoke(messages)
+```
+
+**Features**:
+- Environment variable resolution with `${VAR}` syntax
+- Model-specific default parameters
+- Consistent interface across providers

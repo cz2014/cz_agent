@@ -38,12 +38,13 @@ def resolve_config_path(filename="llm_config.yaml", explicit_dir=None):
     if explicit_dir:
         search_dirs.append(Path(explicit_dir))
 
-    # 2. Environment variable
+    # 2. Workspace directory (if AGENT_WORKSPACE is set)
+    if workspace := os.environ.get('AGENT_WORKSPACE'):
+        search_dirs.append(Path(workspace) / 'profiles')
+
+    # 3. Environment variable
     if env_dir := os.environ.get('CZ_AGENT_CONFIG_DIR'):
         search_dirs.append(Path(env_dir))
-
-    # 3. Current working directory
-    search_dirs.append(Path.cwd() / 'profiles')
 
     # 4. Package root (for development and fallback)
     package_root = Path(__file__).parent.parent
