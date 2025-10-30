@@ -30,9 +30,13 @@ wheels/
 # IDE
 .vscode/
 .idea/
+.claude/
 *.swp
 *.swo
 *~
+
+# Internal development docs
+CLAUDE.md
 
 # OS
 .DS_Store
